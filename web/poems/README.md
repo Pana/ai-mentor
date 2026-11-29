@@ -57,11 +57,13 @@ node --env-file=server/.env scripts/poems/pregenerate.mjs --redo s1a01     # 重
 
 结果写进 `server/src/poems-explanations.json`（`{id: {key, title, author, explanation}}`），按课本、考级的顺序排。可以直接改这个文件来修正讲解或拼音，改完提交就行；`key` 别动，它和诗文对不上时（诗文改了）这条就不用了，重新跑一次脚本。服务端先用这个文件，没有才查数据库、问模型。
 
-“诗里的画面”下面留了插图的位置：有配图的课本诗配图放在诗的上面（见下），没有配图的诗这里显示“这里以后会有一幅画”。
+有配图的诗，“一句一句读懂”里每张画放在它画的那一句前面（一行两句两张画时并排），点一下全屏看。
 
 ## 配图
 
-画法定为古风工笔：张数按诗的意思定（一个独立的画面一张），一句或几句一张，SVG。画法说明和定稿样张（《静夜思》《咏鹅》各四张）在 `scripts/poems/art-style/`。其余课本古诗用 Claude 照着样张画：
+张数按诗的意思定（一个独立的画面一张），一句或几句一张。现在 125 首用的都是位图（`.webp`，1200×896，画风二“治愈系手绘水彩动画风”，见 `scripts/poems/art-style/styles.md`）：把图放进 `server/data/poem-art/<id>/`，按分镜编号命名（`1.webp`…，和 `meta.json` 里的分镜一一对应），同一分镜有位图时优先用位图，再发布（见下）。
+
+一期的配图是 Claude 照着样张画的古风工笔 SVG（样张《静夜思》《咏鹅》在 `scripts/poems/art-style/`），分镜和 `meta.json` 也是这样来的：
 
 ```sh
 cd scripts/poems && npm install && cd ../..                            # 第一次：装 Claude 的 SDK
@@ -82,9 +84,29 @@ node --env-file=server/.env scripts/poems/illustrate.mjs               # 全部�
 node scripts/poems/publish-art.mjs
 ```
 
-- SVG 拷到 `web/poems/art/<id>/<n>.svg`（全部约 3.6 MB，一首几十 KB），配图清单写到 `server/src/poems-art.json`：每张图对应哪几句（按标点分的句子）和图的摘要。只发布诗文没改过的；`web/poems/art/` 每次整个重写。
-- 打开课本诗时接口带上 `art`：每张图的网址（带 `?v=摘要`，可以长缓存）、诗句、从第几行的哪里开始。页面把图放在诗的上面（iPad 横屏和电脑上在左边），左右滑动；点一个字翻到画那一句的图，读诗时读到哪句翻到哪张（一行两句两张图时，按这一行读到一半换）。
+- 图拷到 `web/poems/art/<id>/<n>.<扩展名>`（位图一张约 200 KB，全部约 40 MB），配图清单写到 `server/src/poems-art.json`：每张图对应哪几句（按标点分的句子）、图的摘要和扩展名。只发布诗文没改过的；`web/poems/art/` 每次整个重写。
+- 打开课本诗时接口带上 `art`：每张图的网址（带 `?v=摘要`，可以长缓存）、诗句、从第几行的哪里开始。页面把图放在诗的上面（iPad 横屏和电脑上在左边）：
+  - 左右滑动，下面的小圆点、电脑上两边的箭头也能翻；第 2 张以后滑到附近才下载。
+  - 点一个字翻到画那一句的图；孩子自己翻到哪张，这张画的诗句下面标一道淡线。读诗时读到哪句翻到哪张（一行两句两张图时，按这一行读到一半换）。
+  - 点图全屏看：左右滑或方向键翻，下面是这张画的诗句，Esc 或 × 关。
+  - “📖 绘本”：全屏，先看封面（没有封面时第一张画上叠题目）并读题目，然后跟着云端朗读一张张换画，画面慢慢推近，字幕跟着声音一个字一个字亮（系统语音时整句一起亮），可以暂停，读完可以再看一遍。系统打开“减少动态效果”时不推近。
 - 重画几张后再发布一次，只有那几张和清单里的那几行会变。别反复整批重画再提交，旧版本会一直留在 git 历史里。
+
+## 封面
+
+课本和考级的诗有一张封面（古风工笔，画上写着题目和诗句），列表卡片上用小图，“绘本”开场用大图。**封面图不进 git**：
+
+- 原图放在仓库根目录的 `poem-covers/`（已在 `.gitignore` 里），对应哪首诗写在 `scripts/poems/covers.json`：`{"s1a01": {"file": "原图文件名", "fix": "封面上的字哪里错了", "note": "不算错的小问题"}}`。
+- 生成两种尺寸（需要 ImageMagick，`brew install imagemagick`）：
+
+  ```sh
+  node scripts/poems/build-covers.mjs      # poem-covers/ → server/data/poem-covers/<id>.webp（1280 宽）和 <id>-sm.webp（480 宽）
+  ```
+
+  原图没变的跳过；清单写到 `server/src/poems-covers.json`（随代码发布，只有哪些诗有封面和版本号）。最后列出还标着 `fix` 的和还没有封面的诗。
+- 本机：服务端从 `DATA_DIR/poem-covers/` 提供 `/poems/covers/…`，文件不在的诗不显示封面（列表上是一块写着题目的底色）。
+- 生产环境：把 `server/data/poem-covers/` 整个目录（`.versions.json` 不用传）传到 OSS，在服务器的 `.env` 里配 `POEMS_COVER_BASE=https://<bucket>.<region>.aliyuncs.com/poem-covers`（只认 https），重启。封面网址就都指向 OSS，页面的 CSP 会放行这个域名，本机路由关掉。
+- 改一张有错的封面：改好的图用同名文件覆盖 `poem-covers/` 里的原图（或者放新文件、改 `covers.json` 里的 `file`），删掉那条的 `fix`，再跑一次脚本，把新生成的两张传到 OSS，提交 `server/src/poems-covers.json`（版本号变了，浏览器不会用旧图）。
 
 ## 已知限制
 
