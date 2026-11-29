@@ -1,0 +1,77 @@
+/**
+ * 古诗封面：原图在 poem-covers/（不进 git），按 scripts/poems/covers.json 对应到诗，压成两种尺寸：
+ *   - <out>/<诗id>.webp      大图（1280 宽），“听诗看画”开场用
+ *   - <out>/<诗id>-sm.webp   小图（480 宽），列表卡片用
+ * <out> 默认是 server/data/poem-covers/（也不进 git）：本机服务端直接从这里提供，生产环境把这个目录整个传到 OSS，
+ * 再配 POEMS_COVER_BASE。清单写到 server/src/poems-covers.json（随代码发布）：哪些诗有封面，以及每张的版本号（原图摘要，
+ * 加在网址后面，换了图浏览器就不用旧缓存）。
+ *
+ *   node scripts/poems/build-covers.mjs                       # 默认从 poem-covers/ 生成到 server/data/poem-covers/
+ *   node scripts/poems/build-covers.mjs --from 目录 --out 目录
+ *
+ * 需要 ImageMagick（brew install imagemagick）。原图没变的跳过；covers.json 里标了 fix 的（封面上的字有错）照常生成，
+ * 最后列出来提醒还要改。<out> 里不在清单上的旧图会删掉。
+ */
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadLevelPoems, loadSchoolPoems } from '../../server/src/poems.mjs';
+
+const repo = fileURLToPath(new URL('../..', import.meta.url));
+const args = process.argv.slice(2);
+const option = (name, fallback) => { const at = args.indexOf(name); return at >= 0 && args[at + 1] ? args[at + 1] : fallback; };
+const from = option('--from', join(repo, 'poem-covers'));
+const out = option('--out', join(repo, 'server/data/poem-covers'));
+const mapPath = join(repo, 'scripts/poems/covers.json');
+const manifestPath = join(repo, 'server/src/poems-covers.json');
+// 尺寸或压缩参数改了就改这个，所有图都会重新生成、换版本号。
+const SIZES = { lg: { width: 1280, quality: 80 }, sm: { width: 480, quality: 72 } };
+
+if (!existsSync(from)) { console.error(`没有原图目录 ${from}`); process.exit(1); }
+try { execFileSync('magick', ['-version'], { stdio: 'ignore' }); } catch { console.error('需要 ImageMagick：brew install imagemagick'); process.exit(1); }
+
+const school = loadSchoolPoems();
+const poems = [...school, ...loadLevelPoems(undefined, school).own];
+const known = new Set(poems.map(p => p.id));
+const map = JSON.parse(readFileSync(mapPath, 'utf8'));
+mkdirSync(out, { recursive: true });
+const versionsPath = join(out, '.versions.json');
+const built = existsSync(versionsPath) ? JSON.parse(readFileSync(versionsPath, 'utf8')) : {};
+
+const manifest = {};
+const missing = [], broken = [], fixes = [];
+let made = 0, kept = 0;
+for (const poem of poems) {
+  const entry = map[poem.id];
+  if (!entry?.file) { missing.push(`${poem.id} ${poem.title}`); continue; }
+  const source = join(from, entry.file);
+  if (!existsSync(source)) { broken.push(`${poem.id} ${poem.title}：找不到 ${entry.file}`); continue; }
+  const v = createHash('sha256').update(readFileSync(source)).update(JSON.stringify(SIZES)).digest('hex').slice(0, 8);
+  const files = { lg: join(out, `${poem.id}.webp`), sm: join(out, `${poem.id}-sm.webp`) };
+  if (built[poem.id] === v && existsSync(files.lg) && existsSync(files.sm)) kept++;
+  else {
+    for (const [size, { width, quality }] of Object.entries(SIZES)) {
+      execFileSync('magick', [source, '-resize', `${width}x>`, '-strip', '-quality', String(quality), files[size]]);
+    }
+    made++;
+  }
+  manifest[poem.id] = v;
+  if (entry.fix) fixes.push(`${poem.id} ${poem.title}：${entry.fix}`);
+}
+for (const id of Object.keys(map)) if (!known.has(id)) broken.push(`${id}：课本和考级里没有这个 id`);
+
+// 不在清单上的旧图删掉，免得传到 OSS 上的目录越积越多。
+for (const name of readdirSync(out)) {
+  const match = /^(.+?)(-sm)?\.webp$/.exec(name);
+  if (match && !manifest[match[1]]) rmSync(join(out, name));
+}
+writeFileSync(versionsPath, JSON.stringify(manifest));
+// 一首一行，换一张图 diff 只动那一行。
+writeFileSync(manifestPath, `{\n${Object.entries(manifest).map(([id, v]) => `${JSON.stringify(id)}: ${JSON.stringify(v)}`).join(',\n')}\n}\n`);
+
+console.log(`封面 ${Object.keys(manifest).length} 首（新生成 ${made}，没变 ${kept}）→ ${out}，清单 → server/src/poems-covers.json`);
+if (broken.length) console.log(`\n有问题 ${broken.length} 条：\n  ${broken.join('\n  ')}`);
+if (fixes.length) console.log(`\n封面上的字还要改 ${fixes.length} 首（改好后替换原图，删掉 covers.json 里的 fix）：\n  ${fixes.join('\n  ')}`);
+if (missing.length) console.log(`\n还没有封面 ${missing.length} 首：\n  ${missing.join('\n  ')}`);

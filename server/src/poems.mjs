@@ -21,6 +21,7 @@ const defaultSchool = fileURLToPath(new URL('./poems-school.json', import.meta.u
 const defaultLevels = fileURLToPath(new URL('./poems-levels.json', import.meta.url));
 const defaultExplanations = fileURLToPath(new URL('./poems-explanations.json', import.meta.url));
 const defaultArt = fileURLToPath(new URL('./poems-art.json', import.meta.url));
+const defaultCovers = fileURLToPath(new URL('./poems-covers.json', import.meta.url));
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.json': 'application/json; charset=utf-8' };
 
@@ -302,6 +303,38 @@ export function loadArt(poems, path = defaultArt) {
 }
 
 /**
+ * 封面（poems-covers.json，scripts/poems/build-covers.mjs 生成）：{ id: 版本号 }。图本身不进仓库：
+ * 配了 base（POEMS_COVER_BASE，生产环境的 OSS 地址）就从那里取；没配就用本机 dir 里的（只认文件真在的）。
+ * 返回 { covers: id → { sm, lg }, origin: 页面要放行的图片来源（OSS 的 origin，本机时为空） }。
+ */
+export function loadCovers(poems, { path = defaultCovers, base = '', dir = '' } = {}) {
+  const covers = new Map();
+  let origin = '';
+  let prefix = '/poems/covers';
+  if (base) {
+    try {
+      const url = new URL(base);
+      if (url.protocol !== 'https:' && url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') throw new Error('protocol');
+      origin = url.origin;
+      prefix = `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      console.warn('POEMS_COVER_BASE 不是 https 网址，不用它，改用本机的封面。');
+      base = '';
+    }
+  }
+  if (!existsSync(path)) return { covers, origin: '' };
+  const file = JSON.parse(readFileSync(path, 'utf8'));
+  for (const poem of poems) {
+    const v = file[poem.id];
+    if (typeof v !== 'string' || !/^[0-9a-f]{8,16}$/.test(v)) continue;
+    if (!base && !(existsSync(join(dir, `${poem.id}.webp`)) && existsSync(join(dir, `${poem.id}-sm.webp`)))) continue;
+    const id = encodeURIComponent(poem.id);
+    covers.set(poem.id, { sm: `${prefix}/${id}-sm.webp?v=${v}`, lg: `${prefix}/${id}.webp?v=${v}` });
+  }
+  return { covers, origin: base && covers.size ? origin : '' };
+}
+
+/**
  * 检查模型的讲解，不对就抛错（调用方重试一次，再不对就 502）。
  * 逐行意思的行数必须对上；拼音哪一行字数对不上，那一行就不显示拼音（null），其他照常用。
  * 字词注释只留原文里真有的。
@@ -340,7 +373,8 @@ async function readJson(stream, max) {
  * to the same-origin page.
  */
 export function createPoems({ token, model = {}, dataDir, libraryPath = join(dataDir, 'poems.db'), schoolPath = defaultSchool,
-  levelsPath = defaultLevels, explanationsPath = defaultExplanations, artPath = defaultArt, tts = null, webDir = defaultWebDir, fetchImpl = fetch, now = Date.now }) {
+  levelsPath = defaultLevels, explanationsPath = defaultExplanations, artPath = defaultArt, coversPath = defaultCovers, coverBase = '',
+  coverDir = join(dataDir, 'poem-covers'), tts = null, webDir = defaultWebDir, fetchImpl = fetch, now = Date.now }) {
   const school = loadSchoolPoems(schoolPath);
   const levels = loadLevelPoems(levelsPath, school);
   // 课本古诗加上考级里课本没有的诗：都是整理过的版本，按 id 能打开，查找时排在诗库前面。
@@ -349,6 +383,7 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
   const library = openLibrary(libraryPath);
   const shipped = loadShippedExplanations(explanationsPath);
   const art = loadArt(curated, artPath);
+  const { covers, origin: coverOrigin } = loadCovers(curated, { path: coversPath, base: coverBase, dir: coverDir });
   const audioDir = join(dataDir, 'poem-audio');
   const db = openDatabase(join(dataDir, 'littlebear.db'));
   const cacheGet = db.prepare('SELECT explanation FROM poem_explanations WHERE key = ?');
@@ -410,7 +445,7 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
   }
 
   const schoolSummary = p => ({ id: p.id, title: p.title, author: p.author, dynasty: p.dynasty, first: p.lines[0],
-    ...(p.school ? { school: p.school } : { level: p.level }) });
+    ...(p.school ? { school: p.school } : { level: p.level }), ...(covers.has(p.id) ? { cover: covers.get(p.id) } : {}) });
 
   function home() {
     const books = [];
@@ -550,7 +585,18 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
     }
   }
 
+  /** 本机的封面（没配 OSS 时）：/poems/covers/<id>.webp 和 <id>-sm.webp，只给清单里有的。 */
+  async function cover(req, res, path) {
+    const match = /^\/poems\/covers\/([a-z0-9]{1,16})(-sm)?\.webp$/.exec(path);
+    if (!match || !covers.has(match[1]) || coverOrigin) return send(res, 404, { error: 'not_found' });
+    try {
+      const body = await readFile(join(coverDir, `${match[1]}${match[2] ?? ''}.webp`));
+      send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=2592000' });
+    } catch { send(res, 404, { error: 'not_found' }); }
+  }
+
   async function page(req, res, path) {
+    if (path.startsWith('/poems/covers/')) return cover(req, res, path);
     let relative;
     try { relative = normalize(decodeURIComponent(path.slice('/poems/'.length) || 'index.html')); } catch { return send(res, 404, { error: 'not_found' }); }
     if (relative.split(sep).includes('..') || relative.startsWith(sep) || relative.includes('\0')) return send(res, 404, { error: 'not_found' });
@@ -564,7 +610,8 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
       send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': type, 'Cache-Control': cache,
         // SVG 被直接打开时也不许跑脚本、连外部资源（发布前已经检查过，这里再挡一层）。
         ...(type === 'image/svg+xml' ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" } : {}),
-        ...(type.startsWith('text/html') ? { 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'" } : {}) });
+        // 封面放在 OSS 上时，页面要能从那里加载图片。
+        ...(type.startsWith('text/html') ? { 'Content-Security-Policy': `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:${coverOrigin ? ` ${coverOrigin}` : ''}; media-src 'self' blob:; object-src 'none'; base-uri 'none'` } : {}) });
     } catch { send(res, 404, { error: 'not_found' }); }
   }
 
@@ -604,6 +651,7 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
         else {
           // 讲过的诗把讲解和拼音一起带上，页面不用再等；没有拼音时页面再要（POST /v1/poems/pinyin）。课本诗带上配图。
           send(res, 200, { ...poem, explanation: cachedExplanation(poem), pinyin: cachedPinyin(poem), art: art.get(poem.id) ?? [],
+            cover: covers.get(poem.id) ?? null,
             explainable: fits(poem, EXPLAIN_LIMITS), pinyinable: fits(poem, PINYIN_LIMITS), speakable: !!tts && fits(poem, PINYIN_LIMITS) });
         }
       } else send(res, 404, { error: 'not_found' });

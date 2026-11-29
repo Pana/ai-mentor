@@ -20,7 +20,7 @@ const poemsTts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process
   resourceId: process.env.VOLC_TTS_RESOURCE_ID, speaker: process.env.POEMS_TTS_SPEAKER || process.env.VOLC_TTS_SPEAKER,
   url: process.env.VOLC_TTS_URL, speechRate: Number(process.env.POEMS_TTS_SPEECH_RATE ?? -15), format: 'mp3' });
 const poems = createPoems({ token: process.env.TUTOR_DEVICE_TOKEN, dataDir: process.env.DATA_DIR || './data',
-  libraryPath: process.env.POEMS_DB || undefined, tts: poemsTts,
+  libraryPath: process.env.POEMS_DB || undefined, tts: poemsTts, coverBase: process.env.POEMS_COVER_BASE || '',
   model: { ...model, model: process.env.POEMS_MODEL_NAME || model.model, thinking: process.env.POEMS_MODEL_THINKING || 'disabled' } });
 const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (process.env.DATA_DIR || './data') + '/android-updates', token: process.env.TUTOR_DEVICE_TOKEN, ...model,
   visionModel: process.env.MODEL_VISION_NAME || '', imagesSupported: process.env.MODEL_SUPPORTS_IMAGES !== 'false',

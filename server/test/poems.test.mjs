@@ -53,7 +53,7 @@ const goodExplanation = lines => ({
   feeling: '想家。', story: '', poet: '唐朝诗人。'
 });
 
-async function setup(t, { replies = [], library = true, schoolList = school, levels = levelList, shippedFile = {}, artFile = {}, tts = null } = {}) {
+async function setup(t, { replies = [], library = true, schoolList = school, levels = levelList, shippedFile = {}, artFile = {}, coversFile = {}, coverFiles = [], coverBase = '', tts = null } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'poems-'));
   const webDir = join(dataDir, 'web');
   mkdirSync(webDir);
@@ -67,13 +67,17 @@ async function setup(t, { replies = [], library = true, schoolList = school, lev
   writeFileSync(explanationsPath, JSON.stringify(typeof shippedFile === 'function' ? shippedFile(loadSchoolPoems(schoolPath)) : shippedFile));
   const artPath = join(dataDir, 'art.json');
   writeFileSync(artPath, JSON.stringify(typeof artFile === 'function' ? artFile(loadSchoolPoems(schoolPath)) : artFile));
+  const coversPath = join(dataDir, 'covers.json');
+  writeFileSync(coversPath, JSON.stringify(coversFile));
+  mkdirSync(join(dataDir, 'poem-covers'));
+  for (const name of coverFiles) writeFileSync(join(dataDir, 'poem-covers', name), Buffer.from('RIFF0000WEBP'));
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push(JSON.parse(init.body));
     const content = replies.shift();
     return new Response(JSON.stringify({ choices: [{ message: { content: typeof content === 'string' ? content : JSON.stringify(content) } }] }));
   };
-  const poems = createPoems({ token, model, dataDir, schoolPath, levelsPath, explanationsPath, artPath, tts, webDir, fetchImpl });
+  const poems = createPoems({ token, model, dataDir, schoolPath, levelsPath, explanationsPath, artPath, coversPath, coverBase, tts, webDir, fetchImpl });
   const server = createGateway({ token, poems });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -391,4 +395,47 @@ test('raster poem art (jpg/webp/png) is served with the matching extension and m
   assert.equal(image.status, 200);
   assert.equal(image.headers.get('content-type'), 'image/jpeg');
   assert.equal(image.headers.get('content-security-policy'), null);
+});
+
+test('covers come from the local folder when no OSS address is set, only for files that are there', async t => {
+  const { base, get } = await setup(t, {
+    coversFile: { s1b01: 'aabbccdd', s2a01: 'not-a-version', s2a02: '11223344', k1a01: '55667788' },
+    coverFiles: ['s1b01.webp', 's1b01-sm.webp', 's2a01.webp', 's2a01-sm.webp', 's2a02.webp', 'k1a01.webp', 'k1a01-sm.webp'] });
+
+  const home = (await get('/v1/poems/home')).body;
+  const byId = new Map([...home.school.flatMap(b => b.poems), ...home.levels.flatMap(l => l.poems)].map(p => [p.id, p]));
+  assert.deepEqual(byId.get('s1b01').cover, { sm: '/poems/covers/s1b01-sm.webp?v=aabbccdd', lg: '/poems/covers/s1b01.webp?v=aabbccdd' });
+  assert.equal(byId.get('s2a01').cover, undefined, 'a bad version is ignored');
+  assert.equal(byId.get('s2a02').cover, undefined, 'the small picture is missing');
+  assert.equal(byId.get('k1a01').cover.sm, '/poems/covers/k1a01-sm.webp?v=55667788');
+  assert.equal((await get('/v1/poems/poem/s1b01')).body.cover.lg, '/poems/covers/s1b01.webp?v=aabbccdd');
+  assert.equal((await get('/v1/poems/poem/s2a01')).body.cover, null);
+  assert.equal((await get('/v1/poems/search?q=静夜思')).body.school[0].cover.sm, '/poems/covers/s1b01-sm.webp?v=aabbccdd');
+
+  const image = await fetch(`${base}/poems/covers/s1b01-sm.webp?v=aabbccdd`);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get('content-type'), 'image/webp');
+  assert.match(image.headers.get('cache-control'), /max-age/);
+  for (const path of ['/poems/covers/s2a02.webp', '/poems/covers/s9z99.webp', '/poems/covers/..%2Fcovers.json', '/poems/covers/s1b01.png']) {
+    assert.equal((await fetch(`${base}${path}`)).status, 404, path);
+  }
+  const page = await fetch(`${base}/poems/`);
+  assert.match(page.headers.get('content-security-policy'), /img-src 'self' data:;/);
+});
+
+test('with an OSS address the covers point there, the page may load them, and the local route is off', async t => {
+  const { base, get } = await setup(t, { coversFile: { s1b01: 'aabbccdd' }, coverBase: 'https://bucket.oss-cn-hangzhou.aliyuncs.com/poem-covers/' });
+  assert.deepEqual((await get('/v1/poems/poem/s1b01')).body.cover, {
+    sm: 'https://bucket.oss-cn-hangzhou.aliyuncs.com/poem-covers/s1b01-sm.webp?v=aabbccdd',
+    lg: 'https://bucket.oss-cn-hangzhou.aliyuncs.com/poem-covers/s1b01.webp?v=aabbccdd' });
+  const page = await fetch(`${base}/poems/`);
+  assert.match(page.headers.get('content-security-policy'), /img-src 'self' data: https:\/\/bucket\.oss-cn-hangzhou\.aliyuncs\.com;/);
+  assert.equal((await fetch(`${base}/poems/covers/s1b01.webp`)).status, 404);
+});
+
+test('an OSS address that is not https is not used', async t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const { get } = await setup(t, { coversFile: { s1b01: 'aabbccdd' }, coverFiles: ['s1b01.webp', 's1b01-sm.webp'], coverBase: 'http://bucket.example.com/covers' });
+  assert.equal((await get('/v1/poems/poem/s1b01')).body.cover.sm, '/poems/covers/s1b01-sm.webp?v=aabbccdd');
+  assert.equal(warn.mock.callCount(), 1);
 });

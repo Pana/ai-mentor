@@ -52,8 +52,23 @@ function pickVoice() {
 }
 if ('speechSynthesis' in window) { pickVoice(); speechSynthesis.addEventListener?.('voiceschanged', pickVoice); }
 let speakRun = 0;
+// 绘本里暂停时是一个等着“继续”的 promise：读诗在每一段开始前等它。
+let gate = null;
+function pauseSpeaking(on) {
+  if (on && !gate) {
+    let open; gate = new Promise(resolve => { open = resolve; }); gate.open = open;
+    player?.audio.pause();
+    if ('speechSynthesis' in window) speechSynthesis.pause();
+  } else if (!on && gate) {
+    const waiting = gate; gate = null; waiting.open();
+    // 两段之间暂停的，上一段已经放完，不能再放一遍。
+    if (player && !player.audio.ended) player.audio.play().catch(() => {});
+    if ('speechSynthesis' in window) speechSynthesis.resume();
+  }
+}
 function stopSpeaking() {
   speakRun++;
+  if (gate) { gate.open(); gate = null; }
   if ('speechSynthesis' in window) speechSynthesis.cancel();
   if (player) { player.audio.pause(); player.done(); player = null; }
   document.querySelectorAll('.line.reading').forEach(n => n.classList.remove('reading'));
@@ -91,6 +106,7 @@ async function playPoem(poem, onPart, onProgress = () => {}) {
   for (let i = 0; i < count; i++) {
     let url;
     try { url = await next; } catch { return i > 0; }
+    while (gate && run === speakRun) await gate;
     if (run !== speakRun) { URL.revokeObjectURL(url); return true; }
     next = i + 1 < count ? fetchAudio(poem.id, i + 1) : null;
     next?.catch(() => {});
@@ -116,7 +132,7 @@ function speakParts(parts, { rate = 0.85, onPart = () => {} } = {}) {
   if (!('speechSynthesis' in window)) return Promise.resolve();
   stopSpeaking();
   const run = speakRun;
-  return parts.reduce((chain, text, i) => chain.then(() => new Promise(resolve => {
+  return parts.reduce((chain, text, i) => chain.then(async () => { while (gate && run === speakRun) await gate; }).then(() => new Promise(resolve => {
     if (run !== speakRun) return resolve();
     onPart(i);
     const u = new SpeechSynthesisUtterance(text);
@@ -129,6 +145,7 @@ function speakParts(parts, { rate = 0.85, onPart = () => {} } = {}) {
 // ---------- 路由 ----------
 let home = null;   // /v1/poems/home 的结果
 function route() {
+  closeOverlay();
   stopSpeaking();
   const hash = location.hash.replace(/^#/, '') || '/';
   const [path, query = ''] = hash.split('?');
@@ -195,10 +212,15 @@ function poemItem(p, { showGrade = false, showLevel = false } = {}) {
   if (p.school?.kind && p.school.kind !== '课文') badges.push(el('span', { class: 'badge' }, p.school.kind));
   if (p.school && showGrade) badges.push(el('span', { class: 'badge' }, `${GRADES[p.school.grade - 1]}年级${p.school.term}`));
   for (const b of p.books ?? []) if (b !== '水墨唐诗') badges.push(el('span', { class: 'badge done' }, b));
-  return el('a', { class: 'item', href: `#/poem/${encodeURIComponent(p.id)}` },
-    el('span', { class: 'item-title' }, p.title, ...badges),
-    el('span', { class: 'item-meta' }, [p.dynasty && `〔${p.dynasty}〕`, p.author, p.form && ` · ${p.form}`].filter(Boolean).join('')),
-    el('span', { class: 'item-first' }, p.first));
+  // 课本和考级的诗有封面：卡片上面是封面小图（画上写着诗，这里只当画看），下面是题目。
+  // 还没做封面的课本、考级诗先放一块写着题目的底色，免得一排卡片高低不齐。诗库里的诗没有封面，还是纯文字卡片。
+  const cover = p.cover ? el('img', { class: 'item-cover', src: p.cover.sm, alt: '', width: 480, height: 268, loading: 'lazy', decoding: 'async' })
+    : p.school || p.level ? el('span', { class: 'item-cover blank', 'aria-hidden': 'true' }, p.title) : null;
+  return el('a', { class: `item${cover ? ' with-cover' : ''}`, href: `#/poem/${encodeURIComponent(p.id)}` }, cover,
+    el('span', { class: 'item-body' },
+      el('span', { class: 'item-title' }, p.title, ...badges),
+      el('span', { class: 'item-meta' }, [p.dynasty && `〔${p.dynasty}〕`, p.author, p.form && ` · ${p.form}`].filter(Boolean).join('')),
+      el('span', { class: 'item-first' }, p.first)));
 }
 
 // ---------- 诗库 ----------
@@ -333,7 +355,14 @@ async function showPoem(id) {
   }
   poemState.poem = poem; poemState.explanation = poem.explanation; poemState.rows = poem.pinyin ?? null;
   const linesBox = el('div', { class: 'poem-lines', lang: 'zh-CN' });
-  const gallery = poem.art?.length ? makeGallery(poem) : null;
+  // 孩子翻到哪张画，就把这张画画的诗句轻轻标出来（读诗的时候不标，免得和“读到哪句”的高亮打架）。
+  let reading = false, reads = 0;
+  const markScene = n => {
+    linesBox.querySelectorAll('.ch.scene').forEach(c => c.classList.remove('scene'));
+    if (reading || n < 0) return;
+    linesBox.querySelectorAll('.ch').forEach(c => c.classList.toggle('scene', sceneAt(poem.art, Number(c.dataset.line), Number(c.dataset.at)) === n));
+  };
+  const gallery = poem.art?.length ? makeGallery(poem, { onChange: markScene, onOpen: n => openViewer(poem, n) }) : null;
   const pickedBar = el('div', { class: 'picked-bar', hidden: true });
   const pinyinButton = el('button', { class: 'btn', type: 'button', 'aria-pressed': String(poemState.pinyin), onclick: () => {
     poemState.pinyin = !poemState.pinyin; store.set('pinyin', poemState.pinyin);
@@ -346,13 +375,19 @@ async function showPoem(id) {
       if (i >= 0) gallery?.follow(i - 1, 0);
     };
     const parts = [`${poem.title}，${poem.dynasty ? poem.dynasty + '，' : ''}${poem.author}`, ...poem.lines];
-    if (!poem.speakable) return speakParts(parts, { onPart: highlight });
-    readButton.textContent = '🔊 准备中…';
-    const played = await playPoem(poem, i => { readButton.textContent = '🔊 读诗'; highlight(i); },
-      (i, progress) => { if (i > 0) gallery?.follow(i - 1, progress); });
-    readButton.textContent = '🔊 读诗';
-    if (!played) speakParts(parts, { onPart: highlight });
+    // 连点两次时，先开始的那次结束得晚也不能把“正在读”清掉。
+    const mine = ++reads;
+    reading = true; markScene(-1);
+    if (poem.speakable) {
+      readButton.textContent = '🔊 准备中…';
+      const played = await playPoem(poem, i => { readButton.textContent = '🔊 读诗'; highlight(i); },
+        (i, progress) => { if (i > 0) gallery?.follow(i - 1, progress); });
+      readButton.textContent = '🔊 读诗';
+      if (!played) await speakParts(parts, { onPart: highlight });
+    } else await speakParts(parts, { onPart: highlight });
+    if (mine === reads) reading = false;
   } }, '🔊 读诗');
+  const storyButton = gallery ? el('button', { class: 'btn primary', type: 'button', onclick: () => openStory(poem) }, '📖 绘本') : null;
   const explainBox = el('div', { class: 'explain' });
   const explainButton = el('button', { class: 'btn primary', type: 'button', onclick: () => loadExplanation(explainBox, explainButton, linesBox) }, '🐻 小熊讲一讲');
 
@@ -376,7 +411,7 @@ async function showPoem(id) {
         el('a', { href: `#/author/${encodeURIComponent(poem.author)}?d=${encodeURIComponent(poem.dynasty || '')}` }, poem.author),
         poem.form ? ` · ${poem.form}` : ''),
       linesBox, pickedBar,
-      el('div', { class: 'poem-tools' }, readButton, pinyinButton, poem.explainable && !poem.explanation ? explainButton : null),
+      el('div', { class: 'poem-tools' }, storyButton, readButton, pinyinButton, poem.explainable && !poem.explanation ? explainButton : null),
       !poem.explainable ? el('p', { class: 'note' }, '这首诗太长了，小熊暂时还讲不了。') : null,
       notes)),
     explainBox);
@@ -386,56 +421,193 @@ async function showPoem(id) {
     pickChar(event, linesBox, pickedBar);
     // 点到哪个字，就翻到画那一句的图。
     const node = event.target.closest('.ch');
-    if (node && gallery) gallery.show(gallery.sceneAt(Number(node.dataset.line), Number(node.dataset.at)));
+    if (node && gallery) gallery.show(sceneAt(poem.art, Number(node.dataset.line), Number(node.dataset.at)));
   });
   if (poem.explanation) renderExplanation(explainBox, poem.explanation, linesBox);
 }
 
+const smooth = () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+
+/** 第 line 行、at 处（0–1）对应的是哪张图：开始位置不晚于它的最后一张。 */
+function sceneAt(art, line, at) {
+  let found = 0;
+  art.forEach((a, n) => { if (a.line < line || (a.line === line && a.at <= at + 1e-6)) found = n; });
+  return found;
+}
+
 /**
- * 课本诗的配图：一张一屏，左右滑动，下面的小圆点也能点。每张图从 art[n].line 行的 art[n].at 处开始（服务端按句算好），
- * 点字、读诗时 follow/show 翻到对应的那张。
+ * 一张一屏、横着滑的一排图：show(n) 翻到第 n 张，翻到别的张（手指滑的或程序翻的）时调用 onChange(n)。
+ * 程序翻页的平滑滚动途中，滚动位置还在半路，不按它改（否则会闪一下）；到了或过一会儿再跟着手指走。
  */
-function makeGallery(poem) {
-  const art = poem.art;
-  const smooth = () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
-  const track = el('div', { class: 'art-track' }, art.map((a, n) =>
-    el('img', { src: a.src, alt: `第 ${n + 1} 幅画：${a.caption}`, width: 800, height: 600, decoding: 'async', draggable: 'false' })));
-  const dots = art.length > 1 ? el('div', { class: 'art-dots' }, art.map((a, n) =>
-    el('button', { type: 'button', 'aria-label': `第 ${n + 1} 幅：${a.caption}`, onclick: () => show(n) }))) : null;
-  let current = -1, followed = -1;
-  // 程序翻页的平滑滚动途中，滚动位置还在半路，不按它改圆点（否则会闪一下）；到了或过一会儿再跟着手指走。
-  let target = null, targetTimer = 0;
-  const mark = n => {
-    if (n === current) return;
-    current = n;
-    dots?.querySelectorAll('button').forEach((b, k) => b.setAttribute('aria-current', String(k === n)));
-  };
-  function show(n) {
-    if (n < 0 || n >= art.length) return;
-    target = n; clearTimeout(targetTimer); targetTimer = setTimeout(() => { target = null; }, 1000);
-    track.scrollTo({ left: n * track.clientWidth, behavior: smooth() });
-    mark(n);
-  }
-  /** 第 line 行、at 处（0–1）对应的是哪张图：开始位置不晚于它的最后一张。 */
-  function sceneAt(line, at) {
-    let found = 0;
-    art.forEach((a, n) => { if (a.line < line || (a.line === line && a.at <= at + 1e-6)) found = n; });
-    return found;
-  }
-  // 读诗时只在该换图的时候翻，孩子自己滑走了也不会每一下都被拉回来。
-  function follow(line, at) {
-    const n = line < 0 ? 0 : sceneAt(line, at);
-    if (n !== followed) { followed = n; show(n); }
-  }
+function pager(track, count, onChange) {
+  let current = -1, target = null, timer = 0;
+  const mark = n => { if (n !== current) { current = n; onChange(n); } };
   track.addEventListener('scroll', () => {
     if (!track.clientWidth) return;
     const at = track.scrollLeft / track.clientWidth;
     if (target !== null) { if (Math.abs(at - target) > .02) return; target = null; }
     mark(Math.round(at));
   }, { passive: true });
-  mark(0);
-  const node = el('figure', { class: 'art', 'aria-label': `《${poem.title}》的配图，共 ${art.length} 幅` }, track, dots);
-  return { node, show, follow, sceneAt };
+  return {
+    get current() { return current; },
+    mark,
+    show(n, { instant = false } = {}) {
+      if (n < 0 || n >= count) return;
+      target = n; clearTimeout(timer); timer = setTimeout(() => { target = null; }, 1000);
+      track.scrollTo({ left: n * track.clientWidth, behavior: instant ? 'auto' : smooth() });
+      mark(n);
+    }
+  };
+}
+
+/**
+ * 课本诗的配图：一张一屏，左右滑动，下面的小圆点和两边的箭头（电脑上）也能翻，点图全屏看。
+ * 每张图从 art[n].line 行的 art[n].at 处开始（服务端按句算好），点字、读诗时 show/follow 翻到对应的那张。
+ */
+function makeGallery(poem, { onChange = () => {}, onOpen = () => {} } = {}) {
+  const art = poem.art;
+  // 第一张马上要，后面的滑到附近再下载。
+  const track = el('div', { class: 'art-track' }, art.map((a, n) =>
+    el('img', { src: a.src, alt: `第 ${n + 1} 幅画：${a.caption}`, width: 800, height: 600, decoding: 'async', draggable: 'false',
+      loading: n ? 'lazy' : null, onclick: () => onOpen(n) })));
+  const dots = art.length > 1 ? el('div', { class: 'art-dots' }, art.map((a, n) =>
+    el('button', { type: 'button', 'aria-label': `第 ${n + 1} 幅：${a.caption}`, onclick: () => pages.show(n) }))) : null;
+  const prev = el('button', { class: 'art-nav prev', type: 'button', 'aria-label': '上一幅', onclick: () => pages.show(pages.current - 1) }, '‹');
+  const next = el('button', { class: 'art-nav next', type: 'button', 'aria-label': '下一幅', onclick: () => pages.show(pages.current + 1) }, '›');
+  let quiet = true;
+  const pages = pager(track, art.length, n => {
+    dots?.querySelectorAll('button').forEach((b, k) => b.setAttribute('aria-current', String(k === n)));
+    prev.hidden = n <= 0; next.hidden = n >= art.length - 1;
+    if (!quiet) onChange(n);
+  });
+  pages.mark(0);
+  quiet = false;
+  let followed = -1;
+  // 读诗时只在该换图的时候翻，孩子自己滑走了也不会每一下都被拉回来。
+  function follow(line, at) {
+    const n = line < 0 ? 0 : sceneAt(art, line, at);
+    if (n !== followed) { followed = n; pages.show(n); }
+  }
+  const node = el('figure', { class: 'art', 'aria-label': `《${poem.title}》的配图，共 ${art.length} 幅，点图可以放大` },
+    el('div', { class: 'art-frame' }, track, prev, next), dots);
+  return { node, show: n => pages.show(n), follow };
+}
+
+// ---------- 全屏：看画、绘本 ----------
+let overlay = null;   // 换页面时关掉
+/** 盖住整页的一层（Esc 或 × 关掉），关掉后焦点回到打开它的按钮。 */
+function showOverlay(cls, label, children, { onKey, onClose } = {}) {
+  closeOverlay();
+  const before = document.activeElement;
+  const closeButton = el('button', { class: 'overlay-close', type: 'button', 'aria-label': '关闭', onclick: () => closeOverlay() }, '×');
+  const node = el('div', { class: `overlay ${cls}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': label }, ...children, closeButton);
+  const keydown = event => {
+    if (event.key === 'Escape') { event.preventDefault(); closeOverlay(); } else onKey?.(event);
+  };
+  document.addEventListener('keydown', keydown);
+  document.documentElement.classList.add('locked');
+  document.body.append(node);
+  closeButton.focus({ preventScroll: true });
+  overlay = { node, close() {
+    document.removeEventListener('keydown', keydown);
+    node.remove();
+    document.documentElement.classList.remove('locked');
+    onClose?.();
+    if (before?.isConnected) before.focus({ preventScroll: true });
+  } };
+  return node;
+}
+function closeOverlay() { const open = overlay; overlay = null; open?.close(); }
+
+/** 全屏看画：左右滑、方向键或箭头翻，下面是这张画画的诗句。 */
+function openViewer(poem, start = 0) {
+  const art = poem.art;
+  const track = el('div', { class: 'viewer-track' }, art.map((a, n) =>
+    el('img', { src: a.src, alt: `第 ${n + 1} 幅画：${a.caption}`, decoding: 'async', draggable: 'false' })));
+  const caption = el('p', { class: 'viewer-caption', lang: 'zh-CN' });
+  const count = el('span', { class: 'viewer-count' });
+  const prev = el('button', { class: 'art-nav prev', type: 'button', 'aria-label': '上一幅', onclick: () => pages.show(pages.current - 1) }, '‹');
+  const next = el('button', { class: 'art-nav next', type: 'button', 'aria-label': '下一幅', onclick: () => pages.show(pages.current + 1) }, '›');
+  const pages = pager(track, art.length, n => {
+    caption.textContent = art[n].caption;
+    count.textContent = art.length > 1 ? `${n + 1} / ${art.length}` : '';
+    prev.hidden = n <= 0; next.hidden = n >= art.length - 1;
+  });
+  showOverlay('viewer', `《${poem.title}》的配图`, [track, prev, next, el('div', { class: 'viewer-foot' }, caption, count)], {
+    onKey: event => {
+      if (event.key === 'ArrowLeft') pages.show(pages.current - 1);
+      if (event.key === 'ArrowRight') pages.show(pages.current + 1);
+    } });
+  pages.show(start, { instant: true });
+}
+
+/**
+ * 绘本：全屏，先看封面（读题目），然后跟着朗读一张一张换画，画面慢慢推近，字幕跟着声音一个字一个字亮起来。
+ * 必须在点击里同步调用（playPoem 要在点击里先出声，iPad 才允许之后放）。
+ */
+function openStory(poem) {
+  const art = poem.art;
+  const offset = poem.cover ? 1 : 0;
+  const slides = [...(poem.cover ? [{ src: poem.cover.lg, alt: `《${poem.title}》的封面` }] : []),
+    ...art.map((a, n) => ({ src: a.src, alt: `第 ${n + 1} 幅画：${a.caption}` }))];
+  const stage = el('div', { class: 'story-stage' }, slides.map(s =>
+    el('div', { class: 'story-slide' }, el('img', { src: s.src, alt: s.alt, decoding: 'async', draggable: 'false' }))));
+  // 没有封面时，第一张画上叠题目（封面上本来就写着题目）。
+  const title = el('div', { class: 'story-title', hidden: true }, el('b', {}, poem.title),
+    el('span', {}, [poem.dynasty && `〔${poem.dynasty}〕`, poem.author].filter(Boolean).join('')));
+  const subtitle = el('p', { class: 'story-sub', lang: 'zh-CN' });
+  const pauseButton = el('button', { class: 'story-pause', type: 'button', onclick: () => setPaused(!paused) }, '暂停');
+  const end = el('div', { class: 'story-end', hidden: true },
+    el('button', { class: 'btn primary', type: 'button', onclick: () => start() }, '🔁 再看一遍'),
+    el('button', { class: 'btn', type: 'button', onclick: () => closeOverlay() }, '关闭'));
+  const node = showOverlay('story', `绘本：《${poem.title}》`, [stage, title, el('div', { class: 'story-bottom' }, subtitle, pauseButton), end], {
+    onClose: () => stopSpeaking(),
+    onKey: event => { if (event.key === ' ' && event.target === document.body) { event.preventDefault(); setPaused(!paused); } } });
+
+  let shown = -1, chars = [], paused = false;
+  // 换画：新的一张淡入并重新开始慢慢推近；刚换下去的那张一边淡出一边接着动，免得一下跳回原样。
+  function show(k) {
+    if (k === shown) return;
+    [...stage.children].forEach((s, i) => { if (i !== shown) s.classList.remove('live'); s.classList.remove('on'); });
+    shown = k;
+    const slide = stage.children[k];
+    void slide.offsetWidth;
+    slide.classList.add('live', 'on');
+  }
+  function setLine(text, lit) {
+    subtitle.replaceChildren(...[...text].map(c => el('span', { class: isHan(c) ? `c${lit ? ' lit' : ''}` : '' }, c)));
+    chars = [...subtitle.querySelectorAll('.c')];
+  }
+  function onPart(i, lit = false) {
+    if (i < 0) { end.hidden = false; pauseButton.hidden = true; chars.forEach(c => c.classList.add('lit')); return; }
+    if (i === 0) { title.hidden = !!poem.cover; subtitle.replaceChildren(); show(0); return; }
+    title.hidden = true;
+    setLine(poem.lines[i - 1], lit);
+    show(offset + sceneAt(art, i - 1, 0));
+  }
+  function onProgress(i, progress) {
+    if (i < 1) return;
+    show(offset + sceneAt(art, i - 1, progress));
+    const lit = Math.floor(progress * (chars.length + 1));
+    chars.forEach((c, k) => c.classList.toggle('lit', k < lit));
+  }
+  function setPaused(on) {
+    paused = on;
+    node.classList.toggle('paused', on);
+    pauseButton.textContent = on ? '继续' : '暂停';
+    pauseSpeaking(on);
+  }
+  function start() {
+    setPaused(false);
+    end.hidden = true; pauseButton.hidden = false; shown = -1;
+    const parts = [`${poem.title}，${poem.dynasty ? poem.dynasty + '，' : ''}${poem.author}`, ...poem.lines];
+    // 系统语音不知道读到第几个字，整句一起亮。
+    const fallback = () => speakParts(parts, { onPart: i => onPart(i, true) });
+    if (!poem.speakable) { fallback(); return; }
+    onPart(0);
+    playPoem(poem, i => onPart(i), onProgress).then(played => { if (!played && overlay?.node === node) fallback(); });
+  }
+  start();
 }
 
 /** 没讲过的诗打开时还没有拼音：单独请小熊标一下（几秒），标好的服务端会存下来。 */
@@ -504,6 +676,7 @@ async function loadExplanation(box, button, linesBox) {
 
 function renderExplanation(box, ex, linesBox) {
   const { poem } = poemState;
+  const art = poem.art ?? [];
   // 讲解各段不再有 🔊：浏览器自带的语音读得不好，只有“读诗”用云端语音。
   const section = (cls, icon, title, ...content) => el('section', { class: `card ex ${cls}` }, el('h2', {}, `${icon} ${title}`), ...content);
   const highlight = word => {
@@ -527,11 +700,15 @@ function renderExplanation(box, ex, linesBox) {
 
   // 没有的段落（比如没有“写诗的小故事”）是 null：replaceChildren 会把 null 当成文字“null”显示，先去掉。
   box.replaceChildren(...[
-    section('scene', '🎨', '诗里的画面', el('p', {}, ex.scene),
-      // 有配图的课本诗，画在诗的上面；其他诗先留个位置。
-      poemState.poem?.art?.length ? null : el('div', { class: 'picture', 'aria-hidden': 'true' }, '这里以后会有一幅画')),
+    section('scene', '🎨', '诗里的画面', el('p', {}, ex.scene)),
+    // 有配图的诗，每张画放在它画的那一句前面，点一下全屏看。
     section('', '📖', '一句一句读懂',
-      el('ol', { class: 'meanings' }, poem.lines.map((line, i) => el('li', {}, el('span', { class: 'orig' }, line), el('span', { class: 'mean' }, ex.lines[i]))))),
+      el('ol', { class: 'meanings' }, poem.lines.flatMap((line, i) => [
+        ...(art.some(a => a.line === i) ? [el('li', { class: 'meaning-pics' }, art.map((a, n) => a.line === i
+          ? el('button', { type: 'button', 'aria-label': `放大看第 ${n + 1} 幅画`, onclick: () => openViewer(poem, n) },
+            el('img', { src: a.src, alt: `第 ${n + 1} 幅画：${a.caption}`, width: 800, height: 600, loading: 'lazy', decoding: 'async' }))
+          : null))] : []),
+        el('li', {}, el('span', { class: 'orig' }, line), el('span', { class: 'mean' }, ex.lines[i]))]))),
     words ? section('', '🔍', '难懂的字词', words) : null,
     ex.feeling ? section('', '💭', '诗人想告诉我们', el('p', {}, ex.feeling)) : null,
     ex.story ? section('', '📜', '写诗的小故事', el('p', {}, ex.story)) : null,
