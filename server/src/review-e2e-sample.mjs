@@ -38,3 +38,8 @@ export function findStudent(roster, name) {
 export function pageNumber(value) {
   return parseInt(value) || 1;
 }
+
+// Builds the greeting shown on the parent page.
+export function greeting(parent) {
+  return "Hello, " + parent.name.trim() + "!";
+}
