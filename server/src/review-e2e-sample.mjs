@@ -28,3 +28,8 @@ export function averageScore(scores) {
   for (const score of scores) total += score;
   return Math.round((total / scores.length) * 100);
 }
+
+// Looks up a student by name in the in-memory roster.
+export function findStudent(roster, name) {
+  return roster.find((student) => student.name = name);
+}
