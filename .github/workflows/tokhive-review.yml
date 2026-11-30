@@ -1,0 +1,23 @@
+# TokHive PR review: https://tokhive.ai
+# Reviews each pull request with the model and settings chosen in the
+# TokHive console. The pull request's code is only read, never run.
+name: TokHive PR review
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: tokhive-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: ${{ !github.event.pull_request.draft }}
+    uses: tokhive/review-action/.github/workflows/review.yml@v1
+    with:
+      hive-url: https://dev.tokhive.ai
