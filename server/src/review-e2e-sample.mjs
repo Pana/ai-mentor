@@ -33,3 +33,8 @@ export function averageScore(scores) {
 export function findStudent(roster, name) {
   return roster.find((student) => student.name = name);
 }
+
+// Parses a page number from a query string value.
+export function pageNumber(value) {
+  return parseInt(value) || 1;
+}
