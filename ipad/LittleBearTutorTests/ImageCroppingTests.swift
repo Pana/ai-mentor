@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import XCTest
 @testable import LittleBearTutor
@@ -69,6 +70,86 @@ final class ImageCroppingTests: XCTestCase {
         XCTAssertEqual(ExternalCamera.normalized(360), 0)
         XCTAssertEqual(ExternalCamera.normalized(450), 90)
         XCTAssertEqual(ExternalCamera.normalized(-90), 270)
+    }
+
+    // Corners from real photos of an open booklet on a desk (1400×945, normalized, origin bottom left).
+    private let segmented = PaperQuad(topLeft: CGPoint(x: 0.31, y: 0.88), topRight: CGPoint(x: 0.72, y: 0.88),
+                                      bottomRight: CGPoint(x: 0.69, y: 0.45), bottomLeft: CGPoint(x: 0.32, y: 0.48))
+    private let rectangle = PaperQuad(topLeft: CGPoint(x: 0.32, y: 0.87), topRight: CGPoint(x: 0.71, y: 0.88),
+                                      bottomRight: CGPoint(x: 0.68, y: 0.46), bottomLeft: CGPoint(x: 0.32, y: 0.48))
+    /// The same photo where the segmenter put the bottom-left corner 15% off: straightening it would cut off the page's bottom left.
+    private let skewed = PaperQuad(topLeft: CGPoint(x: 0.31, y: 0.88), topRight: CGPoint(x: 0.72, y: 0.88),
+                                   bottomRight: CGPoint(x: 0.69, y: 0.45), bottomLeft: CGPoint(x: 0.24, y: 0.62))
+    private let aspect: CGFloat = 1400.0 / 945
+
+    func testAgreeingDetectorsStraightenTheAccurateRectangle() {
+        XCTAssertEqual(PaperCrop.plan(rectangle: rectangle, document: segmented, aspect: aspect), .straighten(rectangle.grown(by: 0.03)))
+    }
+
+    func testRectangleElsewhereFallsBackToThePage() {
+        let desk = PaperQuad(topLeft: CGPoint(x: 0.0, y: 1.0), topRight: CGPoint(x: 0.6, y: 1.0),
+                             bottomRight: CGPoint(x: 0.6, y: 0.4), bottomLeft: CGPoint(x: 0.0, y: 0.4))
+        XCTAssertEqual(PaperCrop.plan(rectangle: desk, document: segmented, aspect: aspect), .straighten(segmented.grown(by: 0.06)))
+        XCTAssertNil(PaperCrop.plan(rectangle: desk, document: nil, aspect: aspect), "a rectangle alone is not trusted")
+    }
+
+    func testOddOutlineIsCutAsABoxThatKeepsTheWholePage() throws {
+        XCTAssertFalse(skewed.isPaperShaped(aspect: aspect))
+        guard case .box(let box)? = PaperCrop.plan(rectangle: nil, document: skewed, aspect: aspect) else { return XCTFail("expected a box") }
+        // Every real corner of the page is inside the cut.
+        for corner in segmented.corners { XCTAssertTrue(box.contains(corner), "\(corner) cut off") }
+    }
+
+    func testTiltedPageIsPaperShaped() {
+        // A 600×760 sheet turned 20° in a 1600×1200 photo.
+        let turn = 20 * CGFloat.pi / 180, centre = CGPoint(x: 800, y: 600)
+        let corners = [(-300, 380), (300, 380), (300, -380), (-300, -380)].map { (x: CGFloat, y: CGFloat) in
+            CGPoint(x: (centre.x + x * cos(turn) - y * sin(turn)) / 1600, y: (centre.y + x * sin(turn) + y * cos(turn)) / 1200)
+        }
+        let quad = PaperQuad(topLeft: corners[0], topRight: corners[1], bottomRight: corners[2], bottomLeft: corners[3])
+        XCTAssertTrue(quad.isPaperShaped(aspect: 1600.0 / 1200))
+        XCTAssertEqual(PaperCrop.plan(rectangle: nil, document: quad, aspect: 1600.0 / 1200), .straighten(quad.grown(by: 0.06)))
+    }
+
+    func testNoPageOrAnOddSizedOneKeepsTheWholePhoto() {
+        XCTAssertNil(PaperCrop.plan(rectangle: nil, document: nil, aspect: aspect))
+        let tiny = PaperQuad(topLeft: CGPoint(x: 0.4, y: 0.6), topRight: CGPoint(x: 0.6, y: 0.6),
+                             bottomRight: CGPoint(x: 0.6, y: 0.4), bottomLeft: CGPoint(x: 0.4, y: 0.4))
+        XCTAssertNil(PaperCrop.plan(rectangle: nil, document: tiny, aspect: aspect), "too small to be a page")
+        let whole = PaperQuad(topLeft: CGPoint(x: 0.02, y: 0.98), topRight: CGPoint(x: 0.98, y: 0.98),
+                              bottomRight: CGPoint(x: 0.98, y: 0.02), bottomLeft: CGPoint(x: 0.02, y: 0.02))
+        XCTAssertNil(PaperCrop.plan(rectangle: nil, document: whole, aspect: aspect), "already fills the picture")
+    }
+
+    func testStraightenedPageHasThePagesShape() throws {
+        let photo = try XCTUnwrap(solid(CGSize(width: 1400, height: 945)).cgImage)
+        let page = try XCTUnwrap(PaperCrop.straighten(photo, to: rectangle))
+        // Longer top/bottom edge 0.39 × 1400 ≈ 546 px; longer side 0.42 × 945 ≈ 397 px.
+        XCTAssertEqual(Double(page.width), 546, accuracy: 3)
+        XCTAssertEqual(Double(page.height), 397, accuracy: 3)
+        let box = try XCTUnwrap(PaperCrop.cut(photo, to: CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5)))
+        XCTAssertEqual([box.width, box.height], [700, 473])
+    }
+
+    func testBlankPhotoIsKeptWhole() {
+        let photo = solid(CGSize(width: 800, height: 600))
+        XCTAssertTrue(ImageCropper.paper(photo) === photo)
+    }
+
+    func testPhotoSizeIsTheBiggestUpToTwelveMegapixels() {
+        let d = { (w: Int32, h: Int32) in CMVideoDimensions(width: w, height: h) }
+        let pick = CameraController.photoDimensions([d(1920, 1080), d(3840, 2160), d(4032, 3024), d(8064, 6048)])
+        XCTAssertEqual(pick.map { [$0.width, $0.height] }, [4032, 3024])
+        XCTAssertEqual(CameraController.photoDimensions([d(8064, 6048)]).map { [$0.width, $0.height] }, [8064, 6048])
+        XCTAssertNil(CameraController.photoDimensions([]))
+    }
+
+    func testDeskPagesKeepMorePixels() throws {
+        let photo = solid(CGSize(width: 3840, height: 2160))
+        let desk = try XCTUnwrap(PhotoStore.homeworkPhoto(photo, longSide: PhotoStore.deskLongSide))
+        let phone = try XCTUnwrap(PhotoStore.homeworkPhoto(photo))
+        XCTAssertEqual(UIImage(data: desk.jpeg)?.size.width, 2400)
+        XCTAssertEqual(UIImage(data: phone.jpeg)?.size.width, 1400)
     }
 
     /// Share of red in the image's average colour.

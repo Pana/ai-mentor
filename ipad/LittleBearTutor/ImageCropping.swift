@@ -85,6 +85,13 @@ enum ImageCropper {
         return UIImage(cgImage: cropped)
     }
 
+    /// A desk-camera photo cut down to the sheet of paper in it and straightened (see `PaperCrop`), or the whole
+    /// photo when no page was found.
+    static func paper(_ image: UIImage) -> UIImage {
+        guard let cg = upright(image).cgImage, let page = PaperCrop.paper(cg) else { return image }
+        return UIImage(cgImage: page)
+    }
+
     #if DEBUG
     /// A generated worksheet photo so UI tests can exercise cropping and recognition without a camera.
     static func sampleHomework() -> UIImage {

@@ -89,6 +89,7 @@ xcodebuild -project LittleBearTutor.xcodeproj -scheme LittleBearTutor \
 | `StudyTools.swift` | 语音输入（优先本机识别）、朗读、学习计时 |
 | `PhotoCapture.swift` | 摄像头预览（含 USB-C 外接摄像头）、拍照、框选流程；外接摄像头插拔、旋转设置，以及页面内嵌的桌面摄像头 `DeskCameraPanel`（点一下就拍） |
 | `ImageCropping.swift` | 框选计算与图片裁剪 |
+| `PaperCrop.swift` | 桌面摄像头照片自动找纸张、摆正（没把握时少裁或不裁） |
 
 ### 本地服务联调
 

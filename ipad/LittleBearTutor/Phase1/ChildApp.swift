@@ -568,7 +568,7 @@ struct SubmitPhotosView: View {
                     if external.isConnected && pages.count < 6 {
                         // USB desk camera: live picture right here, one tap per page, the iPad stays on its stand.
                         DeskCameraPanel(buttonTitle: pages.isEmpty ? "拍第 1 页" : "拍第 \(pages.count + 1) 页",
-                                        hint: "把写好的这一页放在摄像头下面，点一下画面就能拍") { addImage($0) }
+                                        hint: "把写好的这一页放在摄像头下面，点一下画面就能拍") { addImage($0, longSide: PhotoStore.deskLongSide) }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         if !pages.isEmpty {
                             ScrollView(.horizontal) {
@@ -636,8 +636,8 @@ struct SubmitPhotosView: View {
         addImage(image)
     }
 
-    private func addImage(_ image: UIImage) {
-        guard pages.count < 6, let photo = PhotoStore.homeworkPhoto(image) else { return }
+    private func addImage(_ image: UIImage, longSide: CGFloat = PhotoStore.homeworkLongSide) {
+        guard pages.count < 6, let photo = PhotoStore.homeworkPhoto(image, longSide: longSide) else { return }
         pages.append(photo)
     }
 

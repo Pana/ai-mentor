@@ -82,6 +82,25 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     }
     static var hasCamera: Bool { !discover().isEmpty }
 
+    /// The USB camera format with the most pixels that still previews smoothly (15 fps or more); ties go to the faster one.
+    static func sharpestFormat(_ formats: [AVCaptureDevice.Format]) -> AVCaptureDevice.Format? {
+        func pixels(_ f: AVCaptureDevice.Format) -> Int {
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return Int(d.width) * Int(d.height)
+        }
+        func fps(_ f: AVCaptureDevice.Format) -> Double { f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0 }
+        let smooth = formats.filter { fps($0) >= 15 }
+        return (smooth.isEmpty ? formats : smooth).max { (pixels($0), fps($0)) < (pixels($1), fps($1)) }
+    }
+
+    /// The biggest still the format can take, capped at about 12 MP: plenty for a page, and it keeps a 48 MP back
+    /// camera from producing photos many times larger than any upload needs.
+    static func photoDimensions(_ supported: [CMVideoDimensions]) -> CMVideoDimensions? {
+        let pixels = { (d: CMVideoDimensions) in Int(d.width) * Int(d.height) }
+        let capped = supported.filter { pixels($0) <= 12_600_000 }
+        return (capped.isEmpty ? supported.min { pixels($0) < pixels($1) } : capped.max { pixels($0) < pixels($1) })
+    }
+
     private static func rank(_ device: AVCaptureDevice) -> Int {
         if device.deviceType == .external { return 0 }
         return device.position == .back ? 1 : 2
@@ -152,7 +171,18 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
                 if !self.session.outputs.contains(self.output), self.session.canAddOutput(self.output) { self.session.addOutput(self.output) }
                 ok = self.session.outputs.contains(self.output)
             }
+            if ok, device.deviceType == .external, let format = Self.sharpestFormat(device.formats),
+               (try? device.lockForConfiguration()) != nil {
+                // A USB camera's `.photo` preset is often 1080p or lower; pick its biggest picture instead (the session
+                // switches itself to `.inputPriority`).
+                device.activeFormat = format
+                device.unlockForConfiguration()
+            }
             self.session.commitConfiguration()
+            // After the commit, so the output already follows the new format and accepts its sizes.
+            if ok, let largest = Self.photoDimensions(device.activeFormat.supportedMaxPhotoDimensions) {
+                self.output.maxPhotoDimensions = largest
+            }
             if ok && !self.session.isRunning { self.session.startRunning() }
             DispatchQueue.main.async {
                 guard self.current?.uniqueID == device.uniqueID else { return }
@@ -212,7 +242,9 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
                 }
             }
             self.softwareTurn = turn
-            self.output.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+            let settings = AVCapturePhotoSettings()
+            if self.output.maxPhotoDimensions.width > 0 { settings.maxPhotoDimensions = self.output.maxPhotoDimensions }
+            self.output.capturePhoto(with: settings, delegate: self)
         }
     }
 }
@@ -276,7 +308,8 @@ private struct ShutterFlash: ViewModifier {
 // MARK: - Desk camera inside a page
 
 /// Live picture from the USB desk camera, shown right in the page. A tap anywhere on it (or on the big button) takes
-/// the photo, so the iPad can stay on its stand. Show it only while `ExternalCamera.shared.isConnected`.
+/// the photo, so the iPad can stay on its stand. Each photo is cut down to the sheet of paper in it (the whole photo
+/// when none is found) before `onPhoto`. Show it only while `ExternalCamera.shared.isConnected`.
 struct DeskCameraPanel: View {
     var buttonTitle = "拍这一页"
     var hint = "点一下画面就能拍"
@@ -332,8 +365,17 @@ struct DeskCameraPanel: View {
     private func shoot() {
         guard camera.status == .running, !camera.capturing else { return }
         shots += 1
-        camera.capture(onPhoto)
+        let deliver = onPhoto
+        camera.capture { photo in
+            // Cut the photo down to the page off the main thread; a serial queue keeps quick shots in order.
+            Self.paperQueue.async {
+                let page = ImageCropper.paper(photo)
+                DispatchQueue.main.async { deliver(page) }
+            }
+        }
     }
+
+    private static let paperQueue = DispatchQueue(label: "cn.littlebear.camera.paper", qos: .userInitiated)
 
     private func note(_ title: String, _ detail: String) -> some View {
         VStack(spacing: 10) {
