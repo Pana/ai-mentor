@@ -102,6 +102,9 @@ struct PhotoStore {
     /// A homework page is read on a phone: 1400 px on the long side at quality 0.7 keeps handwriting legible at about
     /// a quarter of the bytes of `gatewayJPEG` (a real page went from 1.2 MB to about 300 KB).
     static let homeworkLongSide: CGFloat = 1400
+    /// A desk-camera page is already cut down to the paper and is meant for AI reading as well as a parent's eyes, so it
+    /// keeps more pixels: small handwriting, decimal points and tone marks survive. About 0.5–1 MB at quality 0.7.
+    static let deskLongSide: CGFloat = 2400
     static let homeworkQuality = 0.7
     /// What `PUT /v1/files/<id>` accepts for an image, with room to spare.
     static let homeworkMaxBytes = 2_000_000
@@ -111,8 +114,8 @@ struct PhotoStore {
     static let thumbnailMaxBytes = 300_000
 
     /// A photo prepared for a homework upload: the page itself and its list thumbnail.
-    static func homeworkPhoto(_ image: UIImage) -> HomeworkPhoto? {
-        guard let page = render(image, longSide: homeworkLongSide) else { return nil }
+    static func homeworkPhoto(_ image: UIImage, longSide: CGFloat = homeworkLongSide) -> HomeworkPhoto? {
+        guard let page = render(image, longSide: longSide) else { return nil }
         guard let jpeg = encode(page, from: homeworkQuality, maxBytes: homeworkMaxBytes) else { return nil }
         // Drawn from the page (not the camera original), so both have the same aspect ratio and a red-pen overlay drawn
         // over the page lines up over the thumbnail too.

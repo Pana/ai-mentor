@@ -408,11 +408,15 @@ data class DraftItem(
         cameraFile?.let { path -> val file = java.io.File(path); if (ok) scope.launch { Photos.prepare(context, Uri.fromFile(file))?.let(onAdd); file.delete() } else file.delete() }
         cameraFile = null
     }
+    // The app declares CAMERA (for the desk camera), so the system camera may only be opened once it is granted.
+    val cameraGate = rememberCameraGate { store.reportError("没有相机权限，请从相册选择。") }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton({ gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = room > 0) { Text(galleryLabel) }
         OutlinedButton({
-            val file = Photos.captureFile(context); cameraFile = file.absolutePath
-            try { camera.launch(FileProvider.getUriForFile(context, "${context.packageName}.files", file)) } catch (_: Exception) { store.reportError("无法打开相机，请从相册选择。") }
+            cameraGate {
+                val file = Photos.captureFile(context); cameraFile = file.absolutePath
+                try { camera.launch(FileProvider.getUriForFile(context, "${context.packageName}.files", file)) } catch (_: Exception) { store.reportError("无法打开相机，请从相册选择。") }
+            }
         }, enabled = room > 0) { Text(cameraLabel) }
     }
 }
