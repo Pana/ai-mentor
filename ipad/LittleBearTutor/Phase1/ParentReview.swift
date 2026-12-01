@@ -8,10 +8,20 @@ import UIKit
 // MARK: - Grading: mark up each page, then grade and comment
 
 enum MarkTool: String, CaseIterable, Identifiable {
-    case pen, check, circle
+    /// 拖动 marks nothing: one finger moves a zoomed page, or turns pages when not zoomed.
+    case move, pen, check, circle
     var id: String { rawValue }
-    var label: String { switch self { case .pen: "红笔"; case .check: "打勾"; case .circle: "圈出" } }
-    var icon: String { switch self { case .pen: "pencil.tip"; case .check: "checkmark"; case .circle: "circle" } }
+    var label: String { switch self { case .move: "拖动"; case .pen: "红笔"; case .check: "打勾"; case .circle: "圈出" } }
+    var icon: String { switch self { case .move: "hand.point.up.left"; case .pen: "pencil.tip"; case .check: "checkmark"; case .circle: "circle" } }
+    var stamps: Bool { self == .check || self == .circle }
+    /// How the page reacts to fingers with this tool, shown under the tools.
+    func hint(pages: Int) -> String {
+        switch self {
+        case .move: pages > 1 ? "单指拖动放大的页面，没放大时左右滑动翻页" : "单指拖动放大的页面，两指张开放大"
+        case .pen: "单指画红笔，两指拖动和放大"
+        case .check, .circle: "点一下\(label)，放大后单指拖动页面"
+        }
+    }
 }
 
 /// Red-pen drawings per page, with an undo history and PNG export at the photo's displayed frame.
@@ -30,7 +40,7 @@ enum MarkTool: String, CaseIterable, Identifiable {
         switch tool {
         case .check: points = [CGPoint(x: p.x - 16, y: p.y), CGPoint(x: p.x - 5, y: p.y + 13), CGPoint(x: p.x + 20, y: p.y - 18)]
         case .circle: points = (0...36).map { i in let a = Double(i) / 36 * 2 * .pi; return CGPoint(x: p.x + 34 * cos(a), y: p.y + 24 * sin(a)) }
-        case .pen: return
+        case .pen, .move: return
         }
         let strokePoints = points.enumerated().map { i, point in
             PKStrokePoint(location: point, timeOffset: Double(i) * 0.01, size: CGSize(width: 5, height: 5), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
@@ -119,8 +129,8 @@ struct AnnotationCanvas: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
         canvas.drawingGestureRecognizer.isEnabled = tool == .pen
-        coordinator.tap?.isEnabled = tool != .pen
-        // With the pen one finger draws, so moving a zoomed page takes two; with a stamp tool one finger moves it.
+        coordinator.tap?.isEnabled = tool.stamps
+        // With the pen one finger draws, so moving a zoomed page takes two; with 拖动 or a stamp tool one finger moves it.
         canvas.panGestureRecognizer.minimumNumberOfTouches = tool == .pen ? 2 : 1
         if canvas.imageView.image !== image { canvas.imageView.image = image }
         if coordinator.resetToken != resetToken {
@@ -172,8 +182,8 @@ struct AnnotatePage: View {
     let page: Int
     @ObservedObject var model: AnnotationModel
     let tool: MarkTool
+    @Binding var zoomed: Bool
     @State private var image: UIImage?
-    @State private var zoomed = false
     @State private var resetToken = 0
 
     var body: some View {
@@ -212,8 +222,14 @@ struct ReviewFlow: View {
     let submission: Submission
     @StateObject private var marks = AnnotationModel()
     @State private var page = 0
+    @State private var scrolledPage: Int? = 0
+    @State private var zoomedPages: Set<Int> = []
     @State private var tool = MarkTool.pen
     @State private var grading = false
+
+    private var pageCount: Int { submission.fileIds.count }
+    /// Swiping turns pages only when it can't mean anything else: not with the pen (it draws) and not on a zoomed page (it moves the page).
+    private var canSwipePages: Bool { pageCount > 1 && tool != .pen && !zoomedPages.contains(page) }
 
     var body: some View {
         NavigationStack {
@@ -224,18 +240,36 @@ struct ReviewFlow: View {
                 ToolbarItem(placement: .cancellationAction) {
                     if grading && item.isOffline { Button("批注") { grading = false } } else { Button("取消") { dismiss() } }
                 }
+                if item.isOffline && !grading && pageCount > 1 {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button { turn(to: page - 1) } label: { Image(systemName: "chevron.left") }.disabled(page == 0).accessibilityLabel("上一页")
+                        Button { turn(to: page + 1) } label: { Image(systemName: "chevron.right") }.disabled(page >= pageCount - 1).accessibilityLabel("下一页")
+                    }
+                }
             }
         }
     }
 
     private var annotate: some View {
         VStack(spacing: 0) {
-            TabView(selection: $page) {
-                ForEach(Array(submission.fileIds.enumerated()), id: \.offset) { index, file in
-                    AnnotatePage(fileId: file, page: index, model: marks, tool: tool).padding(12).tag(index)
+            // A paging scroll view rather than a page TabView, so swiping can be switched off while the fingers mark or move the page.
+            GeometryReader { geo in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 0) {
+                        ForEach(Array(submission.fileIds.enumerated()), id: \.offset) { index, file in
+                            AnnotatePage(fileId: file, page: index, model: marks, tool: tool, zoomed: zoomBinding(index))
+                                .padding(12)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .id(index)
+                        }
+                    }
+                    .scrollTargetLayout()
                 }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $scrolledPage)
+                .scrollDisabled(!canSwipePages)
             }
-            .tabViewStyle(.page(indexDisplayMode: submission.fileIds.count > 1 ? .always : .never))
+            .onChange(of: scrolledPage) { _, value in if let value { page = value } }
             VStack(spacing: 12) {
                 HStack {
                     ForEach(MarkTool.allCases) { t in
@@ -254,7 +288,7 @@ struct ReviewFlow: View {
                     .accessibilityIdentifier("tool-undo")
                     .disabled(!marks.canUndo(page))
                 }
-                Text("两指张开放大看细节").font(.caption).foregroundStyle(Color(hex: 0xD9D2C5))
+                Text(tool.hint(pages: pageCount)).font(.caption).foregroundStyle(Color(hex: 0xD9D2C5))
                 Button("下一步：打分") { grading = true }.buttonStyle(PrimaryButtonStyle(height: 50)).frame(maxWidth: .infinity)
             }
             .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 8).background(Color(hex: 0x26241F))
@@ -264,6 +298,15 @@ struct ReviewFlow: View {
         .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationTitle("\(SubjectStyle.label(item.subject)) · 第 \(page + 1) / \(submission.fileIds.count) 页")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func zoomBinding(_ index: Int) -> Binding<Bool> {
+        Binding(get: { zoomedPages.contains(index) }, set: { if $0 { zoomedPages.insert(index) } else { zoomedPages.remove(index) } })
+    }
+
+    private func turn(to index: Int) {
+        guard (0..<pageCount).contains(index) else { return }
+        withAnimation { scrolledPage = index }
     }
 }
 
