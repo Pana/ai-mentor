@@ -542,7 +542,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
     }
     val desk = rememberDeskCamera()
     fun addDeskPhoto(jpeg: ByteArray, turn: Int) = scope.launch {
-        val photo = withContext(Dispatchers.Default) { Photos.prepare(turn) { jpeg.inputStream() } }
+        val photo = withContext(Dispatchers.Default) { Photos.prepare(turn, Photos.DESK_SIDE) { jpeg.inputStream() } }
         if (photo == null) store.reportError("这张照片读不出来，再拍一次吧。") else if (pages.size < 6) pages.add(photo)
     }
     Column(Modifier.fillMaxSize()) {

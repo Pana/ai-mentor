@@ -111,6 +111,9 @@ object Photos {
     private const val MAX_BYTES = 1_900_000
     /** A page stays readable at 1400 px on the long side; about 300 KB instead of about 1 MB at 2000 px / 86. */
     const val PAGE_SIDE = 1400
+    /** A desk-camera page is shot at the camera's full size and meant for AI reading as well as a parent's eyes, so
+     * it keeps more pixels: small handwriting, decimal points and tone marks survive. About 0.5–1 MB at quality 70. */
+    const val DESK_SIDE = 2400
     const val PAGE_QUALITY = 70
     /** What the server keeps as `/v1/files/<id>/thumb`: about 10–40 KB, at most 300 KB. */
     const val THUMB_SIDE = 480
@@ -126,8 +129,8 @@ object Photos {
      * [open] gives a fresh stream of the original each time (bounds, pixels and EXIF are read separately).
      * [turn] is an extra clockwise rotation in degrees, for the USB desk camera, whose JPEGs carry no orientation.
      */
-    fun prepare(turn: Int = 0, open: () -> InputStream?): PreparedPhoto? = try {
-        page(open, turn = turn)?.let { bitmap ->
+    fun prepare(turn: Int = 0, maxSide: Int = PAGE_SIDE, open: () -> InputStream?): PreparedPhoto? = try {
+        page(open, maxSide, turn)?.let { bitmap ->
             val data = jpeg(bitmap, PAGE_QUALITY)
             // Made from the same upright page, so it has the page's aspect ratio and the red-pen overlay lines up on it.
             val thumb = data?.let { thumbnail(bitmap) }

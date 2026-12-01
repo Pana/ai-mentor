@@ -93,14 +93,20 @@ object DeskCameras {
     fun turn(context: Context): Int = normalized(rotation(context) + 90).also { prefs(context).edit().putInt(ROTATION, it).apply() }
     fun normalized(degrees: Int): Int = ((degrees / 90 % 4) + 4) % 4 * 90
 
-    /** One size both the preview and the photo can use, so the camera decodes each frame once. Pages are kept at
-     * 1400 px, so about 1080p is plenty; falls back to the smallest size when every size is larger. */
-    fun chooseSize(preview: List<Size>, jpeg: List<Size>, maxSide: Int = 1920): Size? {
-        val shared = preview.filter { p -> jpeg.any { it.width == p.width && it.height == p.height } }
-        val pool = shared.ifEmpty { preview }
+    /** The live picture: the biggest size up to about 1080p (smooth, and plenty for a screen), or the smallest
+     * when every size is larger. Prefers a shape [photo] also has, so the preview shows what the photo will hold. */
+    fun previewSize(preview: List<Size>, photo: Size?, maxSide: Int = 1920): Size? {
+        fun sameShape(s: Size) = photo == null || s.width.toLong() * photo.height == s.height.toLong() * photo.width
+        val pool = preview.filter(::sameShape).ifEmpty { preview }
         return pool.filter { maxOf(it.width, it.height) <= maxSide }.maxByOrNull { it.width.toLong() * it.height }
             ?: pool.minByOrNull { it.width.toLong() * it.height }
     }
+
+    /** The still: the camera's biggest JPEG up to about 12 MP (a 4K desk camera gives 3840×2160), so the page keeps
+     * its detail after it is cut out of the desk around it; the smallest when every size is bigger. */
+    fun photoSize(jpeg: List<Size>, maxPixels: Long = 12_600_000): Size? =
+        jpeg.filter { it.width.toLong() * it.height <= maxPixels }.maxByOrNull { it.width.toLong() * it.height }
+            ?: jpeg.minByOrNull { it.width.toLong() * it.height }
 
     /**
      * Matrix for a [TextureView] of [viewWidth]×[viewHeight] showing a [buffer] turned [degrees] clockwise, fitted
@@ -183,13 +189,15 @@ private class DeskCameraSession(context: Context, private val cameraId: String, 
     private var surface: Surface? = null
     private var pending: ((ByteArray?) -> Unit)? = null
     private var closed = false
+    /** The live picture's buffer size. */
     val size: Size?
+    /** The still photo's size: the camera's biggest, independent of the preview. */
+    private val photoSize: Size?
 
     init {
-        size = try {
-            val map = manager.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            DeskCameras.chooseSize(map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty(), map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
-        } catch (_: Exception) { null }
+        val map = try { manager.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) } catch (_: Exception) { null }
+        photoSize = DeskCameras.photoSize(map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
+        size = DeskCameras.previewSize(map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty(), photoSize)
     }
 
     private fun post(status: DeskStatus) = main.post { if (!closed) onStatus(status) }
@@ -198,7 +206,8 @@ private class DeskCameraSession(context: Context, private val cameraId: String, 
         val size = size ?: run { post(DeskStatus.FAILED); return@post }
         texture.setDefaultBufferSize(size.width, size.height)
         val preview = Surface(texture).also { surface = it }
-        val jpeg = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2).also { reader = it }
+        val still = photoSize ?: size
+        val jpeg = ImageReader.newInstance(still.width, still.height, ImageFormat.JPEG, 2).also { reader = it }
         jpeg.setOnImageAvailableListener({ r ->
             val bytes = try { r.acquireLatestImage()?.use { image -> val buffer = image.planes[0].buffer; ByteArray(buffer.remaining()).also { buffer.get(it) } } } catch (_: Exception) { null }
             val done = pending; pending = null
