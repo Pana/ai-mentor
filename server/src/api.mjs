@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import { createReadStream, createWriteStream, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { openDatabase, transaction } from './db.mjs';
@@ -101,6 +101,8 @@ const json = value => JSON.stringify(value);
 const list = value => JSON.parse(value || '[]');
 
 const onlineKinds = ['TIMER', 'RECORDING', 'VIDEO'];
+/** How long an upload may wait for the homework, submission or review that uses it before {@link sweepFiles} removes it. */
+export const FILE_GRACE_MS = 24 * 3600_000;
 // A list thumbnail is about 480 px on the long side, 10–40 KB.
 const THUMB_MAX = 300_000;
 
@@ -164,6 +166,32 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       rmSync(join(dataDir, 'files', familyId, id), { force: true });
       rmSync(join(dataDir, 'files', familyId, `${id}.thumb`), { force: true });
     }
+  }
+  /**
+   * Removes uploads that nothing refers to. The apps upload files before the homework, submission or review that uses
+   * them, so a save that fails half way leaves its files behind. Only files untouched for `graceMs` go: an upload whose
+   * save is still on its way is kept, and a child's queued submission re-uploads its files on every retry, which marks
+   * them as fresh again (see putFile). Also clears `.part` files of uploads the server stopped in the middle of.
+   * Synchronous, so no request can start using a file between finding it unused and deleting it.
+   */
+  function sweepFiles({ graceMs = FILE_GRACE_MS } = {}) {
+    if (closed) return { files: 0, bytes: 0 };
+    const cutoff = now() - graceMs;
+    const unused = q(`SELECT id, family_id, bytes FROM files WHERE created_at < ? AND id NOT IN (
+        SELECT value FROM homework, json_each(homework.attachment_ids)
+        UNION SELECT value FROM submissions, json_each(submissions.file_ids)
+        UNION SELECT value FROM reviews, json_each(reviews.annotation_file_ids))`).all(new Date(cutoff).toISOString());
+    let bytes = 0;
+    for (const row of unused) { deleteFiles(row.family_id, [row.id]); bytes += row.bytes; }
+    const root = join(dataDir, 'files');
+    for (const family of readdirSync(root, { withFileTypes: true })) {
+      if (!family.isDirectory()) continue;
+      for (const name of readdirSync(join(root, family.name))) {
+        const path = join(root, family.name, name);
+        if (name.endsWith('.part') && statSync(path, { throwIfNoEntry: false })?.mtimeMs < cutoff) rmSync(path, { force: true });
+      }
+    }
+    return { files: unused.length, bytes };
   }
   function credit(familyId, childId, minutes, reason, refId) {
     if (minutes <= 0) return;
@@ -819,6 +847,9 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     if (existing) {
       rmSync(part, { force: true });
       if (existing.family_id !== ctx.familyId || existing.sha256 !== sha) fail(409, 'id_conflict');
+      // Sending the same file again (a queued submission retrying) marks it as in use now, so sweepFiles keeps it
+      // until the submission that follows the upload arrives.
+      q('UPDATE files SET created_at = ? WHERE id = ?').run(iso(), id);
       return { id, kind: existing.kind, bytes: existing.bytes };
     }
     renameSync(part, join(dir, id));
@@ -986,5 +1017,5 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     db.close();
   }
 
-  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, close };
+  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, sweepFiles, close };
 }

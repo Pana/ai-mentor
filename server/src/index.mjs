@@ -1,5 +1,5 @@
 import { createGateway } from './gateway.mjs';
-import { createApi } from './api.mjs';
+import { createApi, FILE_GRACE_MS } from './api.mjs';
 import { createHanzi } from './hanzi.mjs';
 import { createPoems } from './poems.mjs';
 import { createVolcAsr } from './volc-asr.mjs';
@@ -27,6 +27,18 @@ const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (pro
   voice: { token: process.env.TUTOR_DEVICE_TOKEN, mock: process.env.VOICE_MOCK === 'true' }, api, hanzi, poems,
   teacher: { asr, tts, model: { apiUrl: model.apiUrl, apiKey: model.apiKey, model: process.env.TEACHER_MODEL_NAME || model.model,
     thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, log: process.env.TEACHER_LOG === '1' } });
+// Uploads nothing refers to (pictures of a save that failed half way) are removed after FILE_SWEEP_GRACE_HOURS, checked
+// a minute after start and then every 6 hours. At least an hour, so a slow save is never cut short.
+const graceHours = Number(process.env.FILE_SWEEP_GRACE_HOURS);
+const fileGraceMs = Number.isFinite(graceHours) && graceHours > 0 ? Math.max(1, graceHours) * 3600_000 : FILE_GRACE_MS;
+const sweepFiles = () => {
+  try {
+    const { files, bytes } = api.sweepFiles({ graceMs: fileGraceMs });
+    if (files) console.log(`Removed ${files} unused uploads (${Math.round(bytes / 1024)} KB)`);
+  } catch (error) { console.error('Unused upload cleanup failed:', error.message); }
+};
+setTimeout(sweepFiles, 60_000).unref();
+setInterval(sweepFiles, 6 * 3600_000).unref();
 const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 8787);
 server.listen(port, host, () => console.log(`LittleBear gateway listening on ${host}:${port}`));

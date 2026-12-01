@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -49,8 +49,49 @@ async function setup(t, { model = {}, fetchImpl } = {}) {
   const submit = async (hw, fields = {}) => call('POST', `/v1/homework/${hw.id}/submissions`, { token: child,
     body: { id: randomUUID(), fileIds: [await upload()], submittedAt: new Date(clock.ms).toISOString(), ...fields } });
   const balance = async () => (await call('GET', `/v1/rewards?childId=${childId}`, { token: child })).body;
-  return { call, clock, parent, child, childId, upload, addHomework, submit, balance, dataDir };
+  return { api, call, clock, parent, child, childId, upload, addHomework, submit, balance, dataDir };
 }
+
+test('unused uploads are removed after the grace period; files in use, fresh uploads and retried uploads stay', async t => {
+  const { api, call, clock, parent, child, upload, addHomework, submit, dataDir } = await setup(t);
+  const familyDir = () => join(dataDir, 'files', readdirSync(join(dataDir, 'files'))[0]);
+  const hour = 3600_000;
+
+  // In use: a homework picture, a submitted photo and a red-pen overlay.
+  const attachment = await upload(jpeg, 'image/jpeg', parent);
+  const hw = await addHomework({ attachmentIds: [attachment] });
+  const submission = (await submit(hw)).body.submissions[0];
+  const overlay = await upload(Buffer.from([1, 2, 3]), 'application/octet-stream', parent);
+  assert.equal((await call('POST', `/v1/submissions/${submission.id}/review`, { token: parent, body: { grade: 'GOOD', annotationFileIds: [overlay] } })).status, 200);
+  // Unused: the pictures of a save that failed after they went up, one with its list thumbnail.
+  const orphan = await upload(jpeg, 'image/jpeg', parent);
+  assert.equal((await call('PUT', `/v1/files/${orphan}/thumb`, { token: parent, raw: jpeg, type: 'image/jpeg' })).status, 200);
+  const queued = await upload();   // a child's photo whose submission is still queued on the tablet
+  const stalePart = join(familyDir(), `${randomUUID()}.${randomUUID()}.part`);
+  writeFileSync(stalePart, 'half an upload');
+  utimesSync(stalePart, new Date(clock.ms - 2 * hour), new Date(clock.ms - 2 * hour));
+
+  // Within the grace period nothing goes, not even the unused files.
+  clock.ms += 23 * hour;
+  assert.deepEqual(api.sweepFiles(), { files: 0, bytes: 0 });
+  // The tablet retries its queued submission: sending the photo again marks it as fresh.
+  assert.equal((await call('PUT', `/v1/files/${queued}`, { token: child, raw: jpeg, type: 'image/jpeg' })).status, 200);
+
+  clock.ms += 2 * hour;
+  assert.deepEqual(api.sweepFiles(), { files: 1, bytes: jpeg.length });
+  assert.equal((await call('GET', `/v1/files/${orphan}`, { token: parent })).status, 404);
+  assert.ok(!existsSync(join(familyDir(), orphan)) && !existsSync(join(familyDir(), `${orphan}.thumb`)), 'blob and thumbnail are deleted');
+  assert.ok(!existsSync(stalePart), 'a stopped upload is cleared');
+  for (const id of [attachment, submission.fileIds[0], overlay, queued]) assert.equal((await call('GET', `/v1/files/${id}`, { token: parent })).status, 200);
+
+  // The retried submission arrives after the sweep and still finds its photo.
+  const second = await addHomework();
+  assert.equal((await call('POST', `/v1/homework/${second.id}/submissions`, { token: child,
+    body: { id: randomUUID(), fileIds: [queued], submittedAt: new Date(clock.ms).toISOString() } })).status, 200);
+  // Two days on, with a short grace period, the files in use are still all there.
+  clock.ms += 48 * hour;
+  assert.deepEqual(api.sweepFiles({ graceMs: hour }), { files: 0, bytes: 0 });
+});
 
 test('family time is computed in Beijing time', () => {
   assert.deepEqual(localParts(Date.parse('2026-11-09T16:30:00Z'), 'Asia/Shanghai'), { date: '2026-11-10', time: '00:30' });
