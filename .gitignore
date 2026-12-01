@@ -20,3 +20,6 @@ ipad/.build/
 ipad/*.xcodeproj/
 ipad/Config/Local.xcconfig
 .claude/
+
+# 古诗封面原图（上传 OSS，不进仓库）
+poem-covers/

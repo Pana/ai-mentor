@@ -11,24 +11,33 @@
 
 | 变量 | 含义 |
 | --- | --- |
-| `PARENT_BOOTSTRAP_TOKEN` | 至少 24 字符的随机串。家长 iPhone 首次使用时用它换取自己的设备凭证；留空则作业 API 不可用 |
+| `PARENT_BOOTSTRAP_TOKEN` | 选填，旧的连接方式：至少 24 字符的随机串，家长手机用它直接连进服务器上最早的家庭。留空时只能用手机号注册登录 |
 | `DATA_DIR` | 数据库与文件目录，默认 `./data` |
 | `MODEL_*` | 与辅导网关共用，用于“AI 整理作业” |
 
-### 设备与鉴权
+### 家庭、账号与设备
 
-1. 家长 iPhone：`POST /v1/devices/bootstrap {token, deviceId, name}`，`token` 为 `PARENT_BOOTSTRAP_TOKEN`，返回家长设备凭证。第一次调用时自动创建家庭。
-2. 家长生成配对码：`POST /v1/devices/pairing-codes`，返回 6 位数字，10 分钟内有效，只能用一次。
-3. 孩子 iPad：`POST /v1/devices/pair {code, deviceId, name}`，返回孩子设备凭证。
-4. 之后所有请求带 `Authorization: Bearer <设备凭证>`。服务端只保存凭证的哈希；家长可以 `DELETE /v1/devices/:id` 撤销设备。
+家庭是基本单位：一个家庭可以有多位家长、多个孩子，数据按家庭隔离。
 
-未登录的 bootstrap / pair 每分钟最多 10 次，每台设备每分钟最多 300 次请求。
+1. 家长注册：`POST /v1/accounts/register {phone, password, name, inviteCode?, deviceId, deviceName}`。手机号是 11 位大陆手机号，密码至少 8 位，`name` 是家人对他的称呼（妈妈、爸爸）。不带邀请码时新建一个家庭；带邀请码时加入发码的家庭。返回这台手机的设备凭证和 `account`。
+2. 家长登录：`POST /v1/accounts/login {phone, password, deviceId, deviceName}`，每台手机各有自己的设备凭证。
+3. 邀请另一位家长：`POST /v1/family/invites` 返回 8 位数字邀请码，24 小时内有效，只能用一次；对方注册时填上。
+4. 孩子：任何一位家长 `PUT /v1/children/:id` 添加；孩子的平板用 6 位配对码连接（`POST /v1/devices/pairing-codes` 生成，10 分钟内有效，只能用一次；`POST /v1/devices/pair {code, deviceId, name}` 换取孩子设备凭证）。
+5. 之后所有请求带 `Authorization: Bearer <设备凭证>`。服务端只保存凭证的哈希；家长可以 `DELETE /v1/devices/:id` 撤销设备，任何设备可以 `DELETE /v1/devices/self` 退出登录。
+6. 旧的连接方式：`POST /v1/devices/bootstrap {token, deviceId, name}`（`token` 为 `PARENT_BOOTSTRAP_TOKEN`）连进服务器上最早的家庭，第一次调用时创建这个家庭。这样连上的手机可以用 `POST /v1/accounts/bind {phone, password, name}` 给家庭补设账号，之后换手机直接登录。
+
+密码用 scrypt（N=16384）加盐保存。未登录的 bootstrap / pair 每分钟最多 10 次；注册和登录合计整个服务器每分钟最多 30 次；同一手机号 15 分钟内输错 5 次密码后暂停登录，直到最早一次满 15 分钟。每台设备每分钟最多 300 次请求。
 
 ### 接口
 
 | 方法与路径 | 角色 | 说明 |
 | --- | --- | --- |
-| `GET /v1/me` | 全部 | 当前设备、家庭、孩子列表、奖励规则、家庭时区的“今天”；家长还会收到 `locks`：各孩子平板的奖励时间锁定状态 |
+| `GET /v1/me` | 全部 | 当前设备、家庭、孩子列表、奖励规则、家庭时区的“今天”；家长还会收到 `locks`（各孩子平板的奖励时间锁定状态）和 `account`（这台手机登录的账号，用家长密钥连接的为 `null`） |
+| `GET /v1/family/parents` | 家长 | 家庭里的家长：`{parents:[{id, name, phone（中间打码）, self, devices}], unboundDevices}`，`unboundDevices` 是用家长密钥连接、没登录账号的家长手机数 |
+| `POST /v1/family/invites` | 家长 | 生成邀请码 `{code, expiresAt}` |
+| `DELETE /v1/family/parents/:id` | 家长 | 把另一位家长移出家庭：删除账号并让他的手机退出登录，不能移出自己（400 `cannot_remove_self`）；孩子和作业不受影响 |
+| `PUT /v1/account` | 家长 | `{name}` 修改自己的称呼 |
+| `POST /v1/account/password` | 家长 | `{oldPassword, newPassword}`；成功后这个账号的其他手机都要重新登录 |
 | `PUT /v1/devices/self/lock` | 孩子 | `{enabled, lockedApps, stalled, adminActive}`：安卓平板的锁定心跳。家长看到的 `problem`：`off`（锁定关了）、`paused`（被系统暂停过）、`silent`（超过一天没报告）。只有家长看到的内容变了才写入变化流 |
 | `GET /v1/children`、`PUT/DELETE /v1/children/:id` | 读：全部；写：家长 | 孩子档案；删除会一并删除作业、每天坚持、奖励和文件 |
 | `POST /v1/homework/parse` | 家长 | `{text, date?}` → `{items:[{subject, content, mode, dueText, dueDate, parentTodo}], message}`，只整理不保存 |
@@ -68,6 +77,12 @@ proxy_send_timeout 1800s;
 
 Caddy 默认不限制请求大小，不用改。
 
+如果 Nginx 是按路径分别转发的（`/v1/`、`/teacher/`、`/hanzi/` 等），家长管理网页 `/parent/` 也要转发到网关。
+
+### 家长管理网页
+
+`/parent/` 是家长在浏览器里用的管理页面（`web/parent/`）：手机号登录注册、孩子、家长和邀请码、孩子设备配对码、已连接设备、我的账号，接口和家长 App 相同。页面带严格的 CSP、不能被其他网站嵌入。说明见 [web/parent/README.md](../web/parent/README.md)。
+
 ## 汉字笔顺字典（小熊写字）
 
 网页在 `/hanzi/`，源码在 `web/hanzi/`，说明见 [web/hanzi/README.md](../web/hanzi/README.md)。
@@ -90,12 +105,14 @@ Caddy 默认不限制请求大小，不用改。
 | 接口 | 鉴权 | 说明 |
 | --- | --- | --- |
 | `GET /poems/` | 无 | 网页 |
-| `GET /v1/poems/home` | 无 | `{school:[{grade, term, poems:[…]}], library:{poems, dynasties, forms, books, tags} \| null}` |
+| `GET /v1/poems/home` | 无 | `{school:[{grade, term, poems:[…]}], levels:[{level, poems:[…]}], library:{poems, dynasties, forms, books, tags} \| null}`；考级清单在 `src/poems-levels.json` |
 | `GET /v1/poems/search?q=&dynasty=&form=&book=&tag=&author=&offset=` | 无 | `{school:[…], poems:[…], more}`，每页 30 首，按名气排；只按文字或诗人找时课本古诗排在最前面 |
 | `GET /v1/poems/authors?dynasty=&q=&offset=` | 无 | 诗人列表，每页 60 位 |
 | `GET /v1/poems/author?name=&dynasty=` | 无 | `{name, dynasty, intro, poems}`，`intro` 是古书里的文言简介 |
-| `GET /v1/poems/poem/<id>` | 无 | 一首诗；`s…` 是课本古诗，`p…` 是诗库。讲过的诗带着 `explanation`；诗库里和课本同题同作者的带 `textbookId` |
-| `POST /v1/poems/explain` | 同源会话或 `TUTOR_DEVICE_TOKEN` | `{id}` → `{pinyin, scene, lines, words, feeling, story, poet}`。诗文由服务端按 id 查出来再交给模型；最长 24 行、400 字；结果存在 `littlebear.db` 的 `poem_explanations` 表，同一首诗只问一次模型。每分钟最多 30 次新讲解 |
+| `GET /v1/poems/poem/<id>` | 无 | 一首诗；`s…` 是课本古诗，`k…` 是考级里课本没有的，`p…` 是诗库。讲过的诗带着 `explanation`；诗库里和课本同题同作者的带 `textbookId` |
+| `POST /v1/poems/explain` | 同源会话或 `TUTOR_DEVICE_TOKEN` | `{id}` → `{pinyin, scene, lines, words, feeling, story, poet}`。诗文由服务端按 id 查出来再交给模型；最长 24 行、400 字；先用随代码发布的 `src/poems-explanations.json`（课本和考级的诗），没有再查 `littlebear.db` 的 `poem_explanations` 表，再没有才问模型并存下来。每分钟最多 30 次新讲解 |
+| `POST /v1/poems/pinyin` | 同源会话或 `TUTOR_DEVICE_TOKEN` | `{id}` → `{pinyin}`，只标拼音（给没讲过的诗）；最长 48 行、800 字；存在同一张表。每分钟最多 60 次新的 |
+| `GET /v1/poems/audio?id=&part=` | 同源会话或 `TUTOR_DEVICE_TOKEN` | 读诗的一段 mp3：`part=0` 是“题目，朝代，作者”，`1…` 是各句。用火山语音合成，存在 `DATA_DIR/poem-audio/`，同一句只合成一次；没配语音合成时 503 `tts_not_configured`。每分钟最多 120 段新的 |
 
 `POEMS_MODEL_NAME` 可单独指定讲诗用的模型，默认用 `MODEL_NAME`；`POEMS_MODEL_THINKING` 同 `HANZI_MODEL_THINKING`，默认 `disabled`。只读接口每分钟最多 600 次。
 
@@ -151,6 +168,8 @@ npm start
 | `TEACHER_MODEL_NAME` | 小熊老师用的模型 ID，默认 `MODEL_NAME` |
 | `POEMS_MODEL_NAME` | 讲古诗用的模型 ID，默认 `MODEL_NAME` |
 | `POEMS_DB` | 诗库文件，默认 `DATA_DIR/poems.db` |
+| `POEMS_TTS_SPEAKER` | 读古诗用的音色，默认 `VOLC_TTS_SPEAKER` |
+| `POEMS_TTS_SPEECH_RATE` | 读古诗的语速，默认 `-15`（比小熊老师慢一点） |
 | `MODEL_VISION_NAME` | 可选。同一供应商下支持图片输入的模型 ID，只用于带照片的请求（拍照识题、带图求助/检查） |
 | `MODEL_SUPPORTS_IMAGES` | 默认 `true`。`MODEL_NAME` 不能看图且未配置 `MODEL_VISION_NAME` 时设为 `false`：带图请求直接返回 422 `images_not_supported`，App 提示改用文字，不再请求上游 |
 | `MODEL_JSON_MODE` | 默认为 `true`，发送 `response_format: {type: "json_object"}`；供应商不支持时设 `false`，仍严格校验返回 JSON |
