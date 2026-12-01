@@ -80,20 +80,35 @@ class HomeworkUnitTest {
         assertEquals("自己一项项填写，填完直接保存。", EntryMode.MANUAL.hint)
     }
 
-    @Test fun picturesAddedWhileFillingInGoWithTheFirstItem() {
+    @Test fun theSheetPicturesStayOffTheManualItems() {
         val form = EntryForm()
         form.manualDrafts.addAll(listOf(DraftItem.blank("2026-11-16"), DraftItem.blank("2026-11-16")))
         form.addImage(PreparedPhoto(byteArrayOf(1), null))
-        assertEquals(listOf(true, false), form.manualDrafts.map { it.attachImages })
-        // The parent's own choice wins after that.
-        form.manualDrafts[0] = form.manualDrafts[0].copy(attachImages = false)
-        form.addImage(PreparedPhoto(byteArrayOf(2), null))
         assertEquals(listOf(false, false), form.manualDrafts.map { it.attachImages })
         repeat(6) { form.addImage(PreparedPhoto(byteArrayOf(3), null)) }
         assertEquals(6, form.images.size)
         form.reset()
         assertTrue(form.images.isEmpty())
         assertEquals(2, form.manualDrafts.size)
+    }
+
+    @Test fun eachItemTakesSixOwnPicturesAndNeverPassesNineWithTheSheet() {
+        val photo = PreparedPhoto(byteArrayOf(1), null)
+        val blank = DraftItem.blank("2026-11-30")
+        assertEquals(6, blank.photoRoom(sharedCount = 0))
+        assertEquals(6, blank.photoRoom(sharedCount = 6))                     // the sheet is switched off
+        assertEquals(3, blank.copy(attachImages = true).photoRoom(6))
+        assertEquals(0, blank.copy(photos = List(6) { photo }).photoRoom(0))
+    }
+
+    @Test fun eachItemGetsOnlyItsOwnPictures() {
+        val ming = RemoteChild("c1", "小明", 2); val hong = RemoteChild("c2", "小红", 3)
+        val a = DraftItem.blank("2026-11-30").copy(content = "口算")
+        val b = DraftItem.blank("2026-11-30").copy(content = "朗读", attachImages = true)
+        val c = DraftItem.blank("2026-11-30").copy(content = "签字")
+        val items = newHomework(listOf(a, b, c), listOf(ming, hong), setOf("c1", "c2"), "", listOf("sheet"), mapOf(a.key to listOf("p1", "p2"), b.key to listOf("p3")))
+        assertEquals(listOf(listOf("p1", "p2"), listOf("sheet", "p3"), emptyList()), items.take(3).map { it.attachmentIds })
+        assertEquals(items.take(3).map { it.attachmentIds }, items.drop(3).map { it.attachmentIds })   // both children get the same files
     }
 
     @Test fun draftsBecomeOneHomeworkPerChildAndItem() {

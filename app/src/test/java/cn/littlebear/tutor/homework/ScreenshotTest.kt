@@ -153,6 +153,8 @@ class ScreenshotTest {
         show(seed("parent"))
         tap("录入"); shot("phone-parent-5-entry")
         tap("手动填写"); shot("phone-parent-5b-entry-manual")
+        tap("本子上写，拍照交"); shot("phone-parent-5c-entry-kind-menu")
+        tap("在线计时"); shot("phone-parent-5d-entry-timer")
         tap("每天坚持"); shot("phone-parent-6-routines")
         tap("奖励"); shot("phone-parent-7-rewards")
     }
