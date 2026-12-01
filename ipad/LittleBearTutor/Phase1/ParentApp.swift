@@ -212,16 +212,7 @@ struct SubmissionSummary: View {
             if let seconds = submission.durationSeconds { Text("\(item.isVideo ? "录像" : "计时") \(seconds / 60) 分 \(seconds % 60) 秒").foregroundStyle(Color.ink2) }
             if item.isRecording, let audio = submission.fileIds.first { AudioPlayerButton(fileId: audio) }
             if item.isVideo, let video = submission.fileIds.first { RemoteVideoPlayer(fileId: video).frame(height: 220).clipShape(RoundedRectangle(cornerRadius: 10)) }
-            if item.isOffline {
-                ScrollView(.horizontal) {
-                    HStack {
-                        ForEach(Array(submission.fileIds.enumerated()), id: \.offset) { index, file in
-                            AnnotatedPage(photo: file, overlay: overlayFile(submission, index), preview: true).frame(width: 120, height: 160)
-                                .background(Color.chip).clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
-            }
+            if item.isOffline { SubmissionPages(submission: submission) }
             if let review = submission.review {
                 HStack(alignment: .top, spacing: 10) {
                     GradeBadge(grade: review.grade, size: 34)
@@ -232,6 +223,36 @@ struct SubmissionSummary: View {
                 }
             }
         }
+    }
+}
+
+/// The handed-in pages, big enough to read: one page fills the row; with several, each takes most of it and the next one peeks in.
+struct SubmissionPages: View {
+    let submission: Submission
+    private static let maxWidth: CGFloat = 480
+
+    var body: some View {
+        if submission.fileIds.count == 1 {
+            page(0).frame(maxWidth: Self.maxWidth).frame(maxWidth: .infinity)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(submission.fileIds.indices, id: \.self) { index in
+                        page(index).containerRelativeFrame(.horizontal) { width, _ in min(width * 0.85, Self.maxWidth) }
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.viewAligned)
+        }
+    }
+
+    private func page(_ index: Int) -> some View {
+        AnnotatedPage(photo: submission.fileIds[index], overlay: overlayFile(submission, index), preview: true)
+            .aspectRatio(3 / 4, contentMode: .fit)
+            .background(Color.chip).clipShape(RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .ignore).accessibilityAddTraits(.isImage)
+            .accessibilityLabel("第 \(index + 1) 页")
     }
 }
 
@@ -258,7 +279,7 @@ struct EditHomeworkView: View {
 
     var body: some View {
         NavigationStack {
-            Form { DraftFields(draft: $draft, images: []) }
+            Form { DraftFields(draft: $draft, sharedCount: 0) }
                 .navigationTitle("修改作业")
                 .keyboardDoneButton()
                 .toolbar {
@@ -312,7 +333,19 @@ struct DraftItem: Identifiable {
     var kind = DoneBy.photo
     var minutes = 10
     var parentTodo = ""
+    /// Whether the 作业单 pictures from AI 整理 go with this item.
     var attachImages = false
+    /// Pictures that belong to this item alone, picked in its own section.
+    var photos: [HomeworkPhoto] = []
+
+    static let maxOwnPhotos = 6
+    /// The server's limit on pictures per homework.
+    static let maxAttachments = 9
+
+    /// How many more pictures this item can take: 6 of its own, and never past the server's 9 with the shared ones.
+    func photoRoom(sharedCount: Int) -> Int {
+        min(Self.maxOwnPhotos, Self.maxAttachments - (attachImages ? sharedCount : 0)) - photos.count
+    }
 
     init() {}
     init(_ parsed: ParsedItem, date: String, attachImages: Bool) {
@@ -334,9 +367,12 @@ func dayBinding(_ text: Binding<String>) -> Binding<Date> {
             set: { text.wrappedValue = Day.string($0, TimeZone(identifier: "UTC")!) })
 }
 
+/// One item's fields. [sharedCount] is how many 作业单 pictures (from AI 整理) the item may switch on; [ownPhotos] lets the item
+/// pick its own pictures (new items only: editing a saved item leaves its pictures alone).
 struct DraftFields: View {
     @Binding var draft: DraftItem
-    let images: [HomeworkPhoto]
+    let sharedCount: Int
+    var ownPhotos = false
     var body: some View {
         Picker("科目", selection: $draft.subject) { ForEach(SubjectStyle.all, id: \.self) { Text(SubjectStyle.label($0)).tag($0) } }
         TextField("作业内容", text: $draft.content, axis: .vertical).lineLimit(2...8)
@@ -346,7 +382,63 @@ struct DraftFields: View {
         Toggle("老师要求的交作业日期", isOn: $draft.hasDue)
         if draft.hasDue { DatePicker("交作业日期", selection: dayBinding($draft.dueDate), in: (Day.date(draft.date) ?? Date())..., displayedComponents: .date).environment(\.timeZone, TimeZone(identifier: "UTC")!) }
         TextField("家长要做的事（例如签字）", text: $draft.parentTodo)
-        if !images.isEmpty { Toggle("附上 \(images.count) 张图片", isOn: $draft.attachImages) }
+        if sharedCount > 0 {
+            Toggle("附上作业单的 \(sharedCount) 张图片", isOn: $draft.attachImages)
+                .disabled(!draft.attachImages && draft.photos.count + sharedCount > DraftItem.maxAttachments)
+        }
+        if ownPhotos {
+            PhotoPickerRows(photos: $draft.photos, room: draft.photoRoom(sharedCount: sharedCount),
+                            caption: sharedCount > 0 ? "这一项自己的图片（选填）" : "图片（选填）：作业单、课本页，最多 \(DraftItem.maxOwnPhotos) 张",
+                            libraryTitle: "从相册选", cameraTitle: "拍照")
+        }
+    }
+}
+
+/// Picked pictures with remove buttons, then 从相册选 and 拍照 rows; at most [room] more can be added.
+struct PhotoPickerRows: View {
+    @Binding var photos: [HomeworkPhoto]
+    let room: Int
+    var caption: String?
+    let libraryTitle: String
+    let cameraTitle: String
+    @State private var pickerItems: [PhotosPickerItem] = []
+
+    var body: some View {
+        if let caption { Text(caption).font(.footnote).foregroundStyle(Color.ink2) }
+        if !photos.isEmpty {
+            ScrollView(.horizontal) {
+                HStack {
+                    ForEach(Array(photos.enumerated()), id: \.offset) { index, photo in
+                        ZStack(alignment: .topTrailing) {
+                            if let image = UIImage(data: photo.thumbnail ?? photo.jpeg) { Image(uiImage: image).resizable().scaledToFill().frame(width: 76, height: 76).clipShape(RoundedRectangle(cornerRadius: 10)) }
+                            Button { photos.remove(at: index) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.white, .black.opacity(0.6)) }
+                                .buttonStyle(.borderless).accessibilityLabel("删除图片")
+                        }
+                    }
+                }
+            }
+        }
+        PhotosPicker(selection: $pickerItems, maxSelectionCount: max(room, 1), matching: .images) { Label(libraryTitle, systemImage: "photo.on.rectangle") }
+            .disabled(room <= 0)
+            .task(id: pickerItems) {
+                guard !pickerItems.isEmpty else { return }
+                let limit = room
+                var added = 0
+                for item in pickerItems where added < limit {
+                    guard let data = try? await item.loadTransferable(type: Data.self), !Task.isCancelled else { continue }
+                    if append(data) { added += 1 }
+                }
+                pickerItems = []
+            }
+        if CameraController.hasCamera {
+            PhotoSourceButtons(cameraTitle: cameraTitle, showsLibrary: false) { append($0) }.disabled(room <= 0)
+        }
+    }
+
+    @discardableResult private func append(_ data: Data) -> Bool {
+        guard room > 0, let image = UIImage(data: data), let photo = PhotoStore.homeworkPhoto(image) else { return false }
+        photos.append(photo)
+        return true
     }
 }
 
@@ -367,7 +459,6 @@ struct ParentEntry: View {
     @State private var text = ""
     @State private var images: [HomeworkPhoto] = []
     @State private var childIds: Set<UUID> = []
-    @State private var pickerItems: [PhotosPickerItem] = []
     @State private var drafts: [DraftItem] = []
     @State private var manualDrafts: [DraftItem] = []
     @State private var showingResult = false
@@ -409,8 +500,8 @@ struct ParentEntry: View {
                             .disabled(busy || childIds.isEmpty || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 case .manual:
-                    imagesSection
-                    DraftList(drafts: $manualDrafts, images: images)
+                    // Filling in by hand, each item picks its own pictures; the 作业单 above is for AI 整理, which then lets each item switch it on.
+                    DraftList(drafts: $manualDrafts, sharedCount: 0)
                     Section {
                         Button { saveManual() } label: { HStack { Text(saving ? "正在保存…" : "加入\(childNames(store, childIds))的作业（\(manualDrafts.count) 项）").bold(); if saving { ProgressView() } } }
                             .disabled(!canSaveManual)
@@ -430,14 +521,6 @@ struct ParentEntry: View {
                     showingResult = false; text = ""; images = []; onSaved()
                 }
             }
-            .task(id: pickerItems) {
-                for item in pickerItems { if let data = try? await item.loadTransferable(type: Data.self) { append(data) } }
-                pickerItems = []
-            }
-            .onChange(of: images.isEmpty) { _, empty in
-                // Pictures added while filling in by hand go with the first item, as they do after AI.
-                if !empty, mode == .manual, !manualDrafts.isEmpty, !manualDrafts.contains(where: \.attachImages) { manualDrafts[0].attachImages = true }
-            }
             .onAppear {
                 if childIds.isEmpty, let first = store.children.first { childIds = [first.id] }
                 if manualDrafts.isEmpty { manualDrafts = [blank()] }
@@ -447,29 +530,11 @@ struct ParentEntry: View {
 
     private var imagesSection: some View {
         Section {
-            if !images.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack {
-                        ForEach(Array(images.enumerated()), id: \.offset) { index, photo in
-                            ZStack(alignment: .topTrailing) {
-                                if let image = UIImage(data: photo.thumbnail ?? photo.jpeg) { Image(uiImage: image).resizable().scaledToFill().frame(width: 76, height: 76).clipShape(RoundedRectangle(cornerRadius: 10)) }
-                                Button { images.remove(at: index) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.white, .black.opacity(0.6)) }.accessibilityLabel("删除图片")
-                            }
-                        }
-                    }
-                }
-            }
-            PhotosPicker(selection: $pickerItems, maxSelectionCount: 6, matching: .images) { Label("从相册选图片", systemImage: "photo.on.rectangle") }
-            if CameraController.hasCamera { PhotoSourceButtons(cameraTitle: "拍作业单", showsLibrary: false) { append($0) } }
-        } header: { Text("图片（选填）") } footer: { Text("作业单、课本页。最多 6 张。") }
+            PhotoPickerRows(photos: $images, room: 6 - images.count, libraryTitle: "从相册选图片", cameraTitle: "拍作业单")
+        } header: { Text("图片（选填）") } footer: { Text("作业单、课本页。最多 6 张。整理后可以选附到哪几项。") }
     }
 
     private var canSaveManual: Bool { !saving && !childIds.isEmpty && !manualDrafts.isEmpty && draftsComplete(manualDrafts) }
-
-    private func append(_ data: Data) {
-        guard images.count < 6, let image = UIImage(data: data), let photo = PhotoStore.homeworkPhoto(image) else { return }
-        images.append(photo)
-    }
 
     private func parse() {
         busy = true
@@ -489,44 +554,50 @@ struct ParentEntry: View {
         saving = true
         Task {
             await perform(store) {
-                try await saveDrafts(manualDrafts, images: images, childIds: childIds, rawText: "", store: store)
-                images = []; manualDrafts = [blank()]; onSaved()
+                try await saveDrafts(manualDrafts, images: [], childIds: childIds, rawText: "", store: store)
+                manualDrafts = [blank()]; onSaved()
             }
             saving = false
         }
     }
 
-    private func blank() -> DraftItem { var d = blankDraft(today: store.today); d.attachImages = !images.isEmpty; return d }
+    private func blank() -> DraftItem { blankDraft(today: store.today) }
 }
 
 func blankDraft(today: String) -> DraftItem { var d = DraftItem(); d.date = today; d.dueDate = Day.add(today, 1); return d }
 func draftsComplete(_ drafts: [DraftItem]) -> Bool { !drafts.contains { $0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
 @MainActor func childNames(_ store: HomeworkStore, _ ids: Set<UUID>) -> String { store.children.filter { ids.contains($0.id) }.map(\.name).joined(separator: "、") }
 
-/// Saves each draft for every selected child, uploading the pictures once if any draft carries them.
+/// Saves each draft for every selected child, uploading each picture once however many children get it.
 @MainActor func saveDrafts(_ drafts: [DraftItem], images: [HomeworkPhoto], childIds: Set<UUID>, rawText: String, store: HomeworkStore) async throws {
     let attachments = !images.isEmpty && drafts.contains(where: \.attachImages) ? try await store.uploadImages(images) : []
-    var items: [NewHomework] = []
-    for child in store.children where childIds.contains(child.id) {
-        for d in drafts {
-            items.append(NewHomework(childId: child.id, subject: d.subject, date: d.date, dueDate: d.hasDue ? max(d.dueDate, d.date) : nil,
-                                     content: d.content.trimmingCharacters(in: .whitespacesAndNewlines), rawText: String(rawText.prefix(5000)),
-                                     mode: d.kind.mode, onlineKind: d.kind.onlineKind, durationMinutes: d.kind.usesDuration ? d.minutes : nil,
-                                     parentTodo: d.parentTodo, attachmentIds: d.attachImages ? attachments : []))
-        }
-    }
-    try await store.create(items)
+    var own: [UUID: [UUID]] = [:]
+    for d in drafts where !d.photos.isEmpty { own[d.id] = try await store.uploadImages(d.photos) }
+    try await store.create(newHomework(drafts, children: store.children, childIds: childIds, rawText: rawText, attachments: attachments, own: own))
 }
 
-/// One section per draft plus “再加一项”; shared by the AI result page and manual entry.
+/// One new homework per draft for every selected child. The shared 作业单 pictures go only with the drafts that switch them on;
+/// [own] holds each draft's own uploaded pictures by draft id.
+func newHomework(_ drafts: [DraftItem], children: [RemoteChild], childIds: Set<UUID>, rawText: String, attachments: [UUID], own: [UUID: [UUID]] = [:]) -> [NewHomework] {
+    children.filter { childIds.contains($0.id) }.flatMap { child in
+        drafts.map { d in
+            NewHomework(childId: child.id, subject: d.subject, date: d.date, dueDate: d.hasDue ? max(d.dueDate, d.date) : nil,
+                        content: d.content.trimmingCharacters(in: .whitespacesAndNewlines), rawText: String(rawText.prefix(5000)),
+                        mode: d.kind.mode, onlineKind: d.kind.onlineKind, durationMinutes: d.kind.usesDuration ? d.minutes : nil,
+                        parentTodo: d.parentTodo, attachmentIds: (d.attachImages ? attachments : []) + (own[d.id] ?? []))
+        }
+    }
+}
+
+/// One section per draft plus “再加一项”; shared by the AI result page ([sharedCount] 作业单 pictures) and manual entry (none).
 struct DraftList: View {
     @EnvironmentObject private var store: HomeworkStore
     @Binding var drafts: [DraftItem]
-    let images: [HomeworkPhoto]
+    let sharedCount: Int
     var body: some View {
         ForEach($drafts) { $draft in
             Section {
-                DraftFields(draft: $draft, images: images)
+                DraftFields(draft: $draft, sharedCount: sharedCount, ownPhotos: true)
                 if drafts.count > 1 { Button("删除这一项", role: .destructive) { drafts.removeAll { $0.id == draft.id } } }
             } header: { Text(SubjectStyle.label(draft.subject)) }
         }
@@ -547,7 +618,7 @@ struct EntryResult: View {
     var body: some View {
         Form {
             if !message.isEmpty { Section { Label(message, systemImage: "sparkles").foregroundStyle(Color.ink2) } }
-            DraftList(drafts: $drafts, images: images)
+            DraftList(drafts: $drafts, sharedCount: images.count)
             Section {
                 Button { save() } label: { HStack { Text(saving ? "正在保存…" : "加入\(childNames(store, childIds))的作业（\(drafts.count) 项）").bold(); if saving { ProgressView() } } }
                     .disabled(saving || !draftsComplete(drafts))

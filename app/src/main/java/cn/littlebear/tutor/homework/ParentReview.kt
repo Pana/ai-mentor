@@ -12,12 +12,15 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.PlayArrow
@@ -25,6 +28,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -39,18 +43,30 @@ import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.launch
 import kotlin.math.cos
 import kotlin.math.sin
 
 // ---------- Red-pen marks: strokes in page coordinates (0…1 of the photo's width and height) ----------
 
-enum class MarkTool(val label: String) { PEN("红笔"), CHECK("打勾"), CIRCLE("圈出") }
+/** [MOVE] marks nothing: one finger moves a zoomed page, or turns pages when not zoomed. */
+enum class MarkTool(val label: String, val symbol: String) {
+    MOVE("拖动", "✥"), PEN("红笔", "✎"), CHECK("打勾", "✓"), CIRCLE("圈出", "○");
+
+    /** How the page reacts to fingers with this tool, shown under the tools. */
+    fun hint(pages: Int) = when (this) {
+        MOVE -> if (pages > 1) "单指拖动放大的页面，没放大时左右滑动翻页" else "单指拖动放大的页面，两指张开放大"
+        PEN -> "单指画红笔，两指拖动和放大"
+        CHECK, CIRCLE -> "点一下$label，放大后单指拖动页面"
+    }
+}
 
 /** Marks per page with an undo history; exported as one transparent PNG per page with the photo's aspect ratio. */
 class AnnotationModel {
@@ -73,7 +89,7 @@ class AnnotationModel {
         val points = when (tool) {
             MarkTool.CHECK -> listOf(Offset(p.x - 16 * u, p.y), Offset(p.x - 5 * u, p.y + 13 * v), Offset(p.x + 20 * u, p.y - 18 * v))
             MarkTool.CIRCLE -> (0..36).map { i -> val a = i / 36.0 * 2 * Math.PI; Offset(p.x + 34 * u * cos(a).toFloat(), p.y + 24 * v * sin(a).toFloat()) }
-            MarkTool.PEN -> return
+            MarkTool.PEN, MarkTool.MOVE -> return
         }
         add(page, points)
     }
@@ -148,7 +164,7 @@ private enum class Touch { DRAW, TAP, PAN, PINCH, NONE }
 
 /**
  * One submitted page fitted to the box, with the drawing layer exactly on top of the photo.
- * One finger draws (红笔) or stamps (打勾/圈出); two fingers zoom and move the page. When zoomed, one finger with a
+ * One finger draws (红笔) or stamps (打勾/圈出); two fingers zoom and move the page. When zoomed, one finger with 拖动 or a
  * stamp tool moves the page; when not zoomed, it is left to the pager to turn pages.
  */
 @Composable private fun AnnotatePage(fileId: String, page: Int, model: AnnotationModel, tool: MarkTool, zoom: PageZoom) {
@@ -165,7 +181,11 @@ private enum class Touch { DRAW, TAP, PAN, PINCH, NONE }
             awaitEachGesture {
                 val viewport = Size(size.width.toFloat(), size.height.toFloat())
                 val down = awaitFirstDown(requireUnconsumed = false)
-                var touch = if (tool == MarkTool.PEN) Touch.DRAW else Touch.TAP
+                var touch = when (tool) {
+                    MarkTool.PEN -> Touch.DRAW
+                    MarkTool.MOVE -> if (zoom.zoomed) Touch.PAN else Touch.NONE
+                    MarkTool.CHECK, MarkTool.CIRCLE -> Touch.TAP
+                }
                 if (touch == Touch.DRAW) { live = listOf(zoom.toPage(down.position, viewport, pageSize)); down.consume() }
                 var moved = Offset.Zero
                 while (true) {
@@ -228,35 +248,49 @@ private enum class Touch { DRAW, TAP, PAN, PINCH, NONE }
     val pager = rememberPagerState { submission.fileIds.size }
     val zooms = remember(submission.id) { List(submission.fileIds.size) { PageZoom() } }
     var tool by remember { mutableStateOf(MarkTool.PEN) }
+    val scope = rememberCoroutineScope()
+    val pages = submission.fileIds.size
+    fun turn(to: Int) { if (to in 0 until pages) scope.launch { pager.animateScrollToPage(to) } }
     Column(Modifier.fillMaxSize().background(Palette.night).systemBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClose) { Text("取消", color = Palette.onNight) }
-            Text("${SubjectStyle.label(item.subject)} · 第 ${pager.currentPage + 1} / ${submission.fileIds.size} 页", color = Color.White,
-                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-            Spacer(Modifier.width(64.dp))
+            Text("${SubjectStyle.label(item.subject)} · 第 ${pager.currentPage + 1} / $pages 页", color = Color.White,
+                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            // Turning pages without swiping, which the pen and a zoomed page keep for themselves.
+            if (pages <= 1) Spacer(Modifier.width(64.dp)) else Row {
+                IconButton({ turn(pager.currentPage - 1) }, enabled = pager.currentPage > 0) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "上一页", tint = if (pager.currentPage > 0) Color.White else Palette.onNight.copy(alpha = 0.35f))
+                }
+                IconButton({ turn(pager.currentPage + 1) }, enabled = pager.currentPage < pages - 1) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "下一页", tint = if (pager.currentPage < pages - 1) Color.White else Palette.onNight.copy(alpha = 0.35f))
+                }
+            }
         }
         // Swiping pages only with the stamp tools on an unzoomed page; with the pen a drag draws, on a zoomed page it moves the page.
         HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), userScrollEnabled = tool != MarkTool.PEN && zooms.getOrNull(pager.currentPage)?.zoomed != true) { page ->
             AnnotatePage(submission.fileIds[page], page, marks, tool, zooms[page])
         }
         Column(Modifier.fillMaxWidth().background(Palette.nightBar).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                MarkTool.entries.forEach { t ->
-                    val on = tool == t
-                    val tint = if (on) Color(0xFFE5584A) else Palette.onNight
-                    TextButton({ tool = t }, Modifier.background(if (on) Color.White.copy(alpha = 0.18f) else Color.Transparent, RoundedCornerShape(12.dp))
-                        .semantics { contentDescription = t.label }) {
-                        Text(when (t) { MarkTool.PEN -> "✎"; MarkTool.CHECK -> "✓"; MarkTool.CIRCLE -> "○" }, color = tint, fontSize = 20.sp)
-                        Spacer(Modifier.width(4.dp))
-                        Text(t.label, color = tint)
-                    }
-                }
-                TextButton({ marks.undo(pager.currentPage) }, enabled = marks.canUndo(pager.currentPage)) { Text("撤销", color = Palette.onNight) }
+            // The five tools share the width, so none is cut off on a narrow phone or with large text.
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                MarkTool.entries.forEach { t -> ToolButton(t.symbol, t.label, on = tool == t, Modifier.weight(1f)) { tool = t } }
+                ToolButton("↶", "撤销", on = false, Modifier.weight(1f), enabled = marks.canUndo(pager.currentPage)) { marks.undo(pager.currentPage) }
             }
-            Text(if (submission.fileIds.size > 1 && tool == MarkTool.PEN) "两指张开放大看细节 · 用打勾或圈出工具时可以左右滑动翻页" else "两指张开放大看细节",
-                color = Palette.onNight, fontSize = 12.sp)
+            Text(tool.hint(pages), color = Palette.onNight, fontSize = 12.sp)
             PrimaryButton("下一步：打分", Modifier.fillMaxWidth(), height = 50.dp) { grading = true }
         }
+    }
+}
+
+/** A tool in the dark bar under the page: symbol over label, highlighted when chosen. */
+@Composable private fun ToolButton(symbol: String, label: String, on: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+    val tint = when { !enabled -> Palette.onNight.copy(alpha = 0.35f); on -> Color(0xFFE5584A); else -> Palette.onNight }
+    Column(modifier.height(52.dp).clip(RoundedCornerShape(12.dp)).background(if (on) Color.White.copy(alpha = 0.18f) else Color.Transparent)
+        .selectable(selected = on, enabled = enabled, role = Role.Button, onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text(symbol, color = tint, fontSize = 20.sp, lineHeight = 22.sp)
+        Text(label, color = tint, fontSize = 11.sp, lineHeight = 13.sp)
     }
 }
 

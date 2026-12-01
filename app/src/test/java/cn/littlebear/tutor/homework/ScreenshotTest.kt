@@ -9,7 +9,9 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -189,6 +191,18 @@ class ScreenshotTest {
     }
 
     // ---------- tablet (landscape) ----------
+
+    /** The narrowest phones: every grading tool, 撤销 included, still fits on the bar. */
+    @Test @Config(qualifiers = "w320dp-h640dp-port-xhdpi")
+    fun narrowPhoneReview() {
+        show(seed("parent"))
+        tap("等你批改")
+        // On a short screen the handed-in page pushes 开始批改 below the fold.
+        compose.onAllNodesWithText("开始批改").onFirst().performScrollTo().performClick(); compose.waitForIdle()
+        shot("narrow-parent-review")
+        val undo = compose.onNodeWithText("撤销").fetchSemanticsNode().boundsInWindow
+        org.junit.Assert.assertTrue("撤销 ends at ${undo.right}px", undo.right <= compose.activity.window.decorView.width)
+    }
 
     @Test @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
     fun tabletParent() {

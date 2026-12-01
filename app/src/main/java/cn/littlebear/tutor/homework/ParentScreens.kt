@@ -13,7 +13,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -40,6 +42,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -285,6 +288,22 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
     Row { Text(label, color = Palette.ink2, modifier = Modifier.weight(1f)); Text(value, color = Palette.ink) }
 }
 
+/**
+ * The handed-in pages, big enough to read: one page fills the row; with several, each takes most of it and the next one peeks in.
+ * Only the pages on screen are loaded, each decoded for the size it is shown at, so a page of submissions stays light on memory.
+ */
+@Composable private fun SubmissionPages(submission: Submission) = BoxWithConstraints(Modifier.fillMaxWidth()) {
+    val width = minOf(if (submission.fileIds.size == 1) maxWidth else maxWidth * 0.85f, 480.dp)
+    val side = with(LocalDensity.current) { (width * 4f / 3f).roundToPx() }.coerceIn(500, 1600)   // the box's long side, in pixels
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        itemsIndexed(submission.fileIds) { i, file ->
+            Thumb(Modifier.width(width).aspectRatio(3f / 4f).semantics { contentDescription = "第 ${i + 1} 页" }) {
+                AnnotatedPage(file, overlayFile(submission, i), Modifier.fillMaxSize(), maxSide = side)
+            }
+        }
+    }
+}
+
 @Composable private fun SubmissionSummary(item: RemoteHomework, submission: Submission, zone: String) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -296,9 +315,7 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
         submission.durationSeconds?.let { Text("计时 ${it / 60} 分 ${it % 60} 秒", color = Palette.ink2) }
         if (item.isRecording) submission.fileIds.firstOrNull()?.let { AudioPlayerButton(it) }
         if (item.isVideo) submission.fileIds.firstOrNull()?.let { VideoPlayerBox(it, Modifier.fillMaxWidth().height(240.dp)) }
-        if (item.isOffline) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            submission.fileIds.forEachIndexed { i, file -> Thumb(Modifier.size(120.dp, 160.dp)) { AnnotatedPage(file, overlayFile(submission, i), Modifier.fillMaxSize(), thumbnail = true) } }
-        }
+        if (item.isOffline) SubmissionPages(submission)
         submission.review?.let { review ->
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 GradeBadge(review.grade, 34.dp)
