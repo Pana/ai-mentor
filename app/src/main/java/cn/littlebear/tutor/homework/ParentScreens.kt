@@ -333,7 +333,12 @@ data class DraftItem(
     val key: String = newId(), val subject: String = "MATH", val content: String = "", val date: String = "",
     val hasDue: Boolean = false, val dueDate: String = "", val kind: DoneBy = DoneBy.PHOTO, val minutes: Int = 10,
     val parentTodo: String = "", val attachImages: Boolean = false,
+    /** Pictures that belong to this item alone, picked in its own section. */
+    val photos: List<PreparedPhoto> = emptyList(),
 ) {
+    /** How many more pictures this item can take: 6 of its own, and never past the server's 9 with the shared ones. */
+    fun photoRoom(sharedCount: Int) = minOf(MAX_OWN_PHOTOS, MAX_ATTACHMENTS - if (attachImages) sharedCount else 0) - photos.size
+
     companion object {
         fun from(parsed: ParsedItem, date: String, attachImages: Boolean) = DraftItem(subject = parsed.subject, content = parsed.content, date = date,
             hasDue = parsed.dueDate != null, dueDate = parsed.dueDate ?: Day.add(date, 1), kind = DoneBy.of(parsed.mode, parsed.onlineKind),
@@ -341,6 +346,8 @@ data class DraftItem(
         fun from(item: RemoteHomework) = DraftItem(subject = item.subject, content = item.content, date = item.date, hasDue = item.dueDate != null,
             dueDate = item.dueDate ?: Day.add(item.date, 1), kind = DoneBy.of(item.mode, item.onlineKind), minutes = item.durationMinutes ?: 10, parentTodo = item.parentTodo)
         fun blank(today: String, attach: Boolean = false) = DraftItem(date = today, dueDate = Day.add(today, 1), attachImages = attach)
+        const val MAX_OWN_PHOTOS = 6
+        const val MAX_ATTACHMENTS = 9
     }
 }
 
@@ -349,6 +356,64 @@ data class DraftItem(
 @Composable fun ChoiceRow(options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         options.forEach { (value, label) -> FilterChip(value == selected, { onSelect(value) }, label = { Text(label) }) }
+    }
+}
+
+/** A closed field that opens a menu of [options] (value to label); used for 学科 and 完成方式. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable fun DropdownField(label: String, options: List<Pair<String, String>>, selected: String, modifier: Modifier = Modifier, onSelect: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    ExposedDropdownMenuBox(open, { open = it }, modifier) {
+        OutlinedTextField(options.firstOrNull { it.first == selected }?.second.orEmpty(), {}, Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth(),
+            readOnly = true, singleLine = true, label = { Text(label) }, trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(open) })
+        ExposedDropdownMenu(open, { open = false }) {
+            options.forEach { (value, text) ->
+                DropdownMenuItem({ Text(text, fontWeight = if (value == selected) FontWeight.SemiBold else null) }, { onSelect(value); open = false },
+                    contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding)
+            }
+        }
+    }
+}
+
+@Composable fun SubjectField(subject: String, onChange: (String) -> Unit) =
+    DropdownField("学科", SubjectStyle.all.map { it to SubjectStyle.label(it) }, subject, Modifier.fillMaxWidth(), onChange)
+
+@Composable fun DoneByField(kind: DoneBy, onChange: (DoneBy) -> Unit) =
+    DropdownField("完成方式", DoneBy.entries.map { it.name to it.label }, kind.name, Modifier.fillMaxWidth()) { onChange(DoneBy.valueOf(it)) }
+
+/** Picked pictures in a scrolling row, each with a remove button. */
+@Composable fun PhotoThumbs(photos: List<PreparedPhoto>, onRemove: (Int) -> Unit) {
+    if (photos.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        photos.forEachIndexed { i, photo ->
+            Box {
+                val bitmap = remember(photo) { decodeBitmap(photo.thumb ?: photo.data, 300) }
+                Thumb(Modifier.size(76.dp)) { bitmap?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } }
+                IconButton({ onRemove(i) }, Modifier.align(Alignment.TopEnd).size(28.dp).background(Color.Black.copy(alpha = 0.5f), CircleShape)) {
+                    Icon(Icons.Filled.Close, "删除图片", tint = Color.White, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+/** 从相册选 and 拍照 buttons; each prepared picture is handed to [onAdd], at most [room] from one gallery pick. */
+@Composable fun PhotoButtons(room: Int, galleryLabel: String, cameraLabel: String, onAdd: (PreparedPhoto) -> Unit) {
+    val store = LocalStore.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var cameraFile by rememberSaveable { mutableStateOf<String?>(null) }
+    fun add(uri: Uri) = scope.launch { Photos.prepare(context, uri)?.let(onAdd) ?: store.reportError("这张图片读不出来，换一张试试。") }
+    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(6)) { uris -> uris.take(room).forEach { add(it) } }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        cameraFile?.let { path -> val file = java.io.File(path); if (ok) scope.launch { Photos.prepare(context, Uri.fromFile(file))?.let(onAdd); file.delete() } else file.delete() }
+        cameraFile = null
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton({ gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = room > 0) { Text(galleryLabel) }
+        OutlinedButton({
+            val file = Photos.captureFile(context); cameraFile = file.absolutePath
+            try { camera.launch(FileProvider.getUriForFile(context, "${context.packageName}.files", file)) } catch (_: Exception) { store.reportError("无法打开相机，请从相册选择。") }
+        }, enabled = room > 0) { Text(cameraLabel) }
     }
 }
 
@@ -380,10 +445,14 @@ data class DraftItem(
     }
 }
 
-@Composable fun DraftFields(draft: DraftItem, imageCount: Int, onChange: (DraftItem) -> Unit) {
-    ChoiceRow(SubjectStyle.all.map { it to SubjectStyle.label(it) }, draft.subject) { onChange(draft.copy(subject = it)) }
+/**
+ * One item's fields. [sharedCount] is how many 作业单 pictures (from AI 整理) the item may switch on; [onAddPhoto], when given,
+ * lets the item pick its own pictures (new items only: editing a saved item leaves its pictures alone).
+ */
+@Composable fun DraftFields(draft: DraftItem, sharedCount: Int, onChange: (DraftItem) -> Unit, onAddPhoto: ((PreparedPhoto) -> Unit)? = null) {
+    SubjectField(draft.subject) { onChange(draft.copy(subject = it)) }
     OutlinedTextField(draft.content, { onChange(draft.copy(content = it.take(2000))) }, Modifier.fillMaxWidth(), label = { Text("作业内容") }, minLines = 2, maxLines = 8)
-    ChoiceRow(DoneBy.entries.map { it.name to it.label }, draft.kind.name) { onChange(draft.copy(kind = DoneBy.valueOf(it))) }
+    DoneByField(draft.kind) { onChange(draft.copy(kind = it)) }
     if (draft.kind.usesDuration) Stepper("时长 ${draft.minutes} 分钟", draft.minutes, 1..120) { onChange(draft.copy(minutes = it)) }
     DayField("布置日期", draft.date) { onChange(draft.copy(date = it, dueDate = maxOf(draft.dueDate, it))) }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -391,8 +460,15 @@ data class DraftItem(
     }
     if (draft.hasDue) DayField("交作业日期", draft.dueDate, minDay = draft.date) { onChange(draft.copy(dueDate = it)) }
     OutlinedTextField(draft.parentTodo, { onChange(draft.copy(parentTodo = it.take(500))) }, Modifier.fillMaxWidth(), label = { Text("家长要做的事（例如签字）") }, singleLine = true)
-    if (imageCount > 0) Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("附上 $imageCount 张图片", Modifier.weight(1f)); Switch(draft.attachImages, { onChange(draft.copy(attachImages = it)) })
+    if (sharedCount > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("附上作业单的 $sharedCount 张图片", Modifier.weight(1f))
+        Switch(draft.attachImages, { onChange(draft.copy(attachImages = it)) },
+            enabled = draft.attachImages || draft.photos.size + sharedCount <= DraftItem.MAX_ATTACHMENTS)
+    }
+    if (onAddPhoto != null) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(if (sharedCount > 0) "这一项自己的图片（选填）" else "图片（选填）：作业单、课本页，最多 ${DraftItem.MAX_OWN_PHOTOS} 张", fontSize = 13.sp, color = Palette.ink3)
+        PhotoThumbs(draft.photos) { i -> onChange(draft.copy(photos = draft.photos.filterIndexed { j, _ -> j != i })) }
+        PhotoButtons(draft.photoRoom(sharedCount), "从相册选", "拍照", onAddPhoto)
     }
 }
 
@@ -401,7 +477,7 @@ data class DraftItem(
     var draft by remember(item.id) { mutableStateOf(DraftItem.from(item)) }
     var saving by remember { mutableStateOf(false) }
     FormScaffold("修改作业", onDone) {
-        FormSection { DraftFields(draft, 0) { draft = it } }
+        FormSection { DraftFields(draft, 0, { draft = it }) }
         PrimaryButton(if (saving) "正在保存…" else "保存", Modifier.fillMaxWidth(), busy = saving, enabled = draft.content.isNotBlank()) {
             saving = true
             store.launch({ saving = false; if (it) onDone() }) {
@@ -424,46 +500,51 @@ enum class EntryMode(val label: String, val hint: String) {
 /** Kept across tab switches, like the iOS form that keeps its rows until the next entry. */
 class EntryForm {
     var text by mutableStateOf("")
+    /** The 作业单 pictures picked before AI 整理; manual items carry their own pictures instead. */
     val images = mutableStateListOf<PreparedPhoto>()
     var childIds by mutableStateOf(setOf<String>())
     /** Items being filled in by hand; the AI result page keeps its own list. */
     val manualDrafts = mutableStateListOf<DraftItem>()
 
-    fun addImage(photo: PreparedPhoto) {
-        if (images.size >= 6) return
-        images.add(photo)
-        // Pictures added while filling in by hand go with the first item, as they do after AI.
-        if (images.size == 1 && manualDrafts.none { it.attachImages }) manualDrafts.firstOrNull()?.let { manualDrafts[0] = it.copy(attachImages = true) }
-    }
+    fun addImage(photo: PreparedPhoto) { if (images.size < 6) images.add(photo) }
 
     fun reset() { text = ""; images.clear() }
 }
 
 fun List<DraftItem>.complete() = isNotEmpty() && none { it.content.isBlank() }
 
-/** One new homework per draft for every selected child; the pictures go only with the drafts that carry them. */
-fun newHomework(drafts: List<DraftItem>, children: List<RemoteChild>, childIds: Set<String>, rawText: String, attachments: List<String>) =
+/**
+ * One new homework per draft for every selected child. The shared 作业单 pictures go only with the drafts that switch them on;
+ * [own] holds each draft's own uploaded pictures by draft key.
+ */
+fun newHomework(drafts: List<DraftItem>, children: List<RemoteChild>, childIds: Set<String>, rawText: String, attachments: List<String>,
+                own: Map<String, List<String>> = emptyMap()) =
     children.filter { it.id in childIds }.flatMap { child ->
         drafts.map { d ->
             NewHomework(childId = child.id, subject = d.subject, date = d.date, dueDate = if (d.hasDue) maxOf(d.dueDate, d.date) else null,
                 content = d.content.trim(), rawText = rawText.take(5000), mode = d.kind.mode, onlineKind = d.kind.onlineKind,
-                durationMinutes = if (d.kind.usesDuration) d.minutes else null, parentTodo = d.parentTodo.trim(), attachmentIds = if (d.attachImages) attachments else emptyList())
+                durationMinutes = if (d.kind.usesDuration) d.minutes else null, parentTodo = d.parentTodo.trim(), attachmentIds = (if (d.attachImages) attachments else emptyList()) + own[d.key].orEmpty())
         }
     }
 
-/** Saves the drafts for every selected child, uploading the pictures once if any draft carries them. */
+/** Saves the drafts for every selected child, uploading each picture once however many children get it. */
 suspend fun HomeworkStore.saveDrafts(drafts: List<DraftItem>, images: List<PreparedPhoto>, childIds: Set<String>, rawText: String) {
     val attachments = if (images.isNotEmpty() && drafts.any { it.attachImages }) uploadImages(images) else emptyList()
-    create(newHomework(drafts, state.value.children, childIds, rawText, attachments))
+    val own = drafts.filter { it.photos.isNotEmpty() }.associate { it.key to uploadImages(it.photos) }
+    create(newHomework(drafts, state.value.children, childIds, rawText, attachments, own))
 }
 
-/** One section per draft plus “再加一项”; shared by the AI result page and manual entry. */
-@Composable fun DraftList(drafts: SnapshotStateList<DraftItem>, imageCount: Int) {
+/** One section per draft plus “再加一项”; shared by the AI result page ([sharedCount] 作业单 pictures) and manual entry (none). */
+@Composable fun DraftList(drafts: SnapshotStateList<DraftItem>, sharedCount: Int) {
     val store = LocalStore.current
     drafts.forEachIndexed { i, draft ->
         key(draft.key) {
             FormSection(SubjectStyle.label(draft.subject)) {
-                DraftFields(draft, imageCount) { drafts[i] = it }
+                DraftFields(draft, sharedCount, { drafts[i] = it }) { photo ->
+                    // Pictures arrive after decoding, so look the item up again rather than trusting the captured copy.
+                    val at = drafts.indexOfFirst { it.key == draft.key }
+                    if (at >= 0 && drafts[at].photoRoom(sharedCount) > 0) drafts[at] = drafts[at].copy(photos = drafts[at].photos + photo)
+                }
                 if (drafts.size > 1) TextButton({ drafts.removeAt(i) }) { Text("删除这一项", color = Palette.redPen) }
             }
         }
@@ -472,7 +553,7 @@ suspend fun HomeworkStore.saveDrafts(drafts: List<DraftItem>, images: List<Prepa
 }
 
 /** “加入 X 的作业（N 项）”: shared by the AI result page and manual entry. */
-@Composable private fun SaveDraftsButton(drafts: List<DraftItem>, form: EntryForm, rawText: String, onSaved: () -> Unit) {
+@Composable private fun SaveDraftsButton(drafts: List<DraftItem>, form: EntryForm, shared: List<PreparedPhoto>, rawText: String, onSaved: () -> Unit) {
     val store = LocalStore.current
     val state by store.state.collectAsStateWithLifecycle()
     var saving by remember { mutableStateOf(false) }
@@ -480,7 +561,7 @@ suspend fun HomeworkStore.saveDrafts(drafts: List<DraftItem>, images: List<Prepa
     PrimaryButton(if (saving) "正在保存…" else "加入${names}的作业（${drafts.size} 项）", Modifier.fillMaxWidth(), busy = saving,
         enabled = form.childIds.isNotEmpty() && drafts.complete()) {
         saving = true
-        val items = drafts.toList(); val images = form.images.toList(); val childIds = form.childIds
+        val items = drafts.toList(); val images = shared.toList(); val childIds = form.childIds
         store.launch({ saving = false; if (it) onSaved() }) { saveDrafts(items, images, childIds, rawText) }
     }
     Text("加入后，孩子的设备下次同步就能看到。", fontSize = 13.sp, color = Palette.ink3)
@@ -492,19 +573,11 @@ suspend fun HomeworkStore.saveDrafts(drafts: List<DraftItem>, images: List<Prepa
     val state by store.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("phase1.parent", Context.MODE_PRIVATE) }
     var mode by remember { mutableStateOf(EntryMode.of(prefs.getString("entryMode", null))) }
     var busy by remember { mutableStateOf(false) }
-    var cameraFile by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(state.children) { if (form.childIds.isEmpty()) state.children.firstOrNull()?.let { form.childIds = setOf(it.id) } }
-    LaunchedEffect(form.manualDrafts.isEmpty()) { if (form.manualDrafts.isEmpty()) form.manualDrafts.add(DraftItem.blank(store.today, form.images.isNotEmpty())) }
-    fun add(uri: Uri) = scope.launch { if (form.images.size < 6) Photos.prepare(context, uri)?.let { form.addImage(it) } ?: store.reportError("这张图片读不出来，换一张试试。") }
-    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(6)) { uris -> uris.take(6 - form.images.size).forEach { add(it) } }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        cameraFile?.let { path -> val file = java.io.File(path); if (ok) scope.launch { Photos.prepare(context, Uri.fromFile(file))?.let { form.addImage(it) }; file.delete() } else file.delete() }
-        cameraFile = null
-    }
+    LaunchedEffect(form.manualDrafts.isEmpty()) { if (form.manualDrafts.isEmpty()) form.manualDrafts.add(DraftItem.blank(store.today)) }
     Column(Modifier.fillMaxSize()) {
         PageHeader("录入作业")
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 640.dp),
@@ -532,25 +605,10 @@ suspend fun HomeworkStore.saveDrafts(drafts: List<DraftItem>, images: List<Prepa
                 OutlinedTextField(form.text, { form.text = it.take(5000) }, Modifier.fillMaxWidth(), minLines = 6, placeholder = { Text("粘贴老师在群里发的作业") })
                 TextButton({ clipboard.getText()?.text?.let { form.text = it.take(5000) } }) { Text("从剪贴板粘贴") }
             }
-            FormSection("图片（选填）", "作业单、课本页。最多 6 张。") {
-                if (form.images.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    form.images.forEachIndexed { i, photo ->
-                        Box {
-                            val bitmap = remember(photo) { decodeBitmap(photo.thumb ?: photo.data, 300) }
-                            Thumb(Modifier.size(76.dp)) { bitmap?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } }
-                            IconButton({ form.images.removeAt(i) }, Modifier.align(Alignment.TopEnd).size(28.dp).background(Color.Black.copy(alpha = 0.5f), CircleShape)) {
-                                Icon(Icons.Filled.Close, "删除图片", tint = Color.White, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton({ gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = form.images.size < 6) { Text("从相册选图片") }
-                    OutlinedButton({
-                        val file = Photos.captureFile(context); cameraFile = file.absolutePath
-                        try { camera.launch(FileProvider.getUriForFile(context, "${context.packageName}.files", file)) } catch (_: Exception) { store.reportError("无法打开相机，请从相册选择。") }
-                    }, enabled = form.images.size < 6) { Text("拍作业单") }
-                }
+            // Filling in by hand, each item picks its own pictures; the 作业单 here is for AI 整理, which then lets each item switch it on.
+            if (mode == EntryMode.AI) FormSection("图片（选填）", "作业单、课本页。最多 6 张。整理后可以选附到哪几项。") {
+                PhotoThumbs(form.images) { form.images.removeAt(it) }
+                PhotoButtons(6 - form.images.size, "从相册选图片", "拍作业单") { form.addImage(it) }
             }
             when (mode) {
                 EntryMode.AI -> PrimaryButton(if (busy) "AI 正在整理…" else "让 AI 整理", Modifier.fillMaxWidth(), busy = busy, enabled = form.childIds.isNotEmpty() && form.text.isNotBlank()) {
@@ -563,8 +621,8 @@ suspend fun HomeworkStore.saveDrafts(drafts: List<DraftItem>, images: List<Prepa
                     }
                 }
                 EntryMode.MANUAL -> {
-                    DraftList(form.manualDrafts, form.images.size)
-                    SaveDraftsButton(form.manualDrafts, form, rawText = "") { form.manualDrafts.clear(); onSaved() }
+                    DraftList(form.manualDrafts, sharedCount = 0)
+                    SaveDraftsButton(form.manualDrafts, form, shared = emptyList(), rawText = "") { form.manualDrafts.clear(); onSaved() }
                 }
             }
         }
@@ -576,7 +634,7 @@ suspend fun HomeworkStore.saveDrafts(drafts: List<DraftItem>, images: List<Prepa
     FormScaffold("核对作业", onBack) {
         if (message.isNotEmpty()) Text("✨ $message", color = Palette.ink2)
         DraftList(drafts, form.images.size)
-        SaveDraftsButton(drafts, form, form.text, onSaved)
+        SaveDraftsButton(drafts, form, form.images, form.text, onSaved)
     }
 }
 
@@ -645,8 +703,8 @@ data class RoutineDraft(
     FormScaffold(if (draft.isNew) "添加每天坚持" else "修改每天坚持", onDone) {
         FormSection {
             OutlinedTextField(draft.title, { draft = draft.copy(title = it.take(40)) }, Modifier.fillMaxWidth(), label = { Text("名称，例如：英语朗读 5 分钟") }, singleLine = true)
-            ChoiceRow(SubjectStyle.all.map { it to SubjectStyle.label(it) }, draft.subject) { draft = draft.copy(subject = it) }
-            ChoiceRow(DoneBy.entries.map { it.name to it.label }, draft.kind.name) { draft = draft.copy(kind = DoneBy.valueOf(it)) }
+            SubjectField(draft.subject) { draft = draft.copy(subject = it) }
+            DoneByField(draft.kind) { draft = draft.copy(kind = it) }
             if (draft.kind.usesDuration) Stepper("时长 ${draft.minutes} 分钟", draft.minutes, 1..120) { draft = draft.copy(minutes = it) }
         }
         FormSection("哪些天") {
