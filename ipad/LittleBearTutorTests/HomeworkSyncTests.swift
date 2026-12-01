@@ -83,6 +83,29 @@ final class FakeServer: @unchecked Sendable {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer abc")
     }
 
+    func testEachItemTakesSixOwnPicturesAndNeverPassesNineWithTheSheet() {
+        let photo = HomeworkPhoto(jpeg: Data([1]), thumbnail: nil)
+        var blank = blankDraft(today: "2026-11-30")
+        XCTAssertEqual(blank.photoRoom(sharedCount: 0), 6)
+        XCTAssertEqual(blank.photoRoom(sharedCount: 6), 6, "the sheet is switched off")
+        blank.attachImages = true
+        XCTAssertEqual(blank.photoRoom(sharedCount: 6), 3)
+        blank.attachImages = false
+        blank.photos = Array(repeating: photo, count: 6)
+        XCTAssertEqual(blank.photoRoom(sharedCount: 0), 0)
+    }
+
+    func testEachItemGetsOnlyItsOwnPictures() {
+        let ming = RemoteChild(id: UUID(), name: "小明", grade: 2, avatar: ""), hong = RemoteChild(id: UUID(), name: "小红", grade: 3, avatar: "")
+        var a = blankDraft(today: "2026-11-30"); a.content = "口算"
+        var b = blankDraft(today: "2026-11-30"); b.content = "朗读"; b.attachImages = true
+        var c = blankDraft(today: "2026-11-30"); c.content = "签字"
+        let sheet = UUID(), p1 = UUID(), p2 = UUID(), p3 = UUID()
+        let items = newHomework([a, b, c], children: [ming, hong], childIds: [ming.id, hong.id], rawText: "", attachments: [sheet], own: [a.id: [p1, p2], b.id: [p3]])
+        XCTAssertEqual(items.prefix(3).map(\.attachmentIds), [[p1, p2], [sheet, p3], []])
+        XCTAssertEqual(items.dropFirst(3).map(\.attachmentIds), items.prefix(3).map(\.attachmentIds), "both children get the same files")
+    }
+
     func testDayHelpers() {
         XCTAssertEqual(Day.add("2026-11-09", 1), "2026-11-10")
         XCTAssertEqual(Day.add("2026-03-01", -1), "2026-02-28")

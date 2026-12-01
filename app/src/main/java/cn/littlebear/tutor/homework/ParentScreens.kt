@@ -285,6 +285,18 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
     Row { Text(label, color = Palette.ink2, modifier = Modifier.weight(1f)); Text(value, color = Palette.ink) }
 }
 
+/** The handed-in pages, big enough to read: one page fills the row; with several, each takes most of it and the next one peeks in. */
+@Composable private fun SubmissionPages(submission: Submission) = BoxWithConstraints(Modifier.fillMaxWidth()) {
+    val width = minOf(if (submission.fileIds.size == 1) maxWidth else maxWidth * 0.85f, 480.dp)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        submission.fileIds.forEachIndexed { i, file ->
+            Thumb(Modifier.width(width).aspectRatio(3f / 4f).semantics { contentDescription = "第 ${i + 1} 页" }) {
+                AnnotatedPage(file, overlayFile(submission, i), Modifier.fillMaxSize())
+            }
+        }
+    }
+}
+
 @Composable private fun SubmissionSummary(item: RemoteHomework, submission: Submission, zone: String) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -296,9 +308,7 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
         submission.durationSeconds?.let { Text("计时 ${it / 60} 分 ${it % 60} 秒", color = Palette.ink2) }
         if (item.isRecording) submission.fileIds.firstOrNull()?.let { AudioPlayerButton(it) }
         if (item.isVideo) submission.fileIds.firstOrNull()?.let { VideoPlayerBox(it, Modifier.fillMaxWidth().height(240.dp)) }
-        if (item.isOffline) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            submission.fileIds.forEachIndexed { i, file -> Thumb(Modifier.size(120.dp, 160.dp)) { AnnotatedPage(file, overlayFile(submission, i), Modifier.fillMaxSize(), thumbnail = true) } }
-        }
+        if (item.isOffline) SubmissionPages(submission)
         submission.review?.let { review ->
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 GradeBadge(review.grade, 34.dp)
