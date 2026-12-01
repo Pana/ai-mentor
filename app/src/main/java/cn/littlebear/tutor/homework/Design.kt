@@ -229,8 +229,9 @@ fun decodeBitmap(data: ByteArray, maxSide: Int = 1600): ImageBitmap? {
  * A submitted page with the parent's red-pen overlay drawn on top at the same aspect-fit frame. A [thumbnail] preview
  * shows the page's thumbnail, which has the page's aspect ratio, so the overlay (made over the full page) still lines up.
  */
-@Composable fun AnnotatedPage(photo: String, overlay: String?, modifier: Modifier = Modifier, thumbnail: Boolean = false) {
-    val side = if (thumbnail) 500 else 1600
+@Composable fun AnnotatedPage(photo: String, overlay: String?, modifier: Modifier = Modifier, thumbnail: Boolean = false,
+                              maxSide: Int = if (thumbnail) 500 else 1600) {
+    val side = maxSide
     Box(modifier) {
         RemoteImage(photo, Modifier.fillMaxSize(), maxSide = side, thumbnail = thumbnail)
         if (overlay != null) RemoteImage(overlay, Modifier.fillMaxSize(), maxSide = side)

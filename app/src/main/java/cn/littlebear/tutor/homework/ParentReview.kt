@@ -253,18 +253,17 @@ private enum class Touch { DRAW, TAP, PAN, PINCH, NONE }
     fun turn(to: Int) { if (to in 0 until pages) scope.launch { pager.animateScrollToPage(to) } }
     Column(Modifier.fillMaxSize().background(Palette.night).systemBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClose, Modifier.width(96.dp)) { Text("取消", color = Palette.onNight) }
+            TextButton(onClose) { Text("取消", color = Palette.onNight) }
             Text("${SubjectStyle.label(item.subject)} · 第 ${pager.currentPage + 1} / $pages 页", color = Color.White,
-                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             // Turning pages without swiping, which the pen and a zoomed page keep for themselves.
-            Row(Modifier.width(96.dp), horizontalArrangement = Arrangement.End) {
-                if (pages > 1) {
-                    IconButton({ turn(pager.currentPage - 1) }, enabled = pager.currentPage > 0) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "上一页", tint = if (pager.currentPage > 0) Color.White else Palette.onNight.copy(alpha = 0.35f))
-                    }
-                    IconButton({ turn(pager.currentPage + 1) }, enabled = pager.currentPage < pages - 1) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "下一页", tint = if (pager.currentPage < pages - 1) Color.White else Palette.onNight.copy(alpha = 0.35f))
-                    }
+            if (pages <= 1) Spacer(Modifier.width(64.dp)) else Row {
+                IconButton({ turn(pager.currentPage - 1) }, enabled = pager.currentPage > 0) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "上一页", tint = if (pager.currentPage > 0) Color.White else Palette.onNight.copy(alpha = 0.35f))
+                }
+                IconButton({ turn(pager.currentPage + 1) }, enabled = pager.currentPage < pages - 1) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "下一页", tint = if (pager.currentPage < pages - 1) Color.White else Palette.onNight.copy(alpha = 0.35f))
                 }
             }
         }
@@ -273,9 +272,10 @@ private enum class Touch { DRAW, TAP, PAN, PINCH, NONE }
             AnnotatePage(submission.fileIds[page], page, marks, tool, zooms[page])
         }
         Column(Modifier.fillMaxWidth().background(Palette.nightBar).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                MarkTool.entries.forEach { t -> ToolButton(t.symbol, t.label, on = tool == t) { tool = t } }
-                ToolButton("↶", "撤销", on = false, enabled = marks.canUndo(pager.currentPage)) { marks.undo(pager.currentPage) }
+            // The five tools share the width, so none is cut off on a narrow phone or with large text.
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                MarkTool.entries.forEach { t -> ToolButton(t.symbol, t.label, on = tool == t, Modifier.weight(1f)) { tool = t } }
+                ToolButton("↶", "撤销", on = false, Modifier.weight(1f), enabled = marks.canUndo(pager.currentPage)) { marks.undo(pager.currentPage) }
             }
             Text(tool.hint(pages), color = Palette.onNight, fontSize = 12.sp)
             PrimaryButton("下一步：打分", Modifier.fillMaxWidth(), height = 50.dp) { grading = true }
@@ -284,9 +284,9 @@ private enum class Touch { DRAW, TAP, PAN, PINCH, NONE }
 }
 
 /** A tool in the dark bar under the page: symbol over label, highlighted when chosen. */
-@Composable private fun ToolButton(symbol: String, label: String, on: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+@Composable private fun ToolButton(symbol: String, label: String, on: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
     val tint = when { !enabled -> Palette.onNight.copy(alpha = 0.35f); on -> Color(0xFFE5584A); else -> Palette.onNight }
-    Column(Modifier.size(60.dp, 52.dp).clip(RoundedCornerShape(12.dp)).background(if (on) Color.White.copy(alpha = 0.18f) else Color.Transparent)
+    Column(modifier.height(52.dp).clip(RoundedCornerShape(12.dp)).background(if (on) Color.White.copy(alpha = 0.18f) else Color.Transparent)
         .selectable(selected = on, enabled = enabled, role = Role.Button, onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Text(symbol, color = tint, fontSize = 20.sp, lineHeight = 22.sp)
