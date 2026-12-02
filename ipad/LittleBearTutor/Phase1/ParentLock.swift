@@ -69,3 +69,43 @@ struct LockStatusSection: View {
         }
     }
 }
+
+/// The voice teacher heard that a child may be at risk: shown above every parent tab until a parent taps 知道了.
+/// It says what the child said, so the parent knows what happened.
+struct TeacherAlertBanner: View {
+    @EnvironmentObject private var store: HomeworkStore
+
+    var body: some View {
+        if !store.alerts.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(store.alerts) { alert in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("⚠ " + alert.title).font(.headline).foregroundStyle(Color.redPen)
+                        Text("“\(alert.words)”").font(.subheadline).foregroundStyle(Color.ink)
+                        HStack {
+                            Text(when(alert.createdAt) + "  小熊已经安慰了孩子，请孩子告诉爸爸妈妈。请找时间和孩子聊一聊。")
+                                .font(.caption).foregroundStyle(Color.ink3)
+                            Spacer(minLength: 8)
+                            Button("知道了") { Task { try? await store.dismissAlert(alert.id) } }
+                                .font(.subheadline.weight(.semibold)).buttonStyle(.bordered).tint(.redPen)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .background(Color.redPen.opacity(0.1))
+        }
+    }
+
+    private func when(_ iso: String) -> String {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = parser.date(from: iso) else { return "" }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "zh_CN")
+        format.timeZone = store.timeZone
+        format.dateFormat = "M月d日 HH:mm"
+        return format.string(from: date)
+    }
+}

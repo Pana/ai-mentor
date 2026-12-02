@@ -244,6 +244,16 @@ p, h1, h2 { margin: 0; }
 .c-pin { fill: var(--ink); }
 .c-label { font-weight: 700; font-size: 26px; }
 
+/* 乘法口诀表 */
+.b-times { display: flex; flex-direction: column; gap: 5px; font-family: var(--rounded); max-width: 100%; overflow-x: auto; }
+.t-row { display: flex; gap: 5px; }
+.t-cell { flex: 0 0 auto; width: clamp(62px, 9.4vmin, 84px); height: clamp(32px, 5vmin, 42px); display: grid; place-items: center; grid-auto-flow: column; justify-content: center;
+  border: 1.5px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink3); font-weight: 600; font-size: clamp(13px, 2.1vmin, 18px); font-variant-numeric: tabular-nums; }
+.t-cell b { font-weight: 700; }
+.t-ok { background: var(--pine-soft); color: var(--pine); }
+.t-weak { background: #fbe7e4; color: var(--red-pen); }
+.t-focus { background: var(--honey-soft); color: var(--honey-ink); border: 3px solid var(--honey-ink); font-weight: 800; }
+
 /* ---------- setup and start ---------- */
 .overlay { position: fixed; inset: 0; z-index: 10; background: var(--paper); display: grid; place-items: center; padding: 24px; overflow-y: auto; }
 .sheet { width: min(440px, 100%); display: flex; flex-direction: column; align-items: center; gap: 18px; text-align: center; }

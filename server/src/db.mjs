@@ -77,6 +77,22 @@ const migrations = [`
   CREATE TABLE family_invites (
     code_hash TEXT PRIMARY KEY, family_id TEXT NOT NULL, created_by TEXT, expires_at INTEGER NOT NULL,
     used_at TEXT, used_by TEXT);
+`, `
+  -- The voice teacher heard that a child may be at risk (wants to hurt themselves, is hit or bullied, a stranger
+  -- contacted them, is hurt): the parents are told. \`words\` is the child's sentence that raised it, the only place a
+  -- child's words are kept, so a parent knows what happened. Read by parent devices only.
+  CREATE TABLE teacher_alerts (
+    id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, kind TEXT NOT NULL, words TEXT NOT NULL,
+    created_at TEXT NOT NULL, read_at TEXT);
+  CREATE INDEX teacher_alerts_family ON teacher_alerts (family_id, read_at);
+`, `
+  -- The mistake book (错题本): every answer a child gave to a question the voice teacher's skills check
+  -- (server/src/skills), right or wrong. \`point\` is the knowledge point ("乘法口诀 3×7"); weak points are the ones
+  -- with a wrong answer among their latest three. Only the question and the child's answer are kept, not what was said.
+  CREATE TABLE practice_records (
+    id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, subject TEXT NOT NULL, skill TEXT NOT NULL,
+    point TEXT NOT NULL, question TEXT NOT NULL, given TEXT NOT NULL, correct INTEGER NOT NULL, created_at TEXT NOT NULL);
+  CREATE INDEX practice_records_child ON practice_records (child_id, skill, created_at);
 `];
 
 export function openDatabase(path) {
