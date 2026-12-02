@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { acceptWebSocket } from './websocket.mjs';
-import { Board, describeLearner, normalizeSegment, segmentLine, teacherPrompt } from './board.mjs';
+import { Board, describeLearner, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
+import { isPhoto, lookAt } from './look.mjs';
 import { wrongClaims } from './verify.mjs';
 import { writeCard } from './memory.mjs';
 
@@ -26,26 +27,28 @@ const maxHistory = 16;
 /**
  * Voice teacher session (`littlebear.teacher.v1`), authenticated with a phase-1 device credential.
  *
- * Client → server: `session.start {childId}`; binary PCM16LE 16 kHz mono while the child speaks, then
+ * Client → server: `session.start {childId, capabilities?}` (`["photo"]`: it can take a photo when the teacher asks); binary PCM16LE 16 kHz mono while the child speaks, then
  * `input.audio.end {turn}` (or `input.audio.cancel`); `input.text {text, turn}`; `response.cancel {response}` to
- * barge in. `turn` is the client's own counter, echoed on the transcript and `response.start`, so a client can
+ * barge in; `input.image {image, turn}` (a base64 JPEG) after a `photo` segment. `turn` is the client's own counter, echoed on the transcript and `response.start`, so a client can
  * drop a reply to a sentence it has since moved on from; `response` limits a cancel to that reply.
  * A reply is generated much faster than it is spoken, so a cancel also says how many segments had started
  * playing (`played`): the history then keeps only what the child heard, and the board goes back to what they saw.
  * Server → client: `session.ready`, `input.transcript.partial|final|empty`, `input.speech_end` (the recognizer heard the
  * sentence end; the client then sends `input.audio.end` as if its own detector had), `response.start`, then per segment
  * `segment {index, speech, board, await, end?}` (`end`: the child said goodbye; the client closes the conversation
- * once this segment has been heard), binary audio frames (4-byte header: uint16 response, uint16 segment,
+ * once this segment has been heard; `photo`: once it has been heard the client takes a photo and sends `input.image`, which a
+ * vision model reads to text for the teacher, see look.mjs), binary audio frames (4-byte header: uint16 response, uint16 segment,
  * then PCM16LE at `audio.output.sample_rate`) and `segment.audio.done`, finally `response.done`.
  * The client applies a segment's board ops when that segment starts playing, so drawing follows the voice.
  * When the connection closes, the teacher's notes about the child are rewritten from what was said (memory.mjs);
  * the conversation itself is never stored.
  */
-export function attachTeacher(server, { api, model = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
+export function attachTeacher(server, { api, model = {}, vision = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
   idleMs = 600_000, log = false } = {}) {
   /** Development trace (`TEACHER_LOG=1`): what was heard, said and drawn. Off by default: it prints the child's words. */
   const trace = log ? (...parts) => console.log('[teacher]', ...parts) : () => {};
   const modelReady = Boolean(model.apiUrl && model.apiKey && model.model);
+  const visionReady = Boolean(vision.apiUrl && vision.apiKey && vision.model);
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (url.pathname !== TEACHER_PATH) return;
@@ -55,7 +58,7 @@ export function attachTeacher(server, { api, model = {}, asr = null, tts = null,
 
     const sessionID = randomUUID(), board = new Board(), history = [];
     let learner = null, closed = false, generation = 0, controller = null, utterance = null, inputTimes = [], idleTimer;
-    let connection = null;
+    let connection = null, canPhoto = false;
     const touch = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => connection?.close(true, 1000, 'idle'), idleMs); };
     const send = value => { if (!closed) connection?.sendJSON(value); };
 
@@ -90,7 +93,23 @@ export function attachTeacher(server, { api, model = {}, asr = null, tts = null,
       } catch (error) { console.error('teacher memory error', error?.message); }
     }
 
-    async function respond(text, turn) {
+    /** The photo as a message for the teacher: what is on it, or why the teacher cannot tell. */
+    async function photoMessage(image, signal) {
+      if (!visionReady) return '（孩子拍了照片，但是服务器还没有配置看图的模型，你看不到照片。）告诉孩子照片收到了，但你现在还看不了照片，请孩子把题念给你听。';
+      const started = Date.now();
+      try {
+        const reading = await lookAt({ vision, image, fetchImpl, signal });
+        trace(`看照片 ${((Date.now() - started) / 1000).toFixed(1)} 秒：\n${reading}`);
+        return `（孩子拍了照片）照片上的内容：\n${reading}`;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.error('teacher vision error', error?.message);
+        return '（孩子拍了照片，但是这次没能看清。）请孩子再拍一张，或者把题念给你听。';
+      }
+    }
+
+    /** A reply to what the child said (`text`), or to the photo they took (`image`). */
+    async function respond(text, turn, { image } = {}) {
       inputTimes = inputTimes.filter(time => Date.now() - time < 60_000);
       if (inputTimes.length >= 20) return send({ type: 'error', code: 'rate_limited', turn });
       inputTimes.push(Date.now());
@@ -104,14 +123,19 @@ export function attachTeacher(server, { api, model = {}, asr = null, tts = null,
       for (const id of records.keys()) if (records.size > 4) records.delete(id);
       latest = record;
       let index = 0;
+      if (image) text = '（孩子拍了照片）';
       try {
-        const source = modelReady ? modelSegments(text, signal) : mock ? mockSegments(text) : null;
+        if (image && (modelReady || mock)) {
+          text = await photoMessage(image, signal);
+          if (stale()) return;
+        }
+        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image) }) : mock ? mockSegments(text) : null;
         if (!source) return send({ type: 'error', code: 'teacher_model_not_configured' });
         for await (const raw of source) {
           if (stale()) return;
-          const segment = normalizeSegment(raw, board);
+          const segment = normalizeSegment(raw, board, { canPhoto });
           const rawOps = Array.isArray(raw?.board) ? raw.board : [];
-          trace(`  段${index} ${JSON.stringify(segment?.speech ?? '')}${segment?.await ? ' ⏸' : ''}${segment?.end ? ' ⏹结束' : ''} 画 ${segment?.board.length ?? 0}/${rawOps.length}`,
+          trace(`  段${index} ${JSON.stringify(segment?.speech ?? '')}${segment?.await ? ' ⏸' : ''}${segment?.photo ? ' 📷拍照' : ''}${segment?.end ? ' ⏹结束' : ''} 画 ${segment?.board.length ?? 0}/${rawOps.length}`,
             rawOps.length !== (segment?.board.length ?? 0) ? `丢弃：${JSON.stringify(rawOps)}` : '');
           if (!segment) continue;
           send({ type: 'segment', response, index, ...segment });
@@ -157,12 +181,12 @@ export function attachTeacher(server, { api, model = {}, asr = null, tts = null,
       }
     }
 
-    async function* modelSegments(text, signal) {
+    async function* modelSegments(text, signal, { photo = false } = {}) {
       const messages = [
-        { role: 'system', content: teacherPrompt },
+        { role: 'system', content: `${teacherPrompt}\n\n${canPhoto ? photoPrompt : noPhotoPrompt}` },
         { role: 'system', content: `学情资料：\n${describeLearner(learner)}` },
         ...history,
-        { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n孩子说：${text}` }
+        { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n${photo ? '' : '孩子说：'}${text}` }
       ];
       yield* checkedSegments(messages, (body, upstreamSignal) => fetchImpl(model.apiUrl, { method: 'POST', redirect: 'error',
         signal: upstreamSignal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${model.apiKey}` },
@@ -196,7 +220,8 @@ export function attachTeacher(server, { api, model = {}, asr = null, tts = null,
         if (learner) return send({ type: 'error', code: 'session_already_started' });
         learner = typeof event.childId === 'string' ? api.learnerContext(ctx.familyId, event.childId.toLowerCase()) : null;
         if (!learner) return send({ type: 'error', code: 'child_not_found' });
-        trace(`会话开始：${learner.child.name}`);
+        canPhoto = Array.isArray(event.capabilities) && event.capabilities.includes('photo');
+        trace(`会话开始：${learner.child.name}${canPhoto ? '（能拍照）' : ''}`);
         return send({ type: 'session.ready', session_id: sessionID, child: { name: learner.child.name, grade: learner.child.grade },
           audio: { input: asr ? { format: 'pcm_s16le', sample_rate: 16_000, channels: 1 } : null,
             output: tts ? { format: 'pcm_s16le', sample_rate: tts.sampleRate, channels: 1 } : null } });
@@ -230,6 +255,13 @@ export function attachTeacher(server, { api, model = {}, asr = null, tts = null,
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
           return respond(text, turn);
+        }
+        case 'input.image': {
+          const turn = turnOf(event);
+          if (!canPhoto || !isPhoto(event.image)) return send({ type: 'error', code: 'invalid_image', turn });
+          dropUtterance();
+          trace(`孩子拍了照片：${Math.round(event.image.length * 0.75 / 1024)} KB`);
+          return respond(null, turn, { image: event.image });
         }
         default: return undefined;
       }
@@ -275,8 +307,8 @@ export async function* checkedSegments(messages, post, model, signal, { onCheck 
         said.push(raw);
         yield raw;
         // A question waits for the child: anything after it would answer the question for them.
-        // A goodbye ends the conversation: nothing comes after it.
-        if (raw?.await === true || raw?.end === true) return;
+        // A goodbye ends the conversation: nothing comes after it. A photo request waits for the photo.
+        if (raw?.await === true || raw?.end === true || raw?.photo === true) return;
       }
     } finally {
       upstream.abort();

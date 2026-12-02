@@ -22,11 +22,23 @@ const poemsTts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process
 const poems = createPoems({ token: process.env.TUTOR_DEVICE_TOKEN, dataDir: process.env.DATA_DIR || './data',
   libraryPath: process.env.POEMS_DB || undefined, tts: poemsTts, coverBase: process.env.POEMS_COVER_BASE || '', artBase: process.env.POEMS_ART_BASE || '',
   model: { ...model, model: process.env.POEMS_MODEL_NAME || model.model, thinking: process.env.POEMS_MODEL_THINKING || 'disabled' } });
+/**
+ * The model that reads the photo a child takes for 小熊老师. Its own vendor (TEACHER_VISION_API_URL + _API_KEY), or the
+ * main vendor with MODEL_VISION_NAME, or the main model itself unless MODEL_SUPPORTS_IMAGES=false. The main key is
+ * only ever sent to the main vendor's address.
+ */
+function teacherVision() {
+  const env = process.env;
+  if (env.TEACHER_VISION_API_URL) return { apiUrl: env.TEACHER_VISION_API_URL, apiKey: env.TEACHER_VISION_API_KEY, model: env.TEACHER_VISION_MODEL,
+    thinking: env.TEACHER_VISION_THINKING || 'disabled' };
+  const name = env.TEACHER_VISION_MODEL || env.MODEL_VISION_NAME || (env.MODEL_SUPPORTS_IMAGES === 'false' ? '' : model.model);
+  return { apiUrl: model.apiUrl, apiKey: model.apiKey, model: name, thinking: env.TEACHER_VISION_THINKING || 'disabled' };
+}
 const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (process.env.DATA_DIR || './data') + '/android-updates', token: process.env.TUTOR_DEVICE_TOKEN, ...model,
   visionModel: process.env.MODEL_VISION_NAME || '', imagesSupported: process.env.MODEL_SUPPORTS_IMAGES !== 'false',
   voice: { token: process.env.TUTOR_DEVICE_TOKEN, mock: process.env.VOICE_MOCK === 'true' }, api, hanzi, poems,
   teacher: { asr, tts, model: { apiUrl: model.apiUrl, apiKey: model.apiKey, model: process.env.TEACHER_MODEL_NAME || model.model,
-    thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, log: process.env.TEACHER_LOG === '1' } });
+    thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(), log: process.env.TEACHER_LOG === '1' } });
 // Uploads nothing refers to (pictures of a save that failed half way) are removed after FILE_SWEEP_GRACE_HOURS, checked
 // a minute after start and then every 6 hours. At least an hour, so a slow save is never cut short.
 const graceHours = Number(process.env.FILE_SWEEP_GRACE_HOURS);

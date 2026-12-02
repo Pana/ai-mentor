@@ -124,12 +124,13 @@ Caddy 默认不限制请求大小，不用改。
 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- |
 | `GET /teacher/` | 无（页面自己用配对码或家长密钥连接成一台设备） | 网页和它的脚本、样式 |
-| `WS /v1/teacher` | 一期设备凭证（家长或孩子设备）：`Authorization` 头，或浏览器用子协议 `littlebear.token.<凭证>` | 协议 `littlebear.teacher.v1`：`session.start {childId}` 后，上行 16 kHz PCM 音频帧 + `input.audio.end {turn}`，或 `input.text {text, turn}`，打断用 `response.cancel {response, played}`；下行字幕、`segment {speech, board, await}`、带 4 字节头的 24 kHz PCM 音频帧。每分钟最多 20 轮，10 分钟无活动自动断开 |
+| `WS /v1/teacher` | 一期设备凭证（家长或孩子设备）：`Authorization` 头，或浏览器用子协议 `littlebear.token.<凭证>` | 协议 `littlebear.teacher.v1`：`session.start {childId, capabilities}` 后，上行 16 kHz PCM 音频帧 + `input.audio.end {turn}`，或 `input.text {text, turn}`，打断用 `response.cancel {response, played}`，拍照后 `input.image {image, turn}`（base64 JPEG）；下行字幕、`segment {speech, board, await, photo?}`、带 4 字节头的 24 kHz PCM 音频帧。每分钟最多 20 轮，10 分钟无活动自动断开 |
 
 链路：火山流式语音识别（`bigmodel_async`，有实时字幕）→ `TEACHER_MODEL_NAME`（默认 `MODEL_NAME`，即 DeepSeek）流式输出“一行一段”的 JSON → 每段送火山语音合成。模型只能放语义化白板元素（竖式、数轴、点子图、线段图、钟面、文字），服务端逐条校验后才下发。
 
 - 发给模型：孩子说的话、最近 8 轮对话、当前白板，以及学情摘要（孩子姓名年级、最近 7 天到明天的作业内容、状态、家长评分和评语）。
 - 发给火山：孩子说话的音频（识别）和小熊要说的话（合成）。服务端不保存音频和对话。
+- 让小熊看东西：孩子说“帮我拍一下”“你看看这道题”时，模型回一段带 `"photo":true` 的话；客户端（`session.start` 里 `capabilities` 含 `"photo"` 的，目前是 iPad）放完这段就倒数拍照，发回 `input.image`。服务端先让看图模型把照片上的字照抄成文字（`src/look.mjs`），再交给小熊老师接着讲，所以后面几轮也记得照片上有什么。照片发给看图模型，不保存。不支持拍照的客户端，模型会请孩子把题念出来。
 - 反向代理要转发 WebSocket 升级请求和 `Sec-WebSocket-Protocol` 头（Caddy 默认会）。iPad 上用麦克风需要 HTTPS。
 - 小熊老师的对话安静时没有数据往来。Nginx 默认 60 秒没数据就断开 WebSocket，转发 `/v1/teacher` 时把 `proxy_read_timeout`、`proxy_send_timeout` 调大（如 `3600s`）。
 - 只配置了模型、没配语音时：没有 ASR，孩子端只能打字；没有 TTS，每段字幕停留一段时间后再显示下一段。`VOICE_MOCK=true` 且没有模型时，回复固定的竖式演示，便于在模拟器里调界面。
@@ -167,6 +168,8 @@ npm start
 | `VOLC_TTS_URL` | 默认 `https://openspeech.bytedance.com/api/v3/tts/unidirectional`（HTTP Chunked 单向流式） |
 | `VOLC_TTS_SPEECH_RATE` | 语速，默认 `0`；范围按火山文档，负数更慢 |
 | `TEACHER_MODEL_NAME` | 小熊老师用的模型 ID，默认 `MODEL_NAME` |
+| `TEACHER_VISION_MODEL` | 小熊老师看孩子拍的照片用的模型 ID，默认 `MODEL_VISION_NAME`，再默认 `MODEL_NAME`（`MODEL_SUPPORTS_IMAGES=false` 时不看图，小熊会请孩子把题念出来） |
+| `TEACHER_VISION_API_URL` / `TEACHER_VISION_API_KEY` | 可选。看图模型在另一家供应商时填它的 chat/completions 地址和密钥（兼容 OpenAI 接口）；不填用 `MODEL_API_URL` / `MODEL_API_KEY` |
 | `POEMS_MODEL_NAME` | 讲古诗用的模型 ID，默认 `MODEL_NAME` |
 | `POEMS_DB` | 诗库文件，默认 `DATA_DIR/poems.db` |
 | `POEMS_TTS_SPEAKER` | 读古诗用的音色，默认 `VOLC_TTS_SPEAKER` |

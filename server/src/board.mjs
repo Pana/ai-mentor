@@ -160,10 +160,11 @@ export class Board {
 }
 
 /**
- * A validated segment `{speech, board, await, end?}`, applying its ops to `board`; null when it has nothing to say or show.
+ * A validated segment `{speech, board, await, end?, photo?}`, applying its ops to `board`; null when it has nothing to say or show.
+ * `photo`: the teacher asked to see the child's paper; kept only when the client can take photos (`canPhoto`).
  * `accepted` (not enumerable) holds the model's own ops that applied, as it wrote them, for the conversation history.
  */
-export function normalizeSegment(raw, board) {
+export function normalizeSegment(raw, board, { canPhoto = false } = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const speech = typeof raw.speech === 'string' ? raw.speech.trim().slice(0, 200) : '';
   const ops = [], accepted = [];
@@ -174,7 +175,9 @@ export function normalizeSegment(raw, board) {
   if (!speech && !ops.length) return null;
   // `end`: the child said goodbye and this is the teacher's last word; a goodbye does not also wait for an answer.
   const end = raw.end === true;
-  const segment = { speech, board: ops, await: raw.await === true && !end, ...(end ? { end: true } : {}) };
+  // `photo`: after this segment is heard the client takes a photo; it neither waits for an answer nor ends.
+  const photo = canPhoto && raw.photo === true && !end;
+  const segment = { speech, board: ops, await: raw.await === true && !end && !photo, ...(end ? { end: true } : {}), ...(photo ? { photo: true } : {}) };
   Object.defineProperty(segment, 'accepted', { value: accepted, enumerable: false });
   return segment;
 }
@@ -185,8 +188,17 @@ export function normalizeSegment(raw, board) {
  */
 export function segmentLine(segment) {
   return JSON.stringify({ speech: segment.speech, board: segment.accepted ?? [], ...(segment.await ? { await: true } : {}),
-    ...(segment.end ? { end: true } : {}) });
+    ...(segment.end ? { end: true } : {}), ...(segment.photo ? { photo: true } : {}) });
 }
+
+/** Added to the system prompt when the client can take a photo for the teacher (it said so in `session.start`). */
+export const photoPrompt = `拍照：这台 iPad 可以替你拍照。孩子想让你看纸上、书上的东西时（比如“帮我拍一下”“你看看这道题”“看看我写得对不对”），只回一段：用一句话请孩子把要看的地方放到摄像头下面，这一段设"photo":true，不提问、不设await。
+iPad 会倒数几秒自动拍照，然后你会收到一条以“（孩子拍了照片）”开头的消息，里面是照片上的文字。之后像亲眼看到一样跟孩子讲，不要说“根据描述”“照片上的文字显示”；看不清的地方请孩子念给你听，或者请孩子再拍一张。
+孩子没要你看东西时不要设photo；你自己想看孩子写的内容时，也可以先问孩子要不要拍给你看。
+以前对话的小结里如果说你不能拍照、看不到东西，那是以前的情况，现在以这里为准。`;
+
+/** Added instead when the client cannot take photos. */
+export const noPhotoPrompt = '这台设备不能拍照，你也看不到孩子的纸和书。孩子要你看纸上的题时，请孩子把题念给你听，或者打字告诉你。';
 
 export const teacherPrompt = `你是“小熊老师”，正在 iPad 上和一个小学二、三年级的孩子语音对话。孩子说的话来自语音识别，可能有错字，按最合理的意思理解。
 你说的每个字都会被朗读出来，所以要像面对面说话：口语、简短、温暖，不用 Markdown、表情符号、括号注释或列表符号。算式在speech里用读法，如“三十八加二十七”。
