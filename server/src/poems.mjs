@@ -397,6 +397,8 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
   const { covers, origin: coverOrigin } = loadCovers(curated, { path: coversPath, base: coverBase, dir: coverDir });
   const imageOrigins = [...new Set([coverOrigin, artOrigin].filter(Boolean))];
   const audioDir = join(dataDir, 'poem-audio');
+  // 读诗声音的版本号（音色、语速、格式的摘要）：页面加在音频网址后面，换了音色网址就变，浏览器不会接着放缓存里的旧声音。
+  const audioVersion = tts ? createHash('sha256').update(tts.voice).digest('hex').slice(0, 8) : '';
   const db = openDatabase(join(dataDir, 'littlebear.db'));
   const cacheGet = db.prepare('SELECT explanation FROM poem_explanations WHERE key = ?');
   const cachePut = db.prepare('INSERT OR REPLACE INTO poem_explanations (key, poem_id, explanation, created_at) VALUES (?, ?, ?, ?)');
@@ -581,7 +583,7 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
     }
   }
 
-  /** GET /v1/poems/audio?id=&part= → audio/mpeg。 */
+  /** GET /v1/poems/audio?id=&part=&v= → audio/mpeg。v 是 audioVersion，只用来让换了声音后的网址不同。 */
   async function speak(req, res, params) {
     if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
     if (!tts) return send(res, 503, { error: 'tts_not_configured' });
@@ -679,7 +681,7 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
           // 讲过的诗把讲解和拼音一起带上，页面不用再等；没有拼音时页面再要（POST /v1/poems/pinyin）。课本诗带上配图。
           send(res, 200, { ...poem, explanation: cachedExplanation(poem), pinyin: cachedPinyin(poem), art: art.get(poem.id) ?? [],
             cover: covers.get(poem.id) ?? null,
-            explainable: fits(poem, EXPLAIN_LIMITS), pinyinable: fits(poem, PINYIN_LIMITS), speakable: !!tts && fits(poem, PINYIN_LIMITS) });
+            explainable: fits(poem, EXPLAIN_LIMITS), pinyinable: fits(poem, PINYIN_LIMITS), speakable: !!tts && fits(poem, PINYIN_LIMITS), audioVersion });
         }
       } else send(res, 404, { error: 'not_found' });
       return true;

@@ -85,9 +85,10 @@ const silence = (() => {
   header.setUint16(32, 2, true); header.setUint16(34, 16, true); text(36, 'data'); header.setUint32(40, samples * 2, true);
   return URL.createObjectURL(new Blob([header, new Uint8Array(samples * 2)], { type: 'audio/wav' }));
 })();
-async function fetchAudio(id, part) {
+// v 是服务端给的读诗声音版本号：换了音色网址就变，浏览器缓存里的旧声音不会再被放出来。
+async function fetchAudio(id, part, v = '') {
   const token = store.get('token', '');
-  const response = await fetch(`/v1/poems/audio?id=${encodeURIComponent(id)}&part=${part}`, { credentials: 'same-origin',
+  const response = await fetch(`/v1/poems/audio?id=${encodeURIComponent(id)}&part=${part}${v ? `&v=${encodeURIComponent(v)}` : ''}`, { credentials: 'same-origin',
     headers: token ? { Authorization: `Bearer ${token}` } : {} });
   if (!response.ok) throw Object.assign(new Error('audio'), { status: response.status });
   return URL.createObjectURL(await response.blob());
@@ -102,13 +103,13 @@ async function playPoem(poem, onPart, onProgress = () => {}) {
   const audio = new Audio(silence);
   audio.play().catch(() => {});
   const count = poem.lines.length + 1;
-  let next = fetchAudio(poem.id, 0);
+  let next = fetchAudio(poem.id, 0, poem.audioVersion);
   for (let i = 0; i < count; i++) {
     let url;
     try { url = await next; } catch { return i > 0; }
     while (gate && run === speakRun) await gate;
     if (run !== speakRun) { URL.revokeObjectURL(url); return true; }
-    next = i + 1 < count ? fetchAudio(poem.id, i + 1) : null;
+    next = i + 1 < count ? fetchAudio(poem.id, i + 1, poem.audioVersion) : null;
     next?.catch(() => {});
     onPart(i);
     const ok = await new Promise(resolve => {
