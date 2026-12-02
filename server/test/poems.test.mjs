@@ -53,7 +53,7 @@ const goodExplanation = lines => ({
   feeling: '想家。', story: '', poet: '唐朝诗人。'
 });
 
-async function setup(t, { replies = [], library = true, schoolList = school, levels = levelList, shippedFile = {}, artFile = {}, coversFile = {}, coverFiles = [], coverBase = '', tts = null } = {}) {
+async function setup(t, { replies = [], library = true, schoolList = school, levels = levelList, shippedFile = {}, artFile = {}, coversFile = {}, coverFiles = [], coverBase = '', artBase = '', files = {}, tts = null } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'poems-'));
   const webDir = join(dataDir, 'web');
   mkdirSync(webDir);
@@ -71,13 +71,18 @@ async function setup(t, { replies = [], library = true, schoolList = school, lev
   writeFileSync(coversPath, JSON.stringify(coversFile));
   mkdirSync(join(dataDir, 'poem-covers'));
   for (const name of coverFiles) writeFileSync(join(dataDir, 'poem-covers', name), Buffer.from('RIFF0000WEBP'));
+  // 其他要在服务启动前放好的文件（配图等），路径相对 dataDir。
+  for (const [name, body] of Object.entries(files)) {
+    mkdirSync(join(dataDir, name, '..'), { recursive: true });
+    writeFileSync(join(dataDir, name), body);
+  }
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push(JSON.parse(init.body));
     const content = replies.shift();
     return new Response(JSON.stringify({ choices: [{ message: { content: typeof content === 'string' ? content : JSON.stringify(content) } }] }));
   };
-  const poems = createPoems({ token, model, dataDir, schoolPath, levelsPath, explanationsPath, artPath, coversPath, coverBase, tts, webDir, fetchImpl });
+  const poems = createPoems({ token, model, dataDir, schoolPath, levelsPath, explanationsPath, artPath, artBase, coversPath, coverBase, tts, webDir, fetchImpl });
   const server = createGateway({ token, poems });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -359,9 +364,7 @@ test('textbook poems come with their pictures, placed by sentence', async t => {
     s1b01: { key: poemDigest(poems[0]), scenes: [0, 1, 2, 3].map(i => ({ lines: [i], caption: `第${i + 1}句`, v: 'abc12345' })) },
     // 诗文改过（摘要对不上）的不用。
     s2a01: { key: '0000000000000000', scenes: [{ lines: [0, 1, 2, 3], caption: '整首' }] }
-  }) });
-  mkdirSync(join(dataDir, 'web/art/s1b01'), { recursive: true });
-  writeFileSync(join(dataDir, 'web/art/s1b01/1.svg'), svg);
+  }), files: Object.fromEntries([1, 2, 3, 4].map(n => [`web/art/s1b01/${n}.svg`, svg])) });
 
   const { body } = await get('/v1/poems/poem/s1b01');
   assert.deepEqual(body.art.map(a => [a.line, a.at]), [[0, 0], [0, 0.5], [1, 0], [1, 0.5]]);
@@ -384,9 +387,7 @@ test('raster poem art (jpg/webp/png) is served with the matching extension and m
       { lines: [0, 1], caption: '前两句', v: '11223344', ext: 'jpg' },
       { lines: [2, 3], caption: '后两句', v: '55667788', ext: 'webp' }
     ] }
-  }) });
-  mkdirSync(join(dataDir, 'web/art/s1b01'), { recursive: true });
-  writeFileSync(join(dataDir, 'web/art/s1b01/1.jpg'), jpg);
+  }), files: { 'web/art/s1b01/1.jpg': jpg, 'poem-art-public/s1b01/2.webp': Buffer.from('RIFF0000WEBP') } });
 
   const { body } = await get('/v1/poems/poem/s1b01');
   assert.equal(body.art[0].src, '/poems/art/s1b01/1.jpg?v=11223344');
@@ -395,6 +396,26 @@ test('raster poem art (jpg/webp/png) is served with the matching extension and m
   assert.equal(image.status, 200);
   assert.equal(image.headers.get('content-type'), 'image/jpeg');
   assert.equal(image.headers.get('content-security-policy'), null);
+  // 第二张在 DATA_DIR/poem-art-public/ 里（publish-art.mjs 现在发布到那里）。
+  const webp = await fetch(`${base}${body.art[1].src}`);
+  assert.equal(webp.headers.get('content-type'), 'image/webp');
+});
+
+test('a poem whose pictures are not all there locally has no pictures', async t => {
+  const { get } = await setup(t, { artFile: poems => ({
+    s1b01: { key: poemDigest(poems[0]), scenes: [{ lines: [0, 1], caption: '前', v: '11223344', ext: 'webp' }, { lines: [2, 3], caption: '后', v: '55667788', ext: 'webp' }] }
+  }), files: { 'poem-art-public/s1b01/1.webp': 'x' } });
+  assert.deepEqual((await get('/v1/poems/poem/s1b01')).body.art, []);
+});
+
+test('with an OSS address for the pictures they point there and the page may load them', async t => {
+  const { base, get } = await setup(t, { artBase: 'https://bucket.oss-cn-hangzhou.aliyuncs.com/poem-art', coverBase: 'https://cdn.example.com/covers',
+    coversFile: { s1b01: 'aabbccdd' }, artFile: poems => ({
+      s1b01: { key: poemDigest(poems[0]), scenes: [{ lines: [0, 1, 2, 3], caption: '整首', v: '11223344', ext: 'webp' }] } }) });
+  assert.equal((await get('/v1/poems/poem/s1b01')).body.art[0].src, 'https://bucket.oss-cn-hangzhou.aliyuncs.com/poem-art/s1b01/1.webp?v=11223344');
+  const csp = (await fetch(`${base}/poems/`)).headers.get('content-security-policy');
+  assert.match(csp, /img-src 'self' data: https:\/\/cdn\.example\.com https:\/\/bucket\.oss-cn-hangzhou\.aliyuncs\.com;/);
+  assert.equal((await fetch(`${base}/poems/art/s1b01/1.webp`)).status, 404);
 });
 
 test('covers come from the local folder when no OSS address is set, only for files that are there', async t => {

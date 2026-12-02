@@ -272,16 +272,36 @@ export function loadShippedExplanations(path = defaultExplanations) {
 }
 
 /**
- * 配图（poems-art.json，scripts/poems/publish-art.mjs 生成；图在 web/poems/art/<id>/<n>.svg）。
- * 只认诗文摘要对得上的，返回 id → [{ src, caption, line, at }]：这张图从第 line 行（poem.lines 的下标）的 at 处（0–1，按字数）开始，
- * 页面读诗时按读到的位置换图。分镜按句子（poemSentences）分，一行两句时可能一行两张图。
+ * 图片放在 OSS 上时的地址（POEMS_COVER_BASE / POEMS_ART_BASE）：只认 https（本机调试可以 http://localhost）。
+ * 返回 { prefix: 去掉末尾斜杠的地址, origin: 页面 CSP 要放行的来源 }；没配或不合格时返回 null（不合格的打一句警告）。
+ */
+function remoteBase(base, name) {
+  if (!base) return null;
+  try {
+    const url = new URL(base);
+    if (url.protocol !== 'https:' && url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') throw new Error('protocol');
+    return { prefix: `${url.origin}${url.pathname.replace(/\/+$/, '')}`, origin: url.origin };
+  } catch {
+    console.warn(`${name} 不是 https 网址，不用它，改用本机的图。`);
+    return null;
+  }
+}
+
+/**
+ * 配图（poems-art.json，scripts/poems/publish-art.mjs 生成）。图本身不进仓库：配了 base（POEMS_ART_BASE，生产环境的 OSS 地址）
+ * 就从那里取 <base>/<id>/<n>.<扩展名>；没配就用本机的 /poems/art/…（给了 dirs 时，一首诗的图要在其中一个目录里都找得到才用）。
+ * 只认诗文摘要对得上的，返回 { art: id → [{ src, caption, line, at }], origin }：这张图从第 line 行（poem.lines 的下标）的 at 处
+ * （0–1，按字数）开始，页面读诗时按读到的位置换图。分镜按句子（poemSentences）分，一行两句时可能一行两张图。
  */
 const artExts = new Set(['svg', 'webp', 'jpg', 'jpeg', 'png']);
 
-export function loadArt(poems, path = defaultArt) {
+export function loadArt(poems, path = defaultArt, { base = '', dirs = [] } = {}) {
   const art = new Map();
-  if (!existsSync(path)) return art;
+  const remote = remoteBase(base, 'POEMS_ART_BASE');
+  if (!existsSync(path)) return { art, origin: '' };
   const file = JSON.parse(readFileSync(path, 'utf8'));
+  const prefix = remote?.prefix ?? '/poems/art';
+  const present = (id, name) => remote || !dirs.length || dirs.some(dir => existsSync(join(dir, id, name)));
   for (const poem of poems) {
     const entry = file[poem.id];
     if (!entry || entry.key !== poemDigest(poem) || !Array.isArray(entry.scenes)) continue;
@@ -293,13 +313,13 @@ export function loadArt(poems, path = defaultArt) {
     const scenes = entry.scenes.map((scene, n) => {
       const first = starts[Math.min(...(scene.lines ?? []))];
       const ext = scene.ext ?? 'svg';
-      return first && artExts.has(ext) && /^[0-9a-f]{0,16}$/.test(scene.v ?? '') && {
-        src: `/poems/art/${encodeURIComponent(poem.id)}/${n + 1}.${ext}${scene.v ? `?v=${scene.v}` : ''}`,
+      return first && artExts.has(ext) && /^[0-9a-f]{0,16}$/.test(scene.v ?? '') && present(poem.id, `${n + 1}.${ext}`) && {
+        src: `${prefix}/${encodeURIComponent(poem.id)}/${n + 1}.${ext}${scene.v ? `?v=${scene.v}` : ''}`,
         caption: String(scene.caption ?? ''), line: first.line, at: Math.round(first.at * 1000) / 1000 };
     });
     if (scenes.every(Boolean)) art.set(poem.id, scenes);
   }
-  return art;
+  return { art, origin: remote && art.size ? remote.origin : '' };
 }
 
 /**
@@ -309,29 +329,18 @@ export function loadArt(poems, path = defaultArt) {
  */
 export function loadCovers(poems, { path = defaultCovers, base = '', dir = '' } = {}) {
   const covers = new Map();
-  let origin = '';
-  let prefix = '/poems/covers';
-  if (base) {
-    try {
-      const url = new URL(base);
-      if (url.protocol !== 'https:' && url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') throw new Error('protocol');
-      origin = url.origin;
-      prefix = `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
-    } catch {
-      console.warn('POEMS_COVER_BASE 不是 https 网址，不用它，改用本机的封面。');
-      base = '';
-    }
-  }
+  const remote = remoteBase(base, 'POEMS_COVER_BASE');
+  const prefix = remote?.prefix ?? '/poems/covers';
   if (!existsSync(path)) return { covers, origin: '' };
   const file = JSON.parse(readFileSync(path, 'utf8'));
   for (const poem of poems) {
     const v = file[poem.id];
     if (typeof v !== 'string' || !/^[0-9a-f]{8,16}$/.test(v)) continue;
-    if (!base && !(existsSync(join(dir, `${poem.id}.webp`)) && existsSync(join(dir, `${poem.id}-sm.webp`)))) continue;
+    if (!remote && !(existsSync(join(dir, `${poem.id}.webp`)) && existsSync(join(dir, `${poem.id}-sm.webp`)))) continue;
     const id = encodeURIComponent(poem.id);
     covers.set(poem.id, { sm: `${prefix}/${id}-sm.webp?v=${v}`, lg: `${prefix}/${id}.webp?v=${v}` });
   }
-  return { covers, origin: base && covers.size ? origin : '' };
+  return { covers, origin: remote && covers.size ? remote.origin : '' };
 }
 
 /**
@@ -373,8 +382,8 @@ async function readJson(stream, max) {
  * to the same-origin page.
  */
 export function createPoems({ token, model = {}, dataDir, libraryPath = join(dataDir, 'poems.db'), schoolPath = defaultSchool,
-  levelsPath = defaultLevels, explanationsPath = defaultExplanations, artPath = defaultArt, coversPath = defaultCovers, coverBase = '',
-  coverDir = join(dataDir, 'poem-covers'), tts = null, webDir = defaultWebDir, fetchImpl = fetch, now = Date.now }) {
+  levelsPath = defaultLevels, explanationsPath = defaultExplanations, artPath = defaultArt, artBase = '', artDir = join(dataDir, 'poem-art-public'),
+  coversPath = defaultCovers, coverBase = '', coverDir = join(dataDir, 'poem-covers'), tts = null, webDir = defaultWebDir, fetchImpl = fetch, now = Date.now }) {
   const school = loadSchoolPoems(schoolPath);
   const levels = loadLevelPoems(levelsPath, school);
   // 课本古诗加上考级里课本没有的诗：都是整理过的版本，按 id 能打开，查找时排在诗库前面。
@@ -382,8 +391,11 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
   const schoolById = new Map(curated.map(p => [p.id, p]));
   const library = openLibrary(libraryPath);
   const shipped = loadShippedExplanations(explanationsPath);
-  const art = loadArt(curated, artPath);
+  // 本机的配图：先找 DATA_DIR/poem-art-public/（publish-art.mjs 发布到这里），再找仓库里的 web/poems/art/（以前随代码发布的）。
+  const artDirs = [artDir, join(webDir, 'art')];
+  const { art, origin: artOrigin } = loadArt(curated, artPath, { base: artBase, dirs: artDirs });
   const { covers, origin: coverOrigin } = loadCovers(curated, { path: coversPath, base: coverBase, dir: coverDir });
+  const imageOrigins = [...new Set([coverOrigin, artOrigin].filter(Boolean))];
   const audioDir = join(dataDir, 'poem-audio');
   const db = openDatabase(join(dataDir, 'littlebear.db'));
   const cacheGet = db.prepare('SELECT explanation FROM poem_explanations WHERE key = ?');
@@ -595,8 +607,25 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
     } catch { send(res, 404, { error: 'not_found' }); }
   }
 
+  /** 本机的配图（没配 OSS 时）：/poems/art/<id>/<n>.<扩展名>，按 artDirs 的顺序找。 */
+  async function artFile(req, res, path) {
+    const match = /^\/poems\/art\/([a-z0-9]{1,16})\/(\d{1,2})\.(svg|webp|jpe?g|png)$/.exec(path);
+    if (!match || !art.has(match[1]) || artOrigin) return send(res, 404, { error: 'not_found' });
+    for (const dir of artDirs) {
+      let body;
+      try { body = await readFile(join(dir, match[1], `${match[2]}.${match[3]}`)); } catch { continue; }
+      const type = types[`.${match[3] === 'jpeg' ? 'jpg' : match[3]}`];
+      // 配图的网址带着图的摘要（?v=…），重画后网址就变了，可以放心长缓存。
+      return send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': type, 'Cache-Control': 'public, max-age=2592000',
+        // SVG 被直接打开时也不许跑脚本、连外部资源（发布前已经检查过，这里再挡一层）。
+        ...(type === 'image/svg+xml' ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" } : {}) });
+    }
+    send(res, 404, { error: 'not_found' });
+  }
+
   async function page(req, res, path) {
     if (path.startsWith('/poems/covers/')) return cover(req, res, path);
+    if (path.startsWith('/poems/art/')) return artFile(req, res, path);
     let relative;
     try { relative = normalize(decodeURIComponent(path.slice('/poems/'.length) || 'index.html')); } catch { return send(res, 404, { error: 'not_found' }); }
     if (relative.split(sep).includes('..') || relative.startsWith(sep) || relative.includes('\0')) return send(res, 404, { error: 'not_found' });
@@ -605,13 +634,11 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
     try {
       const body = await readFile(join(webDir, relative));
       if (relative === 'index.html' && !sessionFor(req)) newSession(res);
-      // 配图的网址带着图的摘要（?v=…），重画后网址就变了，可以放心长缓存。
-      const cache = relative.startsWith(`art${sep}`) ? 'public, max-age=2592000' : 'no-cache';
-      send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': type, 'Cache-Control': cache,
-        // SVG 被直接打开时也不许跑脚本、连外部资源（发布前已经检查过，这里再挡一层）。
+      send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': type, 'Cache-Control': 'no-cache',
+        // SVG 被直接打开时也不许跑脚本、连外部资源。
         ...(type === 'image/svg+xml' ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" } : {}),
-        // 封面放在 OSS 上时，页面要能从那里加载图片。
-        ...(type.startsWith('text/html') ? { 'Content-Security-Policy': `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:${coverOrigin ? ` ${coverOrigin}` : ''}; media-src 'self' blob:; object-src 'none'; base-uri 'none'` } : {}) });
+        // 封面、配图放在 OSS 上时，页面要能从那里加载图片。
+        ...(type.startsWith('text/html') ? { 'Content-Security-Policy': `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:${imageOrigins.map(o => ` ${o}`).join('')}; media-src 'self' blob:; object-src 'none'; base-uri 'none'` } : {}) });
     } catch { send(res, 404, { error: 'not_found' }); }
   }
 

@@ -1,6 +1,6 @@
 /**
  * 批量给课本古诗画配图（古风工笔，SVG），用 Claude 画。结果先放在单独的目录（不进 git）看一遍，满意了再用 publish-art.mjs
- * 把 SVG 和配图清单放进仓库（web/poems/art/、server/src/poems-art.json）。
+ * 发布（图到 server/data/poem-art-public/，清单到 server/src/poems-art.json）。
  *
  *   cd scripts/poems && npm install && cd ../..                              # 第一次：装 Claude 的 SDK
  *   node --env-file=server/.env scripts/poems/illustrate.mjs --dry-run       # 看要画哪些、大概花多少钱，不调用模型
@@ -10,7 +10,7 @@
  * 选项：
  *   --only id,id     只画这几首            --redo id,id     这几首画过也重画
  *   --levels         把考级里课本没有的诗也画上（k…）
- *   --out 目录        默认 server/data/poem-art（已在 .gitignore 里）
+ *   --out 目录        默认 ../ai-mentor-sucai/poem-art（仓库外的素材目录）
  *   --concurrency N  同时画几首，默认 2     --effort low|medium|high   默认 medium
  *   --model 模型      默认 claude-opus-5-5
  *   --png            另外导出 800×600 的 PNG 预览（默认不导出，SVG 浏览器直接能看）
@@ -38,7 +38,7 @@ const flag = name => args.includes(`--${name}`);
 const option = (name, fallback) => { const i = args.indexOf(`--${name}`); return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : fallback; };
 const list = name => new Set((option(name, '') || '').split(',').map(s => s.trim()).filter(Boolean));
 const config = {
-  out: option('out', join(repo, 'server/data/poem-art')),
+  out: option('out', join(repo, '../ai-mentor-sucai/poem-art')),
   only: list('only'), redo: list('redo'), levels: flag('levels'), dryRun: flag('dry-run'), png: flag('png'),
   concurrency: Math.max(1, Math.min(6, Number(option('concurrency', 2)) || 2)),
   effort: ['low', 'medium', 'high', 'xhigh', 'max'].includes(option('effort', 'medium')) ? option('effort', 'medium') : 'medium',
