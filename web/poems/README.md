@@ -85,7 +85,7 @@ node scripts/poems/publish-art.mjs
 ```
 
 - 图拷到 `server/data/poem-art-public/<id>/<n>.<扩展名>`（不进 git；位图一张约 200 KB，全部约 70 MB），配图清单写到 `server/src/poems-art.json`（随代码发布）：每张图对应哪几句（按标点分的句子）、图的摘要和扩展名。只发布诗文没改过的；输出目录每次整个重写。
-- 本机：服务端从 `DATA_DIR/poem-art-public/` 提供 `/poems/art/…`（以前随代码放在 `web/poems/art/` 的也认）；一首诗的图有一张找不到，这首就不显示配图。
+- 本机：服务端从 `DATA_DIR/poem-art-public/` 提供 `/poems/art/…`；一首诗的图有一张找不到，这首就不显示配图。
 - 生产环境：把 `server/data/poem-art-public/` 里的内容**连同每首诗的子目录**（`s1a01/1.webp`…）传到 OSS 的一个目录，比如 `poem-art/`，在服务器的 `.env` 里配 `POEMS_ART_BASE=https://<bucket>.<region>.aliyuncs.com/poem-art`（只认 https），重启。配图网址就都指向 OSS，页面的 CSP 会放行这个域名，本机路由关掉。
 - 重画了几张：发布后只把变了的那几张传到 OSS，再提交 `server/src/poems-art.json`（版本号变了，浏览器不会用旧图）。
 - 打开课本诗时接口带上 `art`：每张图的网址（带 `?v=摘要`，可以长缓存）、诗句、从第几行的哪里开始。页面把图放在诗的上面（iPad 横屏和电脑上在左边）：

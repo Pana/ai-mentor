@@ -391,8 +391,8 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
   const schoolById = new Map(curated.map(p => [p.id, p]));
   const library = openLibrary(libraryPath);
   const shipped = loadShippedExplanations(explanationsPath);
-  // 本机的配图：先找 DATA_DIR/poem-art-public/（publish-art.mjs 发布到这里），再找仓库里的 web/poems/art/（以前随代码发布的）。
-  const artDirs = [artDir, join(webDir, 'art')];
+  // 本机的配图在 DATA_DIR/poem-art-public/（publish-art.mjs 发布到这里；图不进仓库）。
+  const artDirs = [artDir];
   const { art, origin: artOrigin } = loadArt(curated, artPath, { base: artBase, dirs: artDirs });
   const { covers, origin: coverOrigin } = loadCovers(curated, { path: coversPath, base: coverBase, dir: coverDir });
   const imageOrigins = [...new Set([coverOrigin, artOrigin].filter(Boolean))];
@@ -607,7 +607,7 @@ export function createPoems({ token, model = {}, dataDir, libraryPath = join(dat
     } catch { send(res, 404, { error: 'not_found' }); }
   }
 
-  /** 本机的配图（没配 OSS 时）：/poems/art/<id>/<n>.<扩展名>，按 artDirs 的顺序找。 */
+  /** 本机的配图（没配 OSS 时）：/poems/art/<id>/<n>.<扩展名>。 */
   async function artFile(req, res, path) {
     const match = /^\/poems\/art\/([a-z0-9]{1,16})\/(\d{1,2})\.(svg|webp|jpe?g|png)$/.exec(path);
     if (!match || !art.has(match[1]) || artOrigin) return send(res, 404, { error: 'not_found' });
