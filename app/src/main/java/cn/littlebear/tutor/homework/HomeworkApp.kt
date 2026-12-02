@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -56,7 +57,7 @@ import kotlinx.coroutines.launch
                     }
                 }
             }
-            Surface(Modifier.fillMaxSize(), color = Palette.paper) {
+            Surface(Modifier.fillMaxSize().feltPaper(), color = Color.Transparent) {
                 val session = state.session
                 when {
                     session == null -> OnboardingView()
@@ -124,7 +125,7 @@ private val defaultServer = if (BuildConfig.DEBUG) "http://10.0.2.2:8787" else "
 @Composable fun FormSection(header: String? = null, footer: String? = null, content: @Composable ColumnScope.() -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         header?.let { Text(it, fontSize = 14.sp, color = Palette.ink3, modifier = Modifier.padding(start = 8.dp)) }
-        Column(Modifier.fillMaxWidth().background(Palette.card, RoundedCornerShape(18.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+        Column(Modifier.fillMaxWidth().felt(radius = 18.dp).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
         footer?.let { Text(it, fontSize = 13.sp, color = Palette.ink3, modifier = Modifier.padding(horizontal = 8.dp)) }
     }
 }

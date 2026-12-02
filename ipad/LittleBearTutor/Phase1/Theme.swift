@@ -2,26 +2,103 @@ import ImageIO
 import SwiftUI
 import UIKit
 
-// MARK: - Palette (matches the design canvas)
+// MARK: - Palette: 毛毡手作 (felt and stitch, the same family as the plush logo and the web pages)
 
 extension Color {
     init(hex: UInt32) {
         self.init(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
     }
-    static let paper = Color(hex: 0xF5F1E8)
-    static let card = Color.white
-    static let cardSoft = Color(hex: 0xFBF8F2)
-    static let line = Color(hex: 0xE6DFD2)
-    static let ink = Color(hex: 0x23201C)
-    static let ink2 = Color(hex: 0x5E574E)
-    static let ink3 = Color(hex: 0x7A7268)
-    static let pine = Color(hex: 0x1E6F55)
-    static let pineSoft = Color(hex: 0xE3F1EA)
-    static let honey = Color(hex: 0xF0A531)
-    static let honeySoft = Color(hex: 0xFDF0D8)
-    static let honeyInk = Color(hex: 0x8A5300)
-    static let chip = Color(hex: 0xF0EBE1)
+    static let paper = Color(hex: 0xF7EEDD)
+    static let card = Color(hex: 0xFFFAF0)
+    static let cardSoft = Color(hex: 0xFBF4E6)
+    static let line = Color(hex: 0xEAD9C3)
+    static let ink = Color(hex: 0x3B2A20)
+    static let ink2 = Color(hex: 0x6B5445)
+    static let ink3 = Color(hex: 0x7A6352)
+    static let pine = Color(hex: 0x2F7E45)
+    static let pineDeep = Color(hex: 0x1F5E32)
+    static let pineSoft = Color(hex: 0xE4F4E6)
+    static let honey = Color(hex: 0xF08A24)
+    static let honeyFill = Color(hex: 0xD96A10)
+    static let honeyDeep = Color(hex: 0xA8520C)
+    static let honeySoft = Color(hex: 0xFDEBD3)
+    static let honeyInk = Color(hex: 0x9A4F12)
+    static let chip = Color(hex: 0xF2E6D3)
     static let redPen = Color(hex: 0xD23C2B)
+    /// Felt pieces: the green patch, the cream patch, the shelf under a card, the stitch thread.
+    static let felt = Color(hex: 0x6FBF82)
+    static let feltDeep = Color(hex: 0x3F9A58)
+    static let feltInk = Color(hex: 0x1F3A26)
+    static let cream = Color(hex: 0xF2D4AD)
+    static let creamDeep = Color(hex: 0xD4B088)
+    static let ledge = Color(hex: 0xE6D6BD)
+    static let tray = Color(hex: 0xEFE1C8)
+    static let thread = Color(hex: 0xFFF6E4)
+    static let bear = Color(hex: 0xB07D55)
+    static let bearDark = Color(hex: 0x3B2A20)
+    static let bearDeep = Color(hex: 0x1F160F)
+
+    /// The darker shade drawn under a filled button so it looks thick.
+    var ledgeShade: Color {
+        switch self {
+        case .pine: .pineDeep
+        case .honeyFill, .honey: .honeyDeep
+        case .felt: .feltDeep
+        case .cream: .creamDeep
+        case .ink: .bearDeep
+        default: .black.opacity(0.25)
+        }
+    }
+}
+
+// MARK: - Felt and stitch
+
+/// A dashed "stitch" line just inside a shape's edge.
+struct Stitch<S: InsettableShape>: View {
+    var shape: S
+    var color: Color = Color.ink.opacity(0.2)
+    var inset: CGFloat = 8
+    var body: some View {
+        shape.inset(by: inset).stroke(color, style: StrokeStyle(lineWidth: 2, dash: [6, 4])).allowsHitTesting(false)
+    }
+}
+
+extension View {
+    /// A felt patch: fill, a shelf underneath (`ledge` points), and a stitch line.
+    func felt(_ fill: Color = .card, radius: CGFloat = 26, ledge: CGFloat = 5, ledgeColor: Color? = nil, stitch: Color? = Color.ink.opacity(0.2)) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return self
+            .background(shape.fill(fill))
+            .background(shape.fill(ledgeColor ?? (fill == .card ? Color.ledge : fill.ledgeShade)).offset(y: ledge))
+            .overlay { if let stitch { Stitch(shape: shape, color: stitch, inset: min(8, radius * 0.35)) } }
+            .padding(.bottom, ledge)
+    }
+
+    /// A List or Form on the felt page instead of the system grey.
+    func feltList() -> some View {
+        scrollContentBackground(.hidden).feltBackground()
+    }
+
+    /// The page background: felt cream with a faint fibre dot pattern.
+    func feltBackground() -> some View {
+        background(FeltPaper().ignoresSafeArea())
+    }
+}
+
+/// The felt cream page with a faint dot pattern (a tiny tile repeated by the GPU).
+struct FeltPaper: View {
+    private static let tile: UIImage = {
+        let size = CGSize(width: 5, height: 5)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            UIColor(red: 0xF7 / 255, green: 0xEE / 255, blue: 0xDD / 255, alpha: 1).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor(red: 60 / 255, green: 35 / 255, blue: 15 / 255, alpha: 0.06).setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: 0, y: 0, width: 1.6, height: 1.6))
+        }
+    }()
+    var body: some View {
+        Rectangle().fill(ImagePaint(image: Image(uiImage: Self.tile)))
+    }
 }
 
 enum SubjectStyle {
@@ -131,9 +208,11 @@ struct BearView: View {
             func circle(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ color: Color) {
                 context.fill(Path(ellipseIn: CGRect(x: (x - r) * s, y: (y - r) * s, width: 2 * r * s, height: 2 * r * s)), with: .color(color))
             }
-            let ear = Color(hex: 0xC9822B), inner = Color(hex: 0xF6D7A7), dark = Color(hex: 0x2A1E14)
-            circle(16, 16, 10, ear); circle(48, 16, 10, ear); circle(16, 16, 5, inner); circle(48, 16, 5, inner)
-            circle(32, 35, 24, Color(hex: 0xE39A3B))
+            // Same colours as the plush logo: bear brown, cream muzzle, blush cheeks.
+            let fur = Color.bear, inner = Color.cream, dark = Color.bearDark
+            circle(16, 16, 10, fur); circle(48, 16, 10, fur); circle(16, 16, 5, inner); circle(48, 16, 5, inner)
+            circle(32, 35, 24, fur)
+            circle(18, 41, 3.4, Color(hex: 0xF29A8A)); circle(46, 41, 3.4, Color(hex: 0xF29A8A))
             context.fill(Path(ellipseIn: CGRect(x: 21 * s, y: 35.5 * s, width: 22 * s, height: 17 * s)), with: .color(inner))
             circle(23, 31, 3, dark); circle(41, 31, 3, dark)
             context.fill(Path(ellipseIn: CGRect(x: 28.4 * s, y: 37.4 * s, width: 7.2 * s, height: 5.2 * s)), with: .color(dark))
@@ -154,27 +233,40 @@ struct Card<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) { content }
             .padding(padding).frame(maxWidth: .infinity, alignment: .leading)
-            .background(background, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .felt(background, stitch: background == .card ? Color.ink.opacity(0.2) : Color.honeyInk.opacity(0.25))
     }
 }
 
+/// A thick felt button: it sits on a darker shelf and presses down into it.
 struct PrimaryButtonStyle: ButtonStyle {
     var color: Color = .pine
     var height: CGFloat = 56
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: height * 0.34, weight: .bold)).foregroundStyle(.white)
+        let shape = RoundedRectangle(cornerRadius: height * 0.34, style: .continuous)
+        let ledge = height * 0.09, pressed = configuration.isPressed
+        configuration.label.font(.system(size: height * 0.34, weight: .bold)).foregroundStyle(color == .ink ? Color.thread : .white)
             .padding(.horizontal, height * 0.5).frame(minHeight: height)
-            .background(color.opacity(configuration.isPressed ? 0.8 : 1), in: Capsule())
+            .background(shape.fill(color))
+            .overlay(Stitch(shape: shape, color: Color.thread.opacity(0.85), inset: height * 0.11))
+            .offset(y: pressed ? ledge * 0.7 : 0)
+            .background(shape.fill(color.ledgeShade).offset(y: ledge))
+            .padding(.bottom, ledge)
+            .animation(.easeOut(duration: 0.08), value: pressed)
     }
 }
 
 struct SecondaryButtonStyle: ButtonStyle {
     var height: CGFloat = 52
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: height * 0.34, style: .continuous)
+        let ledge = height * 0.09, pressed = configuration.isPressed
         configuration.label.font(.system(size: height * 0.33, weight: .bold)).foregroundStyle(Color.ink)
             .padding(.horizontal, height * 0.45).frame(minHeight: height)
-            .background(Color.card.opacity(configuration.isPressed ? 0.7 : 1), in: Capsule())
-            .overlay(Capsule().stroke(Color.line, lineWidth: 2))
+            .background(shape.fill(Color.cream))
+            .offset(y: pressed ? ledge * 0.7 : 0)
+            .background(shape.fill(Color.creamDeep).offset(y: ledge))
+            .padding(.bottom, ledge)
+            .animation(.easeOut(duration: 0.08), value: pressed)
     }
 }
 

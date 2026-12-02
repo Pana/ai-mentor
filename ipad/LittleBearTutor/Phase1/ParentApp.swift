@@ -26,6 +26,7 @@ struct ParentApp: View {
             ParentRewards(childIdText: $childIdText)
                 .tabItem { Label("奖励", systemImage: "play.rectangle") }.tag(Tab.rewards)
         }
+        .tint(.pine)
     }
 }
 
@@ -106,6 +107,7 @@ struct ParentOverview: View {
                 Section { SyncFootnote() }.listRowBackground(Color.clear)
             }
             .refreshable { await store.sync() }
+            .feltList()
             .navigationTitle("作业")
             .navigationDestination(for: UUID.self) { ParentHomeworkDetail(id: $0) }
             .toolbar {
@@ -189,6 +191,7 @@ struct ParentHomeworkDetail: View {
                         } message: { Text("会同时删除孩子提交的照片、录音、录像和批改，奖励记录保留。") }
                 }
             }
+            .feltList()
             .navigationTitle(SubjectStyle.label(item.subject))
             .navigationBarTitleDisplayMode(.inline)
             .fullScreenCover(item: $reviewing) { submission in ReviewFlow(item: item, submission: submission) }
@@ -280,6 +283,7 @@ struct EditHomeworkView: View {
     var body: some View {
         NavigationStack {
             Form { DraftFields(draft: $draft, sharedCount: 0) }
+                .feltList()
                 .navigationTitle("修改作业")
                 .keyboardDoneButton()
                 .toolbar {
@@ -508,6 +512,7 @@ struct ParentEntry: View {
                     } footer: { Text("加入后，孩子的 iPad 下次同步就能看到。") }
                 }
             }
+            .feltList()
             .navigationTitle("录入作业")
             .keyboardDoneButton()
             .toolbar {
@@ -624,6 +629,7 @@ struct EntryResult: View {
                     .disabled(saving || !draftsComplete(drafts))
             } footer: { Text("加入后，孩子的 iPad 下次同步就能看到。") }
         }
+        .feltList()
         .navigationTitle("核对作业")
         .navigationBarTitleDisplayMode(.inline)
         .keyboardDoneButton()
@@ -689,6 +695,7 @@ struct ParentRoutines: View {
                     }
                 } footer: { Text(active >= 5 ? "已满 5 项。先暂停或删除一项再加。" : "每天坚持会按设定的日子自动出现在孩子的“今天”里。") }
             }
+            .feltList()
             .navigationTitle("每天坚持")
             .toolbar { ToolbarItem(placement: .principal) { ChildSwitcher(childIdText: $childIdText) } }
             .sheet(item: $editing) { RoutineEditor(draft: $0) }
@@ -764,6 +771,7 @@ struct RoutineEditor: View {
                     Section { Button("删除", role: .destructive) { Task { await perform(store) { try await store.deleteRoutine(draft.id); dismiss() } } } }
                 }
             }
+            .feltList()
             .navigationTitle(draft.isNew ? "添加每天坚持" : "修改每天坚持")
             .keyboardDoneButton()
             .toolbar {
@@ -832,6 +840,7 @@ struct ParentRewards: View {
                     }
                 }
             }
+            .feltList()
             .navigationTitle("奖励")
             .toolbar { ToolbarItem(placement: .principal) { ChildSwitcher(childIdText: $childIdText) } }
             .onAppear { rules = store.rules }
@@ -930,6 +939,7 @@ struct ParentSettings: View {
                         }
                 }
             }
+            .feltList()
             .navigationTitle("设置")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .task { devices = (try? await store.devices()) ?? [] }
@@ -989,6 +999,7 @@ struct ChildEditor: View {
                 }
             }
             .task { if !draft.isNew { memory = (try? await store.teacherMemory(draft.id)) ?? TeacherMemory(card: "", sessions: 0, updatedAt: nil) } }
+            .feltList()
             .navigationTitle(draft.isNew ? "添加孩子" : "修改孩子")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }

@@ -80,7 +80,7 @@ struct OnboardingView: View {
                 Spacer()
                 Image(systemName: "chevron.right").foregroundStyle(Color.ink3)
             }
-            .padding(18).background(Color.card, in: RoundedRectangle(cornerRadius: 22))
+            .padding(18).felt(radius: 22)
         }
         .buttonStyle(.plain)
     }

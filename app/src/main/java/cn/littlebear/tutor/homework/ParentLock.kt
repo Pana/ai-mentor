@@ -47,7 +47,7 @@ fun lockMessage(lock: LockStatus, zone: String): String {
 
 /** The 奖励 tab's section listing every tablet that reports a lock. */
 @Composable fun LockStatusSection(locks: List<LockStatus>, zone: String) {
-    Column(Modifier.fillMaxWidth().background(Palette.card, RoundedCornerShape(18.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxWidth().felt(radius = 18.dp).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("孩子平板的锁定", fontWeight = FontWeight.Bold, fontSize = 16.sp)
         if (locks.isEmpty()) Text("还没有平板开启锁定。安卓平板可以锁住动画和游戏 App，平时打不开，用奖励时间才放开：在孩子平板上点“家长 → 奖励时间锁定”设置。",
             fontSize = 13.sp, color = Palette.ink3)

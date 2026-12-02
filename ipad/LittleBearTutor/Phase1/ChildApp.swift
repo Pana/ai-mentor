@@ -46,7 +46,7 @@ struct ProfilePicker: View {
                                 Text(child.name).font(.system(size: 28, weight: .bold)).foregroundStyle(Color.ink)
                                 Text(open == 0 ? "\(child.grade) 年级 · 作业都完成啦" : "\(child.grade) 年级 · 还有 \(open) 项作业").font(.callout).foregroundStyle(Color.ink2)
                             }
-                            .frame(width: 230, height: 250).background(Color.card, in: RoundedRectangle(cornerRadius: 32))
+                            .frame(width: 230, height: 250).felt(radius: 32)
                         }
                         .buttonStyle(.plain)
                     }
@@ -99,7 +99,7 @@ struct ChildShell: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(Color.paper)
+            .feltBackground()
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: ChildRoute.self) { route in
                 switch route {
@@ -117,25 +117,27 @@ struct ChildShell: View {
             Button(action: switchChild) {
                 HStack(spacing: 10) { Avatar(child: child, size: 40); Text(child.name).font(.system(size: 18, weight: .medium)); Image(systemName: "chevron.down").font(.caption).foregroundStyle(Color.ink3) }
                     .foregroundStyle(Color.ink).padding(.leading, 6).padding(.trailing, 16).frame(height: 52)
-                    .background(Color.card, in: Capsule()).overlay(Capsule().stroke(Color.line))
+                    .felt(radius: 26, ledge: 4)
             }
             .accessibilityLabel("换人，现在是\(child.name)")
             Spacer()
             HStack(spacing: 4) {
                 ForEach(ChildTab.allCases) { t in
                     Button { tab = t } label: {
-                        Text(t.rawValue).font(.system(size: 19, weight: tab == t ? .bold : .medium)).foregroundStyle(tab == t ? Color.ink : Color.ink2)
-                            .padding(.horizontal, 26).frame(height: 50).background(tab == t ? Color.card : .clear, in: Capsule())
+                        Text(t.rawValue).font(.system(size: 19, weight: tab == t ? .bold : .medium)).foregroundStyle(tab == t ? Color.thread : Color.ink2)
+                            .padding(.horizontal, 26).frame(height: 50)
+                            .background(tab == t ? Color.pine : .clear, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                            .overlay { if tab == t { Stitch(shape: RoundedRectangle(cornerRadius: 17, style: .continuous), color: Color.thread.opacity(0.8), inset: 5) } }
                     }
                     .accessibilityAddTraits(tab == t ? .isSelected : [])
                 }
             }
-            .padding(5).background(Color(hex: 0xEAE4D8), in: Capsule())
+            .padding(6).background(Color.tray, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             Spacer()
             Button { teacher = true } label: {
                 HStack(spacing: 8) { BearView(size: 34); Text("小熊老师").font(.system(size: 18, weight: .bold)) }
-                    .foregroundStyle(Color.ink).padding(.leading, 8).padding(.trailing, 18).frame(height: 52)
-                    .background(Color.honeySoft, in: Capsule()).overlay(Capsule().stroke(Color.honey.opacity(0.5)))
+                    .foregroundStyle(.white).padding(.leading, 8).padding(.trailing, 18).frame(height: 52)
+                    .felt(.honeyFill, radius: 18, stitch: Color.thread.opacity(0.85))
             }
             .accessibilityLabel("和小熊老师语音聊天")
             ParentLockButton { settings = true }
@@ -183,7 +185,7 @@ struct TodayView: View {
                 }
             }
             if !homework.isEmpty {
-                HStack(spacing: 6) { ForEach(homework.indices, id: \.self) { i in Capsule().fill(i < done ? Color.pine : Color.line).frame(height: 10) } }
+                HStack(spacing: 6) { ForEach(homework.indices, id: \.self) { i in Capsule().fill(i < done ? Color.felt : Color.line).frame(height: 12).overlay(alignment: .bottom) { if i < done { Capsule().fill(Color.feltDeep).frame(height: 3).padding(.horizontal, 4) } } } }
                     .accessibilityLabel("完成 \(done) 项，共 \(homework.count) 项")
             }
             let firstOpen = homework.first(where: \.needsWork)?.id
@@ -201,8 +203,8 @@ struct TodayView: View {
                     HStack { Text("每天坚持").font(.title3.bold()); Spacer(); Text("\(routines.filter { !$0.needsWork }.count) / \(routines.count) 做完").foregroundStyle(Color.ink3) }
                     ForEach(routines) { item in
                         HStack(spacing: 12) {
-                            if item.needsWork { Circle().stroke(Color(hex: 0xD5CCBC), lineWidth: 2).frame(width: 30, height: 30) }
-                            else { Image(systemName: "checkmark").font(.system(size: 15, weight: .black)).foregroundStyle(.white).frame(width: 30, height: 30).background(Color.pine, in: Circle()) }
+                            if item.needsWork { Circle().stroke(Color.creamDeep, style: StrokeStyle(lineWidth: 2, dash: [4, 3])).frame(width: 30, height: 30) }
+                            else { Image(systemName: "checkmark").font(.system(size: 15, weight: .black)).foregroundStyle(.white).frame(width: 30, height: 30).background(Color.pine, in: Circle()).background(Circle().fill(Color.pineDeep).offset(y: 3)) }
                             VStack(alignment: .leading) {
                                 Text(item.content).font(.headline).foregroundStyle(item.needsWork ? Color.ink : Color.ink2)
                                 Text(modeLabel(item)).font(.caption).foregroundStyle(Color.ink3)
@@ -228,7 +230,7 @@ struct TodayView: View {
                     VStack(alignment: .leading) { Text("我的奖励时间").font(.caption).foregroundStyle(Color(hex: 0xD9D2C5)); Text("已攒 \(store.rewards[child.id]?.balance ?? 0) 分钟").font(.title3.bold()) }
                     Spacer(); Image(systemName: "chevron.right")
                 }
-                .foregroundStyle(.white).padding(.horizontal, 20).frame(minHeight: 64).background(Color.ink, in: RoundedRectangle(cornerRadius: 24))
+                .foregroundStyle(Color.thread).padding(.horizontal, 20).frame(minHeight: 64).felt(.ink, radius: 24, stitch: Color.thread.opacity(0.3))
             }
             .buttonStyle(.plain)
         }
@@ -266,12 +268,12 @@ struct TodayCard: View {
                 Spacer(minLength: 0)
                 if item.needsWork {
                     Text(item.status == "NEEDS_CORRECTION" || highlighted ? "继续" : "开始").font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(highlighted ? .white : Color.pine).padding(.horizontal, 28).frame(height: 58)
-                        .background(highlighted ? Color.pine : Color.card, in: Capsule()).overlay(Capsule().stroke(Color.pine, lineWidth: highlighted ? 0 : 2))
+                        .foregroundStyle(highlighted ? Color.thread : Color.ink).padding(.horizontal, 28).frame(height: 58)
+                        .felt(highlighted ? .pine : .cream, radius: 20, stitch: highlighted ? Color.thread.opacity(0.85) : nil)
                 }
             }
-            .padding(22).background(Color.card, in: RoundedRectangle(cornerRadius: 24))
-            .overlay(RoundedRectangle(cornerRadius: 24).stroke(highlighted ? Color.pine : Color.clear, lineWidth: 2))
+            .padding(22)
+            .felt(ledgeColor: highlighted ? .feltDeep : nil)
             .opacity(item.needsWork ? 1 : 0.85)
         }
         .buttonStyle(.plain)
@@ -335,7 +337,7 @@ struct AllHomeworkView: View {
                                 if item.id != group.items.last?.id { Divider().padding(.leading, 22) }
                             }
                         }
-                        .background(Color.card, in: RoundedRectangle(cornerRadius: 22))
+                        .felt(radius: 22)
                     }
                 }
             }
@@ -386,7 +388,7 @@ struct ChildHomeworkView: View {
                 Button("返回") { dismiss() }.buttonStyle(PrimaryButtonStyle())
             }
         }
-        .background(Color.paper)
+        .feltBackground()
         .toolbar(.hidden, for: .navigationBar)
     }
 
@@ -445,7 +447,7 @@ struct OfflineTaskView: View {
                     .buttonStyle(PrimaryButtonStyle(height: 64))
             }
         }
-        .padding(28).background(Color.card, in: RoundedRectangle(cornerRadius: 28))
+        .padding(28).felt(radius: 28)
     }
 }
 
@@ -476,7 +478,7 @@ struct WaitingView: View {
                 HStack { ForEach(latest.fileIds, id: \.self) { RemoteImage(fileId: $0, contentMode: .fill, preview: true).frame(width: 120, height: 160).clipShape(RoundedRectangle(cornerRadius: 12)) } }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.card, in: RoundedRectangle(cornerRadius: 28))
+        .frame(maxWidth: .infinity, maxHeight: .infinity).felt(radius: 28)
     }
 }
 
@@ -526,7 +528,7 @@ struct FeedbackView: View {
                         Text("这项作业的奖励").font(.subheadline).foregroundStyle(Color(hex: 0xD9D2C5))
                         ForEach(earned) { e in HStack { Text(["ON_TIME": "按时交", "GRADE": "评分", "CHECKIN": "打卡"][e.reason] ?? "奖励"); Spacer(); Text("+\(e.minutes) 分钟").bold().foregroundStyle(Color.honey) } }
                     }
-                    .font(.system(size: 17)).foregroundStyle(.white).padding(20).background(Color.ink, in: RoundedRectangle(cornerRadius: 24))
+                    .font(.system(size: 17)).foregroundStyle(.white).padding(20).felt(.ink, radius: 24, stitch: Color.thread.opacity(0.3))
                 }
                 Spacer()
                 if let redo, item.isOffline {
@@ -597,7 +599,7 @@ struct SubmitPhotosView: View {
                         }
                     }
                 }
-                .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.card, in: RoundedRectangle(cornerRadius: 28))
+                .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).felt(radius: 28)
 
                 VStack(alignment: .leading, spacing: 16) {
                     Text(pages.isEmpty ? "还没拍" : "已经拍了 \(pages.count) 页").font(.title3.bold())
@@ -613,11 +615,11 @@ struct SubmitPhotosView: View {
                     Button { send() } label: { HStack { Text(sending ? "正在交…" : "交给家长批改"); if sending { ProgressView().tint(.white) } } }
                         .buttonStyle(PrimaryButtonStyle(height: 64)).frame(maxWidth: .infinity).disabled(pages.isEmpty || sending)
                 }
-                .padding(22).frame(width: 340).frame(maxHeight: .infinity).background(Color.card, in: RoundedRectangle(cornerRadius: 28))
+                .padding(22).frame(width: 340).frame(maxHeight: .infinity).felt(radius: 28)
             }
             .padding(.horizontal, 24).padding(.bottom, 24)
         }
-        .background(Color.paper)
+        .feltBackground()
         .toolbar(.hidden, for: .navigationBar)
     }
 
@@ -693,7 +695,7 @@ struct TimerTaskView: View {
                         .buttonStyle(PrimaryButtonStyle(color: elapsed >= goal ? .pine : Color(hex: 0x8FB5A6), height: 60)).disabled(elapsed < goal || sending)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.card, in: RoundedRectangle(cornerRadius: 28))
+            .frame(maxWidth: .infinity, maxHeight: .infinity).felt(radius: 28)
         }
         .onReceive(tick) { _ in if running && scenePhase == .active { elapsed += 1; if elapsed % 10 == 0 { save() } } }
         .onChange(of: scenePhase) { _, phase in if phase != .active { running = false; save() } }
@@ -780,7 +782,7 @@ struct RecordingTaskView: View {
                 }
             }
         }
-        .padding(28).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.card, in: RoundedRectangle(cornerRadius: 28))
+        .padding(28).frame(maxWidth: .infinity, maxHeight: .infinity).felt(radius: 28)
         .onDisappear { if recorder.recording { recorder.stop() } }
     }
 
@@ -829,7 +831,7 @@ struct VideoTaskView: View {
             if let problem { Text(problem).foregroundStyle(Color(hex: 0xA04A06)).multilineTextAlignment(.center) }
             if compact { VStack(spacing: 12) { buttons } } else { HStack(spacing: 16) { buttons } }
         }
-        .padding(compact ? 20 : 28).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.card, in: RoundedRectangle(cornerRadius: 28))
+        .padding(compact ? 20 : 28).frame(maxWidth: .infinity, maxHeight: .infinity).felt(radius: 28)
         .fullScreenCover(isPresented: $camera) {
             VideoCamera(onVideo: { url in camera = false; Task { await use(url) } }, onCancel: { camera = false }).ignoresSafeArea()
         }
@@ -945,7 +947,7 @@ struct RewardView: View {
                     }
                 }
             }
-            .font(.system(size: 17)).foregroundStyle(.white).padding(28).frame(width: 400).frame(maxHeight: .infinity).background(Color.ink, in: RoundedRectangle(cornerRadius: 28))
+            .font(.system(size: 17)).foregroundStyle(.white).padding(28).frame(width: 400).frame(maxHeight: .infinity).felt(.ink, radius: 28, stitch: Color.thread.opacity(0.3))
 
             VStack(spacing: 16) {
                 if endsAt > now.timeIntervalSince1970 {
@@ -955,7 +957,7 @@ struct RewardView: View {
                         Text(String(format: "%d:%02d", left / 60, left % 60)).font(.system(size: 80, weight: .black).monospacedDigit()).foregroundStyle(Color.pine)
                         Text("时间到了要放下 iPad 休息哦。").foregroundStyle(Color.ink2)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.card, in: RoundedRectangle(cornerRadius: 28))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).felt(radius: 28)
                 } else {
                     if store.rules.requireAllSubmitted && openToday > 0 {
                         Label("今天还有 \(openToday) 项作业没交，全部交完就能用奖励时间", systemImage: "lock").font(.system(size: 18, weight: .medium))
