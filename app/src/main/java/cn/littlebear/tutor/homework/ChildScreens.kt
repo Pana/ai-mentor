@@ -140,7 +140,7 @@ enum class ChildTab(val label: String) { TODAY("今天"), ALL("全部作业"), R
     BackHandler(stack.isNotEmpty()) { stack.removeAt(stack.lastIndex) }
     BackHandler(stack.isEmpty() && tab != ChildTab.TODAY) { tab = ChildTab.TODAY }
     val open: (String) -> Unit = { stack.add(ChildRoute.Homework(it)) }
-    Box(Modifier.fillMaxSize().background(Palette.paper).systemBarsPadding()) {
+    Box(Modifier.fillMaxSize().feltPaper().systemBarsPadding()) {
         when (val route = stack.lastOrNull()) {
             is ChildRoute.Homework -> ChildHomeworkView(route.id, back = { stack.removeAt(stack.lastIndex) }, submit = { stack.add(ChildRoute.Submit(route.id)) })
             is ChildRoute.Submit -> SubmitPhotosView(route.id, back = { stack.removeAt(stack.lastIndex) }) { stack.clear(); stack.add(ChildRoute.Homework(route.id)) }
@@ -163,27 +163,29 @@ enum class ChildTab(val label: String) { TODAY("今天"), ALL("全部作业"), R
 @Composable private fun TopBar(child: RemoteChild, tab: ChildTab, onTab: (ChildTab) -> Unit, switchChild: () -> Unit, openTeacher: () -> Unit, openSettings: () -> Unit) {
     val wide = isWide()
     val who = @Composable {
-        Surface(onClick = switchChild, shape = CircleShape, color = Palette.card, border = BorderStroke(1.dp, Palette.line)) {
+        Surface(onClick = switchChild, shape = CircleShape, color = Palette.card, border = BorderStroke(2.dp, Palette.ledge)) {
             Row(Modifier.padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Avatar(child, 36.dp); Text(child.name, fontSize = 17.sp, fontWeight = FontWeight.Medium); Icon(Icons.Filled.KeyboardArrowDown, "换人", tint = Palette.ink3)
             }
         }
     }
     val tabs = @Composable { modifier: Modifier ->
-        Row(modifier.background(Color(0xFFEAE4D8), CircleShape).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(modifier.background(Palette.tray, RoundedCornerShape(20.dp)).padding(5.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             ChildTab.entries.forEach { t ->
                 val on = tab == t
-                Surface(onClick = { onTab(t) }, shape = CircleShape, color = if (on) Palette.card else Color.Transparent, modifier = if (wide) Modifier else Modifier.weight(1f)) {
-                    Text(t.label, Modifier.padding(horizontal = if (wide) 24.dp else 6.dp, vertical = 12.dp), fontSize = if (wide) 18.sp else 15.sp,
-                        fontWeight = if (on) FontWeight.Bold else FontWeight.Medium, color = if (on) Palette.ink else Palette.ink2, textAlign = TextAlign.Center, maxLines = 1)
+                Surface(onClick = { onTab(t) }, shape = RoundedCornerShape(15.dp), color = if (on) Palette.pine else Color.Transparent, modifier = if (wide) Modifier else Modifier.weight(1f)) {
+                    Text(t.label, Modifier.then(if (on) Modifier.felt(Palette.pine, radius = 15.dp, ledge = 0.dp, stitch = Palette.thread.copy(alpha = 0.8f)) else Modifier)
+                        .padding(horizontal = if (wide) 24.dp else 6.dp, vertical = 12.dp), fontSize = if (wide) 18.sp else 15.sp,
+                        fontWeight = if (on) FontWeight.Bold else FontWeight.Medium, color = if (on) Palette.thread else Palette.ink2, textAlign = TextAlign.Center, maxLines = 1)
                 }
             }
         }
     }
     val teacher = @Composable {
-        Surface(onClick = openTeacher, shape = CircleShape, color = Color(0xFFFDF0D8), border = BorderStroke(1.dp, Color(0xFFF0C987))) {
-            Row(Modifier.padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BearView(32.dp); Text("小熊老师", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Palette.ink)
+        Surface(onClick = openTeacher, shape = RoundedCornerShape(18.dp), color = Color.Transparent) {
+            Row(Modifier.felt(Palette.honeyFill, radius = 18.dp, stitch = Palette.thread.copy(alpha = 0.85f)).padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BearView(32.dp); Text("小熊老师", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
             }
         }
     }
@@ -224,7 +226,7 @@ private fun rank(item: RemoteHomework) = when (item.status) { "NEEDS_CORRECTION"
                         }
                     }
                     if (homework.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        homework.indices.forEach { i -> Box(Modifier.weight(1f).height(10.dp).background(if (i < done) Palette.pine else Palette.line, CircleShape)) }
+                        homework.indices.forEach { i -> Box(Modifier.weight(1f).height(12.dp).background(if (i < done) Palette.felt else Palette.line, CircleShape)) }
                     }
                     val firstOpen = homework.firstOrNull { it.needsWork }?.id
                     homework.forEach { item -> TodayCard(item, item.id == firstOpen, state.pending(item.id) != null, today) { open(item.id) } }
@@ -237,7 +239,7 @@ private fun rank(item: RemoteHomework) = when (item.status) { "NEEDS_CORRECTION"
                         Row { Text("每天坚持", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)); Text("${routines.count { !it.needsWork }} / ${routines.size} 做完", color = Palette.ink3) }
                         routines.forEach { item ->
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                if (item.needsWork) Box(Modifier.size(30.dp).border(2.dp, Color(0xFFD5CCBC), CircleShape))
+                                if (item.needsWork) Box(Modifier.size(30.dp).border(2.dp, Palette.creamDeep, CircleShape))
                                 else Box(Modifier.size(30.dp).background(Palette.pine, CircleShape), contentAlignment = Alignment.Center) { Icon(Icons.Filled.Check, null, tint = Color.White, modifier = Modifier.size(18.dp)) }
                                 Column(Modifier.weight(1f)) {
                                     Text(item.content, fontWeight = FontWeight.Bold, color = if (item.needsWork) Palette.ink else Palette.ink2)
@@ -279,13 +281,14 @@ private fun greeting(): String { val h = LocalTime.now().hour; return if (h < 12
 
 @Composable private fun TodayCard(item: RemoteHomework, highlighted: Boolean, pending: Boolean, today: String, onClick: () -> Unit) {
     val wide = isWide()
-    Surface(onClick = onClick, shape = RoundedCornerShape(24.dp), color = Palette.card, border = if (highlighted) BorderStroke(2.dp, Palette.pine) else null) {
+    Surface(onClick = onClick, shape = RoundedCornerShape(26.dp), color = Color.Transparent,
+        modifier = Modifier.felt(ledgeColor = if (highlighted) Palette.feltDeep else null)) {
         val action = @Composable {
             if (item.needsWork) {
                 val strong = highlighted
-                Box(Modifier.heightIn(min = 52.dp).background(if (strong) Palette.pine else Palette.card, CircleShape).border(if (strong) 0.dp else 2.dp, Palette.pine, CircleShape)
+                Box(Modifier.heightIn(min = 52.dp).felt(if (strong) Palette.pine else Palette.cream, radius = 18.dp, stitch = if (strong) Palette.thread.copy(alpha = 0.85f) else null)
                     .padding(horizontal = 24.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
-                    Text(if (item.status == "NEEDS_CORRECTION" || highlighted) "继续" else "开始", color = if (strong) Color.White else Palette.pine, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text(if (item.status == "NEEDS_CORRECTION" || highlighted) "继续" else "开始", color = if (strong) Palette.thread else Palette.ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -339,7 +342,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
             groups.forEach { (day, items) ->
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(Day.label(day, today), fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                    Column(Modifier.fillMaxWidth().background(Palette.card, RoundedCornerShape(22.dp))) {
+                    Column(Modifier.fillMaxWidth().felt(radius = 22.dp)) {
                         items.forEachIndexed { i, item ->
                             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).clickable { open(item.id) }.padding(horizontal = 18.dp, vertical = 14.dp),
                                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -427,7 +430,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
 }
 
 @Composable private fun OfflineTaskView(item: RemoteHomework, submit: () -> Unit) {
-    Column(Modifier.fillMaxSize().background(Palette.card, RoundedCornerShape(28.dp)).padding(24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+    Column(Modifier.fillMaxSize().felt(radius = 28.dp).padding(24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { HomeworkContent(item) }
         Row { Spacer(Modifier.weight(1f)); PrimaryButton(if (item.status == "NEEDS_CORRECTION") "订正好了，拍照再交" else "写完了，拍照交作业", height = 60.dp, onClick = submit) }
     }
@@ -436,7 +439,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
 @Composable private fun WaitingView(item: RemoteHomework, uploading: Boolean) {
     val uploads by LocalStore.current.uploads.collectAsStateWithLifecycle()
     KeepScreenOn(uploading && item.id in uploads)
-    Column(Modifier.fillMaxSize().background(Palette.card, RoundedCornerShape(28.dp)).verticalScroll(rememberScrollState()).padding(24.dp),
+    Column(Modifier.fillMaxSize().felt(radius = 28.dp).verticalScroll(rememberScrollState()).padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterVertically)) {
         BearView(96.dp)
         Text(if (uploading) "交上了，等网络好了就发给家长" else if (item.isTimer) "打卡完成！" else "交上了，等家长批改", fontSize = 28.sp, fontWeight = FontWeight.Black, textAlign = TextAlign.Center)
@@ -494,7 +497,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
                 }
             }
             val earned = state.rewards[item.childId]?.entries.orEmpty().filter { it.refId.startsWith(item.id.lowercase()) && it.minutes > 0 }
-            if (earned.isNotEmpty()) Column(Modifier.fillMaxWidth().background(Palette.ink, RoundedCornerShape(24.dp)).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (earned.isNotEmpty()) Column(Modifier.fillMaxWidth().felt(Palette.ink, radius = 24.dp, stitch = Palette.thread.copy(alpha = 0.3f)).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("这项作业的奖励", fontSize = 14.sp, color = Palette.onNight)
                 earned.forEach { e -> Row { Text(mapOf("ON_TIME" to "按时交", "GRADE" to "评分", "CHECKIN" to "打卡")[e.reason] ?: "奖励", color = Color.White, modifier = Modifier.weight(1f)); Text("+${e.minutes} 分钟", color = Palette.honey, fontWeight = FontWeight.Bold) } }
             }
@@ -549,7 +552,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
             item?.let { Row(Modifier.align(Alignment.CenterVertically), horizontalArrangement = Arrangement.spacedBy(8.dp)) { SubjectTag(it.subject); Text(it.content, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Palette.ink2) } }
         }
         val photos = @Composable { modifier: Modifier ->
-            Column(modifier.background(Palette.card, RoundedCornerShape(28.dp)).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(modifier.felt(radius = 28.dp).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (desk is DeskCameraAvailability.Ready && pages.size < 6) {
                     // USB desk camera: live picture right here, one tap per page, the tablet stays on its stand.
                     DeskCameraPanel(desk.cameraId, if (pages.isEmpty()) "拍第 1 页" else "拍第 ${pages.size + 1} 页",
@@ -578,7 +581,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
             }
         }
         val side = @Composable { modifier: Modifier ->
-            Column(modifier.background(Palette.card, RoundedCornerShape(28.dp)).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(modifier.felt(radius = 28.dp).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(if (pages.isEmpty()) "还没拍" else "已经拍了 ${pages.size} 页", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Text("最多 6 页", color = Palette.ink3)
                 val dark = remember(pages.size) { pages.indexOfFirst { Photos.isDark(it.thumb ?: it.data) } }
@@ -630,7 +633,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
         onDispose { lifecycle.removeObserver(observer); save() }
     }
     LaunchedEffect(running) { while (running) { delay(1000); elapsed++; if (elapsed % 10 == 0) save() } }
-    Column(Modifier.fillMaxSize().background(Palette.card, RoundedCornerShape(28.dp)).verticalScroll(rememberScrollState()).padding(24.dp),
+    Column(Modifier.fillMaxSize().felt(radius = 28.dp).verticalScroll(rememberScrollState()).padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(22.dp, Alignment.CenterVertically)) {
         Text(item.content, fontSize = 21.sp, fontWeight = FontWeight.Medium, color = Palette.ink2, textAlign = TextAlign.Center)
         Box(Modifier.size(240.dp), contentAlignment = Alignment.Center) {
@@ -673,7 +676,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
     LaunchedEffect(recording) { seconds = 0; while (recording) { delay(1000); seconds++ } }
     fun start() { player.stop(); playing = false; if (recorder.start()) { file = null; recording = true } else store.reportError("麦克风打不开，请稍后再试。") }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> denied = !granted; if (granted) start() }
-    Column(Modifier.fillMaxSize().background(Palette.card, RoundedCornerShape(28.dp)).verticalScroll(rememberScrollState()).padding(24.dp),
+    Column(Modifier.fillMaxSize().felt(radius = 28.dp).verticalScroll(rememberScrollState()).padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterVertically)) {
         Text(item.content, fontSize = 23.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
         when {
@@ -759,7 +762,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
         val f = Videos.captureFile(context, keep = chosenFile); captureFile = f.absolutePath
         try { camera.launch(FileProvider.getUriForFile(context, "${context.packageName}.files", f)) } catch (_: Exception) { captureFile = null; store.reportError("无法打开相机，可以从相册选视频。") }
     }
-    Column(Modifier.fillMaxSize().background(Palette.card, RoundedCornerShape(28.dp)).verticalScroll(rememberScrollState()).padding(24.dp),
+    Column(Modifier.fillMaxSize().felt(radius = 28.dp).verticalScroll(rememberScrollState()).padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterVertically)) {
         Text(item.content, fontSize = 23.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
         when {
@@ -806,7 +809,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
     val openToday = state.items(child.id).count { it.date == today && it.needsWork }
     val wide = isWide()
     val bank = @Composable { modifier: Modifier ->
-        Column(modifier.background(Palette.ink, RoundedCornerShape(28.dp)).padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Column(modifier.felt(Palette.ink, radius = 28.dp, stitch = Palette.thread.copy(alpha = 0.3f)).padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Text("已经攒了", fontSize = 18.sp, color = Palette.onNight)
             Row(verticalAlignment = Alignment.Bottom) {
                 Text("${summary?.balance ?: 0}", fontSize = 80.sp, fontWeight = FontWeight.Black, color = Palette.honey)
@@ -825,7 +828,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(16.dp)) {
             if (remaining > 0) {
                 val left = ((remaining + 999) / 1000).toInt()
-                Column(Modifier.fillMaxWidth().background(Palette.card, RoundedCornerShape(28.dp)).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Column(Modifier.fillMaxWidth().felt(radius = 28.dp).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Text("奖励时间进行中", fontSize = 28.sp, fontWeight = FontWeight.Bold)
                     Text("%d:%02d".format(left / 60, left % 60), fontSize = 76.sp, fontWeight = FontWeight.Black, color = Palette.pine)
                     Text(if (lockReady) "现在可以打开动画和游戏了，时间到了会自动锁上。" else "时间到了要放下设备休息哦。", color = Palette.ink2, textAlign = TextAlign.Center)

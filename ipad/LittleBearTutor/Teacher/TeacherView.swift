@@ -36,7 +36,7 @@ struct TeacherView: View {
                 if typing { inputBar }
             }
         }
-        .background(Color.paper.ignoresSafeArea())
+        .feltBackground()
         .task { connect() }
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
         .onChange(of: teacher.finished) { _, finished in
@@ -142,7 +142,7 @@ struct TeacherView: View {
         if !teacher.caption.isEmpty {
             Text(teacher.caption).font(.system(size: 22, weight: .medium, design: .rounded)).foregroundStyle(Color.ink)
                 .multilineTextAlignment(.center).lineLimit(5).minimumScaleFactor(0.7)
-                .padding(16).frame(maxWidth: .infinity).background(Color.card, in: RoundedRectangle(cornerRadius: 20))
+                .padding(16).frame(maxWidth: .infinity).felt(radius: 20)
                 .animation(.easeInOut(duration: 0.2), value: teacher.caption)
         }
         if !teacher.heard.isEmpty {
@@ -173,7 +173,7 @@ struct TeacherView: View {
                 .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !teacher.canTalk)
         }
         .padding(.horizontal, 28).padding(.vertical, 14)
-        .background(Color.paper)
+        .feltBackground()
     }
 
     private func sendDraft() {

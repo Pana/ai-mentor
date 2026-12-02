@@ -203,7 +203,7 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
                                     val regular = items.filter { !it.isRoutine }
                                     if (regular.isNotEmpty()) Text("交了 ${regular.count { !it.needsWork }} / ${regular.size}", fontSize = 14.sp, color = Palette.ink3)
                                 }
-                                Column(Modifier.fillMaxWidth().background(Palette.card, RoundedCornerShape(18.dp))) {
+                                Column(Modifier.fillMaxWidth().felt(radius = 18.dp)) {
                                     items.forEachIndexed { i, item ->
                                         ParentRow(item, item.id == selected) { open(item.id) }
                                         if (i < items.lastIndex) HorizontalDivider(Modifier.padding(start = 16.dp), color = Palette.line)
@@ -781,7 +781,7 @@ data class RoutineDraft(
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 640.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             ChildSwitcher(child, onChild)
-            if (summary != null) Row(Modifier.fillMaxWidth().background(Palette.ink, RoundedCornerShape(18.dp)).padding(18.dp)) {
+            if (summary != null) Row(Modifier.fillMaxWidth().felt(Palette.ink, radius = 18.dp, stitch = Palette.thread.copy(alpha = 0.3f)).padding(18.dp)) {
                 listOf(Triple("今天攒了", summary.earnedToday, Palette.honey), Triple("今天用了", summary.usedToday, Color.White), Triple("余额", summary.balance, Color.White)).forEach { (t, v, c) ->
                     Column(Modifier.weight(1f)) { Text(t, fontSize = 12.sp, color = Palette.onNight); Text("$v 分钟", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c) }
                 }

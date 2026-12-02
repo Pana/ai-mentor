@@ -368,6 +368,7 @@ struct GradeForm: View {
                     .disabled(saving)
             }
         }
+        .feltList()
         .navigationTitle("打分与评语")
         .navigationBarTitleDisplayMode(.inline)
         .keyboardDoneButton()

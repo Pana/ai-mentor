@@ -6,6 +6,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,11 +15,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageShader
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -39,22 +46,34 @@ import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// ---------- Palette (matches the design canvas and the iOS client) ----------
+// ---------- Palette: 毛毡手作 (felt and stitch; same as the iOS client, the web pages and the plush logo) ----------
 
 object Palette {
-    val paper = Color(0xFFF5F1E8)
-    val card = Color.White
-    val cardSoft = Color(0xFFFBF8F2)
-    val line = Color(0xFFE6DFD2)
-    val ink = Color(0xFF23201C)
-    val ink2 = Color(0xFF5E574E)
-    val ink3 = Color(0xFF7A7268)
-    val pine = Color(0xFF1E6F55)
-    val pineSoft = Color(0xFFE3F1EA)
-    val honey = Color(0xFFF0A531)
-    val honeySoft = Color(0xFFFDF0D8)
-    val honeyInk = Color(0xFF8A5300)
-    val chip = Color(0xFFF0EBE1)
+    val paper = Color(0xFFF7EEDD)
+    val card = Color(0xFFFFFAF0)
+    val cardSoft = Color(0xFFFBF4E6)
+    val line = Color(0xFFEAD9C3)
+    val ink = Color(0xFF3B2A20)
+    val ink2 = Color(0xFF6B5445)
+    val ink3 = Color(0xFF7A6352)
+    val pine = Color(0xFF2F7E45)
+    val pineDeep = Color(0xFF1F5E32)
+    val pineSoft = Color(0xFFE4F4E6)
+    val honey = Color(0xFFF08A24)
+    val honeyFill = Color(0xFFD96A10)
+    val honeyDeep = Color(0xFFA8520C)
+    val honeySoft = Color(0xFFFDEBD3)
+    val honeyInk = Color(0xFF9A4F12)
+    val chip = Color(0xFFF2E6D3)
+    val felt = Color(0xFF6FBF82)
+    val feltDeep = Color(0xFF3F9A58)
+    val cream = Color(0xFFF2D4AD)
+    val creamDeep = Color(0xFFD4B088)
+    val ledge = Color(0xFFE6D6BD)
+    val tray = Color(0xFFEFE1C8)
+    val thread = Color(0xFFFFF6E4)
+    val bear = Color(0xFFB07D55)
+    val bearDeep = Color(0xFF1F160F)
     val redPen = Color(0xFFD23C2B)
     val warn = Color(0xFFA04A06)
     val warnSoft = Color(0xFFFDEBDC)
@@ -68,7 +87,7 @@ object Palette {
 @Composable fun HomeworkTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = lightColorScheme(
-            primary = Palette.pine, onPrimary = Color.White, primaryContainer = Palette.pineSoft, onPrimaryContainer = Palette.pine,
+            primary = Palette.pine, onPrimary = Palette.thread, primaryContainer = Palette.pineSoft, onPrimaryContainer = Palette.pine,
             secondaryContainer = Palette.pineSoft, onSecondaryContainer = Palette.pine,
             background = Palette.paper, onBackground = Palette.ink, surface = Palette.paper, onSurface = Palette.ink,
             surfaceVariant = Palette.chip, onSurfaceVariant = Palette.ink2, surfaceContainer = Palette.card,
@@ -77,6 +96,44 @@ object Palette {
         content = content,
     )
 }
+
+/** The darker shade drawn under a filled piece so it looks thick. */
+fun ledgeFor(fill: Color): Color = when (fill) {
+    Palette.card -> Palette.ledge
+    Palette.pine -> Palette.pineDeep
+    Palette.honeyFill, Palette.honey -> Palette.honeyDeep
+    Palette.felt -> Palette.feltDeep
+    Palette.cream -> Palette.creamDeep
+    Palette.ink -> Palette.bearDeep
+    else -> Color.Black.copy(alpha = 0.22f)
+}
+
+/** A felt patch: [fill], a shelf of [ledge] underneath, and a dashed stitch line just inside the edge. */
+fun Modifier.felt(fill: Color = Palette.card, radius: Dp = 26.dp, ledge: Dp = 5.dp, ledgeColor: Color? = null,
+                  stitch: Color? = Palette.ink.copy(alpha = 0.2f)): Modifier = padding(bottom = ledge).drawBehind {
+    val r = radius.toPx(); val l = ledge.toPx()
+    drawRoundRect(ledgeColor ?: ledgeFor(fill), topLeft = Offset(0f, l), size = size, cornerRadius = CornerRadius(r))
+    drawRoundRect(fill, size = size, cornerRadius = CornerRadius(r))
+    if (stitch != null) {
+        val inset = minOf(8.dp.toPx(), r * 0.35f)
+        drawRoundRect(stitch, topLeft = Offset(inset, inset), size = Size(size.width - 2 * inset, size.height - 2 * inset),
+            cornerRadius = CornerRadius(maxOf(0f, r - inset)),
+            style = Stroke(2.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))))
+    }
+}
+
+/** A tiny felt-cream tile with one faint fibre dot, repeated by the GPU. */
+private val feltTile: ImageBitmap by lazy {
+    val side = 12
+    val bitmap = android.graphics.Bitmap.createBitmap(side, side, android.graphics.Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bitmap)
+    canvas.drawColor(0xFFF7EEDD.toInt())
+    canvas.drawCircle(2f, 2f, 1.6f, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = 0x0F3C230F })
+    bitmap.asImageBitmap()
+}
+
+/** The page background: felt cream with a faint dot pattern. */
+fun Modifier.feltPaper(): Modifier = background(ShaderBrush(ImageShader(feltTile, TileMode.Repeated, TileMode.Repeated)))
 
 /** Tablet-style layout from 600dp wide (Android's "medium" width class). */
 @Composable fun isWide(): Boolean = LocalConfiguration.current.screenWidthDp >= 600
@@ -156,9 +213,11 @@ private val avatarPalette = listOf(Color(0xFFCDE7DA) to Palette.pine, Color(0xFF
     Canvas(Modifier.size(size).semantics { contentDescription = "小熊" }) {
         val s = this.size.width / 64f
         fun circle(x: Float, y: Float, r: Float, color: Color) = drawCircle(color, r * s, Offset(x * s, y * s))
-        val ear = Color(0xFFC9822B); val inner = Color(0xFFF6D7A7); val dark = Color(0xFF2A1E14)
-        circle(16f, 16f, 10f, ear); circle(48f, 16f, 10f, ear); circle(16f, 16f, 5f, inner); circle(48f, 16f, 5f, inner)
-        circle(32f, 35f, 24f, Color(0xFFE39A3B))
+        // Same colours as the plush logo: bear brown, cream muzzle, blush cheeks.
+        val fur = Palette.bear; val inner = Palette.cream; val dark = Palette.ink
+        circle(16f, 16f, 10f, fur); circle(48f, 16f, 10f, fur); circle(16f, 16f, 5f, inner); circle(48f, 16f, 5f, inner)
+        circle(32f, 35f, 24f, fur)
+        circle(18f, 41f, 3.4f, Color(0xFFF29A8A)); circle(46f, 41f, 3.4f, Color(0xFFF29A8A))
         drawOval(inner, Offset(21f * s, 35.5f * s), Size(22f * s, 17f * s))
         circle(23f, 31f, 3f, dark); circle(41f, 31f, 3f, dark)
         drawOval(dark, Offset(28.4f * s, 37.4f * s), Size(7.2f * s, 5.2f * s))
@@ -167,24 +226,46 @@ private val avatarPalette = listOf(Color(0xFFCDE7DA) to Palette.pine, Color(0xFF
 }
 
 @Composable fun HCard(modifier: Modifier = Modifier, padding: Dp = 20.dp, background: Color = Palette.card, content: @Composable ColumnScope.() -> Unit) {
-    Column(modifier.fillMaxWidth().background(background, RoundedCornerShape(24.dp)).padding(padding), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    Column(modifier.fillMaxWidth().felt(background, stitch = if (background == Palette.card) Palette.ink.copy(alpha = 0.2f) else Palette.honeyInk.copy(alpha = 0.25f))
+        .padding(padding), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+}
+
+/** A thick felt button: it sits on a darker shelf and presses down into it. */
+@Composable private fun FeltButton(onClick: () -> Unit, modifier: Modifier, fill: Color, height: Dp, enabled: Boolean, stitch: Color?,
+                                   horizontal: Dp, content: @Composable RowScope.() -> Unit) {
+    val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val ledge = (height.value * 0.09f).dp
+    val shape = RoundedCornerShape((height.value * 0.34f).dp)
+    Box(modifier.padding(bottom = ledge).drawBehind {
+        drawRoundRect(if (enabled) ledgeFor(fill) else ledgeFor(fill).copy(alpha = 0.4f), topLeft = Offset(0f, ledge.toPx()), size = size,
+            cornerRadius = CornerRadius((height.value * 0.34f).dp.toPx()))
+    }) {
+        Surface(onClick = onClick, enabled = enabled, interactionSource = source, shape = shape, color = if (enabled) fill else fill.copy(alpha = 0.5f),
+            modifier = Modifier.heightIn(min = height).offset(y = if (pressed) ledge * 0.7f else 0.dp)
+                .then(if (stitch != null) Modifier.drawBehind {
+                    val inset = (height.value * 0.11f).dp.toPx()
+                    drawRoundRect(stitch, topLeft = Offset(inset, inset), size = Size(size.width - 2 * inset, size.height - 2 * inset),
+                        cornerRadius = CornerRadius((height.value * 0.34f).dp.toPx() - inset),
+                        style = Stroke(2.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))))
+                } else Modifier)) {
+            Row(Modifier.padding(horizontal = horizontal), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically, content = content)
+        }
+    }
 }
 
 @Composable fun PrimaryButton(text: String, modifier: Modifier = Modifier, color: Color = Palette.pine, height: Dp = 56.dp, enabled: Boolean = true, busy: Boolean = false, onClick: () -> Unit) {
-    Button(onClick, modifier.heightIn(min = height), enabled = enabled && !busy, shape = CircleShape,
-        colors = ButtonDefaults.buttonColors(containerColor = color, contentColor = Color.White, disabledContainerColor = color.copy(alpha = 0.45f), disabledContentColor = Color.White),
-        contentPadding = PaddingValues(horizontal = (height.value * 0.5f).dp)) {
-        if (busy) { CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)) }
-        Text(text, fontSize = (height.value * 0.32f).sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+    val ink = if (color == Palette.ink) Palette.thread else Color.White
+    FeltButton(onClick, modifier, color, height, enabled && !busy, Palette.thread.copy(alpha = 0.85f), (height.value * 0.5f).dp) {
+        if (busy) { CircularProgressIndicator(Modifier.size(18.dp), color = ink, strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)) }
+        Text(text, color = ink, fontSize = (height.value * 0.32f).sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
     }
 }
 
 /** `compact` trims the side padding for buttons that share a narrow row (e.g. three choices on a phone). */
 @Composable fun SecondaryButton(text: String, modifier: Modifier = Modifier, height: Dp = 52.dp, enabled: Boolean = true, compact: Boolean = false, onClick: () -> Unit) {
-    OutlinedButton(onClick, modifier.heightIn(min = height), enabled = enabled, shape = CircleShape, border = BorderStroke(2.dp, Palette.line),
-        colors = ButtonDefaults.outlinedButtonColors(containerColor = Palette.card, contentColor = Palette.ink),
-        contentPadding = PaddingValues(horizontal = if (compact) 8.dp else (height.value * 0.45f).dp)) {
-        Text(text, fontSize = (height.value * 0.32f).sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, maxLines = 1)
+    FeltButton(onClick, modifier, Palette.cream, height, enabled, null, if (compact) 8.dp else (height.value * 0.45f).dp) {
+        Text(text, color = if (enabled) Palette.ink else Palette.ink3, fontSize = (height.value * 0.32f).sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, maxLines = 1)
     }
 }
 
@@ -262,10 +343,9 @@ fun submitTime(submission: Submission, zone: String): String = try {
 }
 
 @Composable fun Pill(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Surface(onClick = onClick, modifier = modifier.heightIn(min = 40.dp), shape = CircleShape, color = if (selected) Palette.ink else Palette.card,
-        border = if (selected) null else BorderStroke(1.dp, Palette.line)) {
+    Surface(onClick = onClick, modifier = modifier.heightIn(min = 40.dp), shape = CircleShape, color = if (selected) Palette.pine else Palette.cream) {
         Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-            Text(text, color = if (selected) Color.White else Palette.ink, fontSize = 15.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
+            Text(text, color = if (selected) Palette.thread else Palette.ink, fontSize = 15.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1)
         }
     }
 }
