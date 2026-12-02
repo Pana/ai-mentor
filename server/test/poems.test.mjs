@@ -460,3 +460,17 @@ test('an OSS address that is not https is not used', async t => {
   assert.equal((await get('/v1/poems/poem/s1b01')).body.cover.sm, '/poems/covers/s1b01-sm.webp?v=aabbccdd');
   assert.equal(warn.mock.callCount(), 1);
 });
+
+test('the poem says which voice reads it, so a new voice gets new audio URLs past the browser cache', async t => {
+  const voice = name => ({ voice: name, async *synthesize() { yield Buffer.from('mp3'); } });
+  const first = await setup(t, { tts: voice('seed-tts-2.0|zh_female_xiaohe_uranus_bigtts|-15|mp3') });
+  const second = await setup(t, { tts: voice('seed-tts-2.0|zh_male_ruyayichen_uranus_bigtts|-15|mp3') });
+  const a = (await first.get('/v1/poems/poem/s1b01')).body.audioVersion;
+  const b = (await second.get('/v1/poems/poem/s1b01')).body.audioVersion;
+  assert.match(a, /^[0-9a-f]{8}$/);
+  assert.notEqual(a, b);
+  const response = await fetch(`${second.base}/v1/poems/audio?id=s1b01&part=1&v=${b}`, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(response.status, 200);
+  const silent = await setup(t);
+  assert.equal((await silent.get('/v1/poems/poem/s1b01')).body.audioVersion, '');
+});
