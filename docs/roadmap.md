@@ -60,7 +60,7 @@
 - [x] 1–6 年级和考级 125 首的配图全部换成风格二位图（2026-11-29）
 - [x] 封面（2026-11-29，12-01 补 7 首）：117 首有封面，列表卡片显示封面小图；图不进 git，本机从 `DATA_DIR/poem-covers/` 取，生产环境从 OSS 取（`POEMS_COVER_BASE`）。说明见 [web/poems/README.md](../web/poems/README.md#封面)
 - [x] 配图搬到 OSS（2026-12-02）：原图移到素材目录 `ai-mentor-sucai/poem-art/`，发布到 `DATA_DIR/poem-art-public/`，生产环境从 OSS 取（`POEMS_ART_BASE`），仓库里的 `web/poems/art/` 已删掉
-- [ ] 封面上的字有错的 32 首重做（`scripts/poems/covers.json` 里标了 `fix`），还没有封面的 8 首（考级里的毛泽东诗词、两首《如梦令》、长版《古朗月行》）补上
+- [ ] 封面上的字有错的 32 首重做（逐首的错处见 [古诗封面待修清单](poems-cover-fixes.md)，`scripts/poems/covers.json` 里标了 `fix`），还没有封面的 8 首（考级里的毛泽东诗词、两首《如梦令》、长版《古朗月行》）补上
 - [x] 诗页：图和诗句双向联动、电脑上的翻页箭头、点图全屏看、讲解里每句配画；“📖 绘本”模式（封面开场，跟着朗读换画，字幕逐字亮）
 - [x] 课本和考级的 125 首诗事先生成讲解（含拼音），放在 `server/src/poems-explanations.json` 随代码发布，打开就有；诗库里的诗打开时单独标拼音（几秒）
 - [x] 读诗改用火山语音合成，按句存成 mp3，同一句只合成一次

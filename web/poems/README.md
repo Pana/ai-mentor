@@ -99,14 +99,14 @@ node scripts/poems/publish-art.mjs
 
 课本和考级的诗有一张封面（古风工笔，画上写着题目和诗句），列表卡片上用小图，“绘本”开场用大图。**封面图不进 git**：
 
-- 原图放在仓库外和仓库同级的素材目录 `ai-mentor-sucai/`（子目录随便分，比如 `poem-covers/`、`poem-covers-2/`；仓库根目录的 `poem-covers/` 也认，已在 `.gitignore` 里），按文件名对应哪首诗，写在 `scripts/poems/covers.json`：`{"s1a01": {"file": "原图文件名", "fix": "封面上的字哪里错了", "note": "不算错的小问题"}}`。
+- 原图放在仓库外和仓库同级的素材目录 `ai-mentor-sucai/` 里 `poem-covers` 开头的文件夹（比如 `poem-covers/`、`poem-covers-2/`；仓库根目录的 `poem-covers/` 也认，已在 `.gitignore` 里），按文件名对应哪首诗，写在 `scripts/poems/covers.json`：`{"s1a01": {"file": "原图文件名", "fix": "封面上的字哪里错了", "note": "不算错的小问题"}}`。
 - 生成两种尺寸（需要 ImageMagick，`brew install imagemagick`）：
 
   ```sh
   node scripts/poems/build-covers.mjs      # 素材目录 → server/data/poem-covers/<id>.webp（1280 宽）和 <id>-sm.webp（480 宽）；别的目录用 --from
   ```
 
-  原图没变的跳过；清单写到 `server/src/poems-covers.json`（随代码发布，只有哪些诗有封面和版本号）。最后列出还标着 `fix` 的和还没有封面的诗。
+  原图没变的跳过；清单写到 `server/src/poems-covers.json`（随代码发布，只有哪些诗有封面和版本号）。最后列出还标着 `fix` 的和还没有封面的诗。逐首的错处和原图位置整理在 [docs/poems-cover-fixes.md](../../docs/poems-cover-fixes.md)。
 - 本机：服务端从 `DATA_DIR/poem-covers/` 提供 `/poems/covers/…`，文件不在的诗不显示封面（列表上是一块写着题目的底色）。
 - 生产环境：把 `server/data/poem-covers/` 整个目录（`.versions.json` 不用传）传到 OSS，在服务器的 `.env` 里配 `POEMS_COVER_BASE=https://<bucket>.<region>.aliyuncs.com/poem-covers`（只认 https），重启。封面网址就都指向 OSS，页面的 CSP 会放行这个域名，本机路由关掉。
 - 改一张有错的封面：改好的图用同名文件覆盖素材目录里的原图（或者放新文件、改 `covers.json` 里的 `file`），删掉那条的 `fix`，再跑一次脚本，把新生成的两张传到 OSS，提交 `server/src/poems-covers.json`（版本号变了，浏览器不会用旧图）。
