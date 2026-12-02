@@ -23,3 +23,5 @@ ipad/Config/Local.xcconfig
 
 # 古诗封面原图（上传 OSS，不进仓库）
 poem-covers/
+# 古诗配图：原图在 ../ai-mentor-sucai/poem-art/，发布到 server/data/poem-art-public/，生产环境走 OSS（POEMS_ART_BASE）
+web/poems/art/

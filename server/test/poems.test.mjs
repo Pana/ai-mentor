@@ -364,7 +364,7 @@ test('textbook poems come with their pictures, placed by sentence', async t => {
     s1b01: { key: poemDigest(poems[0]), scenes: [0, 1, 2, 3].map(i => ({ lines: [i], caption: `第${i + 1}句`, v: 'abc12345' })) },
     // 诗文改过（摘要对不上）的不用。
     s2a01: { key: '0000000000000000', scenes: [{ lines: [0, 1, 2, 3], caption: '整首' }] }
-  }), files: Object.fromEntries([1, 2, 3, 4].map(n => [`web/art/s1b01/${n}.svg`, svg])) });
+  }), files: Object.fromEntries([1, 2, 3, 4].map(n => [`poem-art-public/s1b01/${n}.svg`, svg])) });
 
   const { body } = await get('/v1/poems/poem/s1b01');
   assert.deepEqual(body.art.map(a => [a.line, a.at]), [[0, 0], [0, 0.5], [1, 0], [1, 0.5]]);
@@ -387,7 +387,7 @@ test('raster poem art (jpg/webp/png) is served with the matching extension and m
       { lines: [0, 1], caption: '前两句', v: '11223344', ext: 'jpg' },
       { lines: [2, 3], caption: '后两句', v: '55667788', ext: 'webp' }
     ] }
-  }), files: { 'web/art/s1b01/1.jpg': jpg, 'poem-art-public/s1b01/2.webp': Buffer.from('RIFF0000WEBP') } });
+  }), files: { 'poem-art-public/s1b01/1.jpg': jpg, 'poem-art-public/s1b01/2.webp': Buffer.from('RIFF0000WEBP') } });
 
   const { body } = await get('/v1/poems/poem/s1b01');
   assert.equal(body.art[0].src, '/poems/art/s1b01/1.jpg?v=11223344');
@@ -396,7 +396,7 @@ test('raster poem art (jpg/webp/png) is served with the matching extension and m
   assert.equal(image.status, 200);
   assert.equal(image.headers.get('content-type'), 'image/jpeg');
   assert.equal(image.headers.get('content-security-policy'), null);
-  // 第二张在 DATA_DIR/poem-art-public/ 里（publish-art.mjs 现在发布到那里）。
+  // 图都在 DATA_DIR/poem-art-public/ 里（publish-art.mjs 发布到那里）。
   const webp = await fetch(`${base}${body.art[1].src}`);
   assert.equal(webp.headers.get('content-type'), 'image/webp');
 });
