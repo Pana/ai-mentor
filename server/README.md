@@ -171,6 +171,7 @@ npm start
 | `POEMS_DB` | 诗库文件，默认 `DATA_DIR/poems.db` |
 | `POEMS_TTS_SPEAKER` | 读古诗用的音色，默认 `VOLC_TTS_SPEAKER` |
 | `POEMS_TTS_SPEECH_RATE` | 读古诗的语速，默认 `-15`（比小熊老师慢一点） |
+| `POEMS_COVER_BASE` | 古诗封面的 OSS 地址（https，比如 `https://<bucket>.<region>.aliyuncs.com/poem-covers`）；不填则用 `DATA_DIR/poem-covers/` 里的（`scripts/poems/build-covers.mjs` 生成） |
 | `MODEL_VISION_NAME` | 可选。同一供应商下支持图片输入的模型 ID，只用于带照片的请求（拍照识题、带图求助/检查） |
 | `MODEL_SUPPORTS_IMAGES` | 默认 `true`。`MODEL_NAME` 不能看图且未配置 `MODEL_VISION_NAME` 时设为 `false`：带图请求直接返回 422 `images_not_supported`，App 提示改用文字，不再请求上游 |
 | `MODEL_JSON_MODE` | 默认为 `true`，发送 `response_format: {type: "json_object"}`；供应商不支持时设 `false`，仍严格校验返回 JSON |
