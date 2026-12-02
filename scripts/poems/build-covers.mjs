@@ -1,6 +1,6 @@
 /**
- * 古诗封面：原图不进 git，放在仓库外的素材目录（默认和仓库同级的 ai-mentor-sucai/，里面的子目录都会找，比如 poem-covers/、
- * poem-covers-2/；仓库根目录下有 poem-covers/ 时也找），按 scripts/poems/covers.json 里的文件名对应到诗，压成两种尺寸：
+ * 古诗封面：原图不进 git，放在仓库外的素材目录（默认找和仓库同级的 ai-mentor-sucai/ 里 poem-covers 开头的文件夹，比如 poem-covers/、
+ * poem-covers-2/，包括它们的子目录；仓库根目录下有 poem-covers/ 时也找），按 scripts/poems/covers.json 里的文件名对应到诗，压成两种尺寸：
  *   - <out>/<诗id>.webp      大图（1280 宽），“听诗看画”开场用
  *   - <out>/<诗id>-sm.webp   小图（480 宽），列表卡片用
  * <out> 默认是 server/data/poem-covers/（也不进 git）：本机服务端直接从这里提供，生产环境把这个目录整个传到 OSS，
@@ -24,7 +24,11 @@ const repo = fileURLToPath(new URL('../..', import.meta.url));
 const args = process.argv.slice(2);
 const option = (name, fallback) => { const at = args.indexOf(name); return at >= 0 && args[at + 1] ? args[at + 1] : fallback; };
 const froms = args.flatMap((a, i) => a === '--from' && args[i + 1] ? [args[i + 1]] : []);
-const sources = (froms.length ? froms : [join(repo, 'poem-covers'), join(repo, '../ai-mentor-sucai')]).filter(dir => existsSync(dir));
+// 默认只找素材目录里 poem-covers 开头的文件夹（同一个素材目录里还有插画 poem-art/ 和 oss上传/，那里有很多同名的 1.webp）。
+const sucai = join(repo, '../ai-mentor-sucai');
+const defaults = [join(repo, 'poem-covers'),
+  ...(existsSync(sucai) ? readdirSync(sucai).filter(name => /^poem-covers/.test(name)).map(name => join(sucai, name)) : [])];
+const sources = (froms.length ? froms : defaults).filter(dir => existsSync(dir));
 const out = option('--out', join(repo, 'server/data/poem-covers'));
 const mapPath = join(repo, 'scripts/poems/covers.json');
 const manifestPath = join(repo, 'server/src/poems-covers.json');
