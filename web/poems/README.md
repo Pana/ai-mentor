@@ -61,7 +61,7 @@ node --env-file=server/.env scripts/poems/pregenerate.mjs --redo s1a01     # 重
 
 ## 配图
 
-张数按诗的意思定（一个独立的画面一张），一句或几句一张。现在 125 首用的都是位图（`.webp`，1200×896，画风二“治愈系手绘水彩动画风”，见 `scripts/poems/art-style/styles.md`）：把图放进 `server/data/poem-art/<id>/`，按分镜编号命名（`1.webp`…，和 `meta.json` 里的分镜一一对应），同一分镜有位图时优先用位图，再发布（见下）。
+张数按诗的意思定（一个独立的画面一张），一句或几句一张。现在 125 首用的都是位图（`.webp`，1200×896，画风二“治愈系手绘水彩动画风”，见 `scripts/poems/art-style/styles.md`）。**配图原图不进 git**，放在和仓库同级的素材目录 `ai-mentor-sucai/poem-art/<id>/`：按分镜编号命名（`1.webp`…，和 `meta.json` 里的分镜一一对应），同一分镜有位图时优先用位图，再发布（见下）。课本里同一首诗出现两次的（如两处《游子吟》），后一首的 `meta.json` 只写 `reusedFrom: "s5a05"`，分镜沿用那一首的，图拷一份过来。
 
 一期的配图是 Claude 照着样张画的古风工笔 SVG（样张《静夜思》《咏鹅》在 `scripts/poems/art-style/`），分镜和 `meta.json` 也是这样来的：
 
@@ -73,24 +73,27 @@ node --env-file=server/.env scripts/poems/illustrate.mjs               # 全部�
 ```
 
 - 需要 `ANTHROPIC_API_KEY`（加在 `server/.env` 里），默认用 `claude-opus-5-5`。
-- 结果先在 `server/data/poem-art/`（不进 git）：每首诗一个目录，`1.svg`… 和 `meta.json`（分镜、用的模型、花了多少 token）；`--png` 另外导出 PNG 预览。打开 `server/data/poem-art/index.html` 就能翻看全部。
+- 结果在素材目录 `ai-mentor-sucai/poem-art/`（`--out` 可以换）：每首诗一个目录，`1.svg`… 和 `meta.json`（分镜、用的模型、花了多少 token）；`--png` 另外导出 PNG 预览。打开那里的 `index.html` 就能翻看全部。
 - 画过、诗文也没变的诗会跳过，失败的再跑一次会接着画；`--redo id` 重画某一首。
 - 每张都检查：只能是 800×600 的纯 SVG，没有脚本、外部链接和图片；装了 `rsvg-convert`（`brew install librsvg`）还会实际渲染一遍。不合格的那张单独重画。
 - 画法要调整时改 `art-style/guide.md` 或换样张，再 `--redo` 重画。
 
-看过满意了，发布到仓库，随代码一起部署：
+看过满意了，发布：
 
 ```sh
 node scripts/poems/publish-art.mjs
 ```
 
-- 图拷到 `web/poems/art/<id>/<n>.<扩展名>`（位图一张约 200 KB，全部约 40 MB），配图清单写到 `server/src/poems-art.json`：每张图对应哪几句（按标点分的句子）、图的摘要和扩展名。只发布诗文没改过的；`web/poems/art/` 每次整个重写。
+- 图拷到 `server/data/poem-art-public/<id>/<n>.<扩展名>`（不进 git；位图一张约 200 KB，全部约 70 MB），配图清单写到 `server/src/poems-art.json`（随代码发布）：每张图对应哪几句（按标点分的句子）、图的摘要和扩展名。只发布诗文没改过的；输出目录每次整个重写。
+- 本机：服务端从 `DATA_DIR/poem-art-public/` 提供 `/poems/art/…`（以前随代码放在 `web/poems/art/` 的也认）；一首诗的图有一张找不到，这首就不显示配图。
+- 生产环境：把 `server/data/poem-art-public/` 里的内容**连同每首诗的子目录**（`s1a01/1.webp`…）传到 OSS 的一个目录，比如 `poem-art/`，在服务器的 `.env` 里配 `POEMS_ART_BASE=https://<bucket>.<region>.aliyuncs.com/poem-art`（只认 https），重启。配图网址就都指向 OSS，页面的 CSP 会放行这个域名，本机路由关掉。
+- 重画了几张：发布后只把变了的那几张传到 OSS，再提交 `server/src/poems-art.json`（版本号变了，浏览器不会用旧图）。
 - 打开课本诗时接口带上 `art`：每张图的网址（带 `?v=摘要`，可以长缓存）、诗句、从第几行的哪里开始。页面把图放在诗的上面（iPad 横屏和电脑上在左边）：
   - 左右滑动，下面的小圆点、电脑上两边的箭头也能翻；第 2 张以后滑到附近才下载。
   - 点一个字翻到画那一句的图；孩子自己翻到哪张，这张画的诗句下面标一道淡线。读诗时读到哪句翻到哪张（一行两句两张图时，按这一行读到一半换）。
   - 点图全屏看：左右滑或方向键翻，下面是这张画的诗句，Esc 或 × 关。
   - “📖 绘本”：全屏，先看封面（没有封面时第一张画上叠题目）并读题目，然后跟着云端朗读一张张换画，画面慢慢推近，字幕跟着声音一个字一个字亮（系统语音时整句一起亮），可以暂停，读完可以再看一遍。系统打开“减少动态效果”时不推近。
-- 重画几张后再发布一次，只有那几张和清单里的那几行会变。别反复整批重画再提交，旧版本会一直留在 git 历史里。
+- 重画几张后再发布一次，只有那几张和清单里的那几行会变。
 
 ## 封面
 
