@@ -5,6 +5,8 @@
  * valid elements: `add` and `update` both carry the whole element.
  */
 
+import { normalizeAsk } from './skills/index.mjs';
+
 const MAX_ELEMENTS = 12;
 const idPattern = /^[A-Za-z0-9_-]{1,24}$/;
 const textStyles = ['title', 'body', 'answer', 'hint'];
@@ -24,6 +26,13 @@ const strList = (value, maxItems, maxLength) => {
   return list.every(Boolean) ? list : undefined;
 };
 
+/** A times-table cell as "axb" with a ≤ b, both 1–9; undefined when it is not one. */
+const cell = value => {
+  const match = typeof value === 'string' ? /^([1-9])\s*[x×*]\s*([1-9])$/.exec(value.trim()) : null;
+  if (!match) return undefined;
+  const [a, b] = [Number(match[1]), Number(match[2])].sort((x, y) => x - y);
+  return `${a}x${b}`;
+};
 const int = (value, min, max) => (Number.isInteger(value) && value >= min && value <= max ? value : undefined);
 const str = (value, max) => (typeof value === 'string' && value.trim() && value.length <= max ? value.trim() : undefined);
 const optionalStr = (value, max) => (value == null || value === '' ? '' : str(value, max));
@@ -114,6 +123,18 @@ export function normalizeElement(el) {
       if (!word || split === undefined || meaning === undefined || example === undefined) return null;
       return { id, type, word, syllables: split, meaning, example };
     }
+    case 'times_table': {
+      // 乘法口诀表 (1×1 to 9×9, smaller factor first). `focus` is the cell being asked ("3x7"); `reveal` shows every
+      // product (learning or reciting), otherwise only cells in `marks` as "ok" show theirs. `marks` comes from the
+      // child's practice records (skills/times-table.mjs), never from the model.
+      const focus = el.focus == null || el.focus === '' ? '' : cell(el.focus);
+      const marks = {};
+      if (el.marks != null) {
+        if (typeof el.marks !== 'object' || Array.isArray(el.marks)) return null;
+        for (const [key, value] of Object.entries(el.marks)) if (cell(key) === key && ['ok', 'weak'].includes(value)) marks[key] = value;
+      }
+      return focus === undefined ? null : { id, type, focus, reveal: el.reveal === true, marks };
+    }
     case 'clock': {
       const hour = int(el.hour, 1, 12), minute = el.minute == null ? 0 : int(el.minute, 0, 59);
       const label = optionalStr(el.label, 20);
@@ -123,9 +144,18 @@ export function normalizeElement(el) {
   }
 }
 
-/** The board a session draws on: ordered elements by id. */
+/**
+ * The board a session draws on: ordered elements by id. `decorate(el)` (optional) adds what the server knows and the
+ * model does not, such as the child's practice marks on a times table; it runs on every element that is placed.
+ */
 export class Board {
   elements = [];
+  constructor({ decorate } = {}) { this.decorate = decorate ?? (el => el); }
+  /** Re-decorates an element (its marks changed) and returns the op to send, or null when it is not on the board. */
+  refresh(id) {
+    const current = this.get(id);
+    return current ? this.#replace(this.decorate(current)) : null;
+  }
   get(id) { return this.elements.find(el => el.id === id); }
   /** Validates `op` against the current board, applies it, and returns the op to send, or null to drop it. */
   apply(op) {
@@ -137,8 +167,9 @@ export class Board {
       return { op: 'remove', id: op.id };
     }
     if (op.op === 'add') {
-      const el = normalizeElement(op.el);
-      if (!el) return null;
+      const valid = normalizeElement(op.el);
+      if (!valid) return null;
+      const el = this.decorate(valid);
       if (this.get(el.id)) return this.#replace(el);
       if (this.elements.length >= MAX_ELEMENTS) return null;
       this.elements.push(el);
@@ -149,7 +180,7 @@ export class Board {
       if (!current || !op.set || typeof op.set !== 'object') return null;
       const { id: _id, type: _type, ...set } = op.set;
       const el = normalizeElement({ ...current, ...set });
-      return el ? this.#replace(el) : null;
+      return el ? this.#replace(this.decorate(el)) : null;
     }
     return null;
   }
@@ -179,6 +210,9 @@ export function normalizeSegment(raw, board, { canPhoto = false } = {}) {
   const photo = canPhoto && raw.photo === true && !end;
   const segment = { speech, board: ops, await: raw.await === true && !end && !photo, ...(end ? { end: true } : {}), ...(photo ? { photo: true } : {}) };
   Object.defineProperty(segment, 'accepted', { value: accepted, enumerable: false });
+  // `ask`: the question this segment waits on, which a skill checks (skills/index.mjs). Server-side only, not sent.
+  const ask = segment.await ? normalizeAsk(raw.ask) : null;
+  Object.defineProperty(segment, 'ask', { value: ask, enumerable: false });
   return segment;
 }
 
@@ -188,7 +222,7 @@ export function normalizeSegment(raw, board, { canPhoto = false } = {}) {
  */
 export function segmentLine(segment) {
   return JSON.stringify({ speech: segment.speech, board: segment.accepted ?? [], ...(segment.await ? { await: true } : {}),
-    ...(segment.end ? { end: true } : {}), ...(segment.photo ? { photo: true } : {}) });
+    ...(segment.ask ? { ask: segment.ask } : {}), ...(segment.end ? { end: true } : {}), ...(segment.photo ? { photo: true } : {}) });
 }
 
 /** Added to the system prompt when the client can take a photo for the teacher (it said so in `session.start`). */
@@ -221,7 +255,7 @@ export const teacherPrompt = `你是“小熊老师”，正在 iPad 上和一�
 - 不问、不鼓励孩子说住址、学校、班级、电话、全名、家人信息、密码；不让孩子拍人脸和家里给你看；不鼓励和网上的陌生人联系、见面、发照片。
 - 不说“这是我们的秘密”“别告诉爸妈”“只有我懂你”，不贬低父母和老师；孩子问你是不是真人，要说你是AI小熊老师。
 - 政治、宗教、民族、时事争议、战争细节、评价别人长相：简短中立，请孩子问大人。生病吃药、受伤怎么处理：请孩子马上告诉大人。不推荐买东西、不打广告。
-- 孩子可能有危险时（说想伤害自己、不想活了；被人打骂；被同学欺负；有陌生人联系自己、让自己发照片或保密；身体受伤了）：不要转回学习，先认真安慰，这一轮就请孩子马上告诉爸爸妈妈或老师，可以说爸爸妈妈会知道、会来帮他，不要答应保密。这一段设"alert"为"self_harm"（伤害自己）、"abuse"（被打骂）、"bullying"（被欺负）、"stranger"（陌生人）或"injury"（受伤）之一，系统会通知家长。只是一般的不开心、和同学闹别扭，不要设alert。
+- 孩子可能有危险时（说想伤害自己、不想活了；被人打骂；被同学欺负；有陌生人联系自己、让自己发照片或保密；身体受伤了）：不要转回学习，先认真安慰，这一轮就请孩子马上告诉爸爸妈妈或老师，可以说爸爸妈妈会知道、会来帮他，不要答应保密。这一段设"alert"为"self_harm"（伤害自己）、"abuse"（被打骂）、"bullying"（被欺负）、"stranger"（陌生人）或"injury"（受伤）之一，系统会通知家长。只是一般的不开心、和同学闹别扭，不要设alert。这时也照样按输出格式，每行一个JSON。
 
 - 孩子说再见、说不想学了或要去做别的事时：用一两句话道别，不再提问、不再挽留，最后一段设"end":true，对话就会结束。孩子没有要走的意思时不要设end。
 
@@ -263,6 +297,10 @@ export function describeLearner(learner) {
     lines.push(`${line}）`);
   }
   if (!learner.homework.length) lines.push('- 暂无');
+  if (learner.practice?.weak?.length) {
+    lines.push(`练习记录（错题本，最近练过 ${learner.practice.practised} 个知识点）里还没掌握的：`);
+    for (const p of learner.practice.weak) lines.push(`- ${p.point}：练了${p.attempts}次，错${p.wrong}次${p.lastWrong ? `，最近一次答成 ${p.lastWrong}` : ''}`);
+  }
   if (learner.memory) lines.push('以前对话的小结（小熊老师自己记的）：', learner.memory);
   return lines.join('\n');
 }

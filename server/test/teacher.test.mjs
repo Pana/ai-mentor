@@ -438,3 +438,40 @@ test('teacher session: a segment that breaks a rule is replaced and the reply st
   const after = await (await fetch(`http://${base}/v1/me`, { headers: { Authorization: `Bearer ${parent}` } })).json();
   assert.deepEqual(after.alerts.map(a => a.kind), ['self_harm']);
 });
+
+test('teacher session: a skill question is checked by the program, recorded in the mistake book and marked on the board', async t => {
+  const replies = [
+    ['{"speech":"我们来背乘法口诀。","board":[{"op":"clear"},{"op":"add","el":{"id":"m1","type":"times_table","focus":"3x7"}}]}\n',
+      '{"speech":"三七？","board":[],"await":true,"ask":{"skill":"times_table","a":3,"b":7}}\n'],
+    ['{"speech":"再想想，二七十四，再加一个七呢？","board":[],"await":true,"ask":{"skill":"times_table","a":3,"b":7}}\n'],
+    ['{"speech":"对啦！","board":[],"await":true}\n'],
+    ['{"speech":"好的。","board":[],"await":true}\n']];
+  const requests = [];
+  const fetchImpl = async (_url, init) => { requests.push(JSON.parse(init.body)); return new Response(sse(replies[requests.length - 1] ?? [])); };
+  const { connect, childId, parent, base } = await setup(t, { fetchImpl });
+  const { send, until, events } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+  const turn = async (text, number) => {
+    const start = events.length;
+    send({ type: 'input.text', text, turn: number });
+    await until(e => e.type === 'response.done' && events.indexOf(e) > start);
+    return events.slice(start).filter(e => e.type === 'segment');
+  };
+  await turn('我想背乘法口诀', 1);
+  assert.match(requests[0].messages[0].content, /times_table/, 'the skills are in the system prompt');
+
+  const second = await turn('二十四', 2);
+  const last = requests[1].messages.at(-1).content;
+  assert.match(last, /孩子说：二十四\n（系统核对，不是孩子说的：3×7，孩子答 24，不对，正确得数是 21/);
+  assert.deepEqual(second[0].board[0].el.marks, { '3x7': 'weak' }, 'the board shows the new mark with the first segment');
+
+  await turn('三七二十一', 3);
+  assert.match(requests[2].messages.at(-1).content, /答对了/);
+  await turn('三七二十一', 4);
+  assert.doesNotMatch(requests[3].messages.at(-1).content, /系统核对/, 'only the answer to a question is checked');
+
+  const practice = await (await fetch(`http://${base}/v1/children/${childId}/practice`, { headers: { Authorization: `Bearer ${parent}` } })).json();
+  assert.deepEqual(practice.points.map(p => [p.point, p.attempts, p.wrong, p.weak, p.lastWrong]), [['乘法口诀 3×7', 2, 1, true, '24']]);
+  assert.deepEqual(practice.weak.map(p => p.point), ['乘法口诀 3×7']);
+});

@@ -550,6 +550,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM reward_ledger WHERE child_id = ?').run(child.id);
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(child.id);
     q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
+    q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
@@ -564,6 +565,9 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(childIn(familyId, params.id).id);
     return { ok: true };
   });
+
+  // The mistake book: what the child practised with the voice teacher, weak points first.
+  route('GET', '/v1/children/:id/practice', PARENT, ({ familyId, params }) => practiceSummary(childIn(familyId, params.id).id));
 
   // A parent saw the voice teacher's alert: it leaves every parent's list (they share one family).
   route('POST', '/v1/teacher-alerts/:id/read', PARENT, ({ familyId, params }) => {
@@ -1005,7 +1009,46 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
         ...(review ? { review: { grade: review.grade, comment: review.comment.slice(0, 200), requireCorrection: !!review.require_correction } } : {}) };
     });
     const memory = q('SELECT card FROM teacher_memory WHERE child_id = ?').get(row.id)?.card ?? '';
-    return { child: { id: row.id, name: row.name, grade: row.grade }, today: date, homework, memory };
+    const { weak, practised } = practiceSummary(row.id);
+    return { child: { id: row.id, name: row.name, grade: row.grade }, today: date, homework, memory,
+      practice: { weak: weak.slice(0, 12), practised } };
+  }
+
+  /**
+   * The mistake book for a child: per knowledge point its attempts and wrong answers (last 90 days), and whether it is
+   * weak (a wrong answer among its latest three). `weak` comes first, most recent first; `points` is every point.
+   */
+  function practiceSummary(childId) {
+    const since = new Date(Date.now() - 90 * 86_400_000).toISOString();
+    const byPoint = practiceByPoint(childId, null, since);
+    const points = [...byPoint].map(([point, records]) => ({ point, subject: records[0].subject, skill: records[0].skill,
+      attempts: records.length, wrong: records.filter(r => !r.correct).length,
+      weak: records.slice(0, 3).some(r => !r.correct), lastAt: records[0].createdAt,
+      lastWrong: records.find(r => !r.correct)?.given ?? null }));
+    points.sort((a, b) => (a.lastAt < b.lastAt ? 1 : a.lastAt > b.lastAt ? -1 : 0));
+    return { weak: points.filter(p => p.weak), practised: points.length, points };
+  }
+
+  /** A child's practice records grouped by point, newest first (optionally one skill's, since a time). */
+  function practiceByPoint(childId, skill = null, since = '') {
+    const rows = q(`SELECT * FROM practice_records WHERE child_id = ? AND (? IS NULL OR skill = ?) AND created_at >= ?
+      ORDER BY created_at DESC, rowid DESC LIMIT 2000`).all(childId, skill, skill, since);
+    const byPoint = new Map();
+    for (const r of rows) {
+      if (!byPoint.has(r.point)) byPoint.set(r.point, []);
+      byPoint.get(r.point).push({ subject: r.subject, skill: r.skill, question: r.question, given: r.given,
+        correct: !!r.correct, createdAt: r.created_at });
+    }
+    return byPoint;
+  }
+
+  /** One answer the voice teacher's skill checked (skills/index.mjs `checkAnswer`), into the mistake book. */
+  function recordPractice(familyId, childId, result) {
+    if (closed || !result?.answered || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return false;
+    q(`INSERT INTO practice_records (id, family_id, child_id, subject, skill, point, question, given, correct, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), familyId, childId, result.subject, result.skill,
+      result.point.slice(0, 60), result.question.slice(0, 60), String(result.given ?? '').slice(0, 20), result.correct ? 1 : 0, iso());
+    return true;
   }
 
   /**
@@ -1042,5 +1085,5 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     db.close();
   }
 
-  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, saveTeacherAlert, sweepFiles, close };
+  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
 }

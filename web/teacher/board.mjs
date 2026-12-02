@@ -188,8 +188,28 @@ function renderWord(el) {
   return card;
 }
 
+/**
+ * 乘法口诀表: the 45 cells from 1×1 to 9×9 in the usual staircase. Products show when `reveal` is on, or for the
+ * cells the child already knows (`marks` "ok", from the practice records); "weak" cells are marked in red pen;
+ * the cell being asked (`focus`) is lit and keeps its product hidden.
+ */
+function renderTimesTable(el) {
+  const node = h('div', { class: 'b-times', role: 'img', 'aria-label': '乘法口诀表' });
+  for (let b = 1; b <= 9; b++) {
+    const row = h('div', { class: 't-row' });
+    for (let a = 1; a <= b; a++) {
+      const key = `${a}x${b}`, mark = el.marks?.[key], focused = key === el.focus;
+      const product = focused && !el.reveal ? '?' : el.reveal || mark === 'ok' ? String(a * b) : '';
+      row.append(h('span', { class: ['t-cell', mark ? `t-${mark}` : '', focused ? 't-focus' : ''].filter(Boolean).join(' ') },
+        `${a}×${b}`, product ? h('b', {}, `=${product}`) : ''));
+    }
+    node.append(row);
+  }
+  return node;
+}
+
 const renderers = { text: renderText, vertical: renderVertical, number_line: renderNumberLine, dots: renderDots, bar: renderBar,
-  clock: renderClock, pinyin: renderPinyin, hanzi: renderHanzi, word: renderWord };
+  clock: renderClock, pinyin: renderPinyin, hanzi: renderHanzi, word: renderWord, times_table: renderTimesTable };
 
 export class Whiteboard {
   #scroller; #content; #items = new Map(); // id → { el, node }

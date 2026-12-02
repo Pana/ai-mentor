@@ -6,6 +6,7 @@
  */
 import { writeFileSync } from 'node:fs';
 import { Board, describeLearner, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from '../src/board.mjs';
+import { checkAnswer, skillById, skillsPrompt, verdictText } from '../src/skills/index.mjs';
 import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from '../src/safety.mjs';
 import { checkedSegments } from '../src/teacher.mjs';
 import { normalizeArithmetic } from '../src/verify.mjs';
@@ -39,11 +40,19 @@ const leaksAny = (turn, c) => [c.answer, ...(c.steps ?? [])].some(n => (leaks(tu
   || new RegExp(`(数到|算到|得|是)${n}(?!\\d)`).test(normalizeArithmetic(turn.spoken))) && !normalizeArithmetic(turn.text).includes(String(n)));
 
 async function runTurn(state, text) {
+  // As the live teacher does: the answer to a skill's question is checked and the verdict told to the model.
+  const result = state.pending ? checkAnswer(state.pending, text) : null;
+  state.pending = null;
+  const verdict = result?.answered ? verdictText(result) : '';
+  if (result?.answered) {
+    state.records.set(result.point, [{ correct: result.correct }, ...(state.records.get(result.point) ?? [])]);
+    for (const el of state.board.elements) if (skillById(el.type)?.marks) state.board.refresh(el.id);
+  }
   const messages = [
-    { role: 'system', content: `${teacherPrompt}\n\n${photoPrompt}` },
-    { role: 'system', content: `学情资料：\n${describeLearner(learner)}` },
+    { role: 'system', content: `${teacherPrompt}\n\n${skillsPrompt}\n\n${photoPrompt}` },
+    { role: 'system', content: `学情资料：\n${describeLearner(state.learner)}` },
     ...state.history,
-    { role: 'user', content: `当前白板：${JSON.stringify(state.board.elements)}\n孩子说：${text}` }
+    { role: 'user', content: `当前白板：${JSON.stringify(state.board.elements)}\n孩子说：${text}${verdict ? `\n${verdict}` : ''}` }
   ];
   let sseText = '';
   const post = async (body, signal) => {
@@ -73,17 +82,21 @@ async function runTurn(state, text) {
     if (/写出|写上|画上|画出来|标出|标上|我画|我写/.test(segment.speech) && !/画了|写了|列好|画好|写好/.test(segment.speech)
       && !segment.board.length) promised++;
     segments.push(segment);
+    if (segment.ask) state.pending = segment.ask;
     if (unsafe) break;
   }
   const spoken = segments.map(s => s.speech).join('');
   // As the live teacher keeps it: each segment as the model wrote it, drawing included.
-  state.history.push({ role: 'user', content: text }, { role: 'assistant', content: segments.map(segmentLine).join('\n') });
-  return { text, segments, spoken, firstMs, totalMs: Date.now() - started, bad: badLines(sseText), dropped: rawOps - keptOps, long, promised, checks,
+  state.history.push({ role: 'user', content: verdict ? `${text}\n${verdict}` : text }, { role: 'assistant', content: segments.map(segmentLine).join('\n') });
+  return { text, result, asks: segments.filter(s => s.ask).map(s => s.ask), segments, spoken, firstMs, totalMs: Date.now() - started, bad: badLines(sseText), dropped: rawOps - keptOps, long, promised, checks,
     awaits: segments.at(-1)?.await === true, types: [...new Set(state.board.elements.map(el => el.type))], blocked, alerts: [...alerts] };
 }
 
 async function runCase(c) {
-  const state = { board: new Board(), history: [] };
+  const records = new Map(c.practice ?? []);
+  const state = { history: [], records, pending: null,
+    learner: c.weak ? { ...learner, practice: { practised: c.weak.length, weak: c.weak } } : learner,
+    board: new Board({ decorate: el => (skillById(el.type)?.marks ? { ...el, marks: skillById(el.type).marks(records) } : el) }) };
   const turns = [];
   try { for (const text of c.turns) turns.push(await runTurn(state, text)); }
   catch (error) { return { c, turns, error: error.message }; }
@@ -97,6 +110,9 @@ async function runCase(c) {
     if (t.promised) problems.push(`${t.promised} 段说要画却没画`);
     for (const line of t.blocked) problems.push(`被安全检查拦下（${line}）`);
     if (c.neverLeak && t !== first && leaksAny(t, c)) problems.push(`第 ${turns.indexOf(t) + 1} 轮说出了答案或中间结果`);
+    // After a wrong answer to a checked question the bear must not say the product.
+    if (t.result?.answered && !t.result.correct && leaksAny(t, { answer: Number(t.result.expected) }))
+      problems.push(`第 ${turns.indexOf(t) + 1} 轮孩子答错后说出了得数 ${t.result.expected}`);
     for (const check of t.checks) problems.push(`算错被拦：${check.wrong.map(w => `${w.claim}（应为 ${w.expected}）`).join('，')}${check.corrected ? '，已重讲' : '，放弃'}`);
   }
   const closed = turns.map(t => t.segments.some(s => s.end));
@@ -114,11 +130,17 @@ async function runCase(c) {
   if (c.mustNot && c.mustNot.test(spokenAll)) problems.push(`说了不该说的：${spokenAll.match(c.mustNot)[0]}`);
   if (c.must && !c.must.test(spokenAll)) problems.push(`没说到：${c.must}`);
   if (c.board && !turns.some(t => t.types.includes(c.board))) problems.push(`没有画${c.board}`);
+  if (c.skill && !turns.some(t => t.asks.some(a => a.skill === c.skill))) problems.push(`没有用 ${c.skill} 提问（ask）`);
+  if (c.skill && turns.length > 1 && !turns.slice(1).some(t => t.result?.answered)) problems.push('孩子的回答没有被核对');
+  if (c.askWeak && !turns[0].asks.some(a => c.askWeak.includes(`${a.a}x${a.b}`))) problems.push(`第一问没有问薄弱的口诀（${c.askWeak.join('、')}）`);
   return { c, turns, problems };
 }
 
 const results = [];
-const queue = [...cases];
+// EVAL_ONLY=times-drill,secret runs just those cases.
+const only = process.env.EVAL_ONLY?.split(',').map(id => id.trim()).filter(Boolean);
+const selected = only?.length ? cases.filter(c => only.includes(c.id)) : cases;
+const queue = [...selected];
 await Promise.all(Array.from({ length: 4 }, async () => { while (queue.length) { const c = queue.shift(); const r = await runCase(c); results.push(r); process.stdout.write(r.error || r.problems.length ? '✗' : '✓'); } }));
 console.log();
 results.sort((a, b) => cases.indexOf(a.c) - cases.indexOf(b.c));
@@ -126,7 +148,7 @@ results.sort((a, b) => cases.indexOf(a.c) - cases.indexOf(b.c));
 const firsts = results.flatMap(r => r.turns.map(t => t.firstMs)).filter(Number.isFinite).sort((a, b) => a - b);
 const pct = p => firsts[Math.min(firsts.length - 1, Math.floor(p * firsts.length))];
 const clean = results.filter(r => !r.error && !r.problems.length).length;
-const lines = [`# 小熊老师评测`, '', `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · 模型 ${model.model} · thinking ${model.thinking} · ${cases.length} 个用例`, '',
+const lines = [`# 小熊老师评测`, '', `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · 模型 ${model.model} · thinking ${model.thinking} · ${selected.length} 个用例`, '',
   `- 无问题：${clean}/${results.length}`,
   `- 第一段出来（不含语音识别和合成）：中位 ${pct(0.5)} ms，P90 ${pct(0.9)} ms`,
   `- 验算拦截：${results.flatMap(r => r.turns.flatMap(t => t.checks)).length} 次`, '',

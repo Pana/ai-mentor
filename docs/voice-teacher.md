@@ -86,6 +86,7 @@ WebSocket `/v1/teacher`，凭证是一期的设备凭证（家长或孩子设备
 | `pinyin` | `title`、`lines [{text, pinyin}]`（最多 8 行；每个汉字一个带声调的音节，个数必须对上，标点不标） | 古诗、课文句子：字上标拼音 |
 | `hanzi` | `char`（一个汉字）、`pinyin`、`parts`（部件，≤4）、`words`（组词，≤4）、`note` | 生字卡：田字格里写大字，形近字比较时每字一张 |
 | `word` | `word`（英文）、`syllables`、`meaning`、`example` | 英语单词卡 |
+| `times_table` | `focus`（正在问的格，如 `"3x7"`，小数在前）、`reveal`（显示全部得数）、`marks`（服务端按错题本填：`ok` 背会、`weak` 薄弱，模型给的忽略） | 乘法口诀表，45 格阶梯形 |
 
 讲题时用 `update` 一步步推进，例如先只列竖式，问孩子个位得几，再 `{"op":"update","id":"v1","set":{"reveal":1,"focus":0}}` 写出个位。
 
