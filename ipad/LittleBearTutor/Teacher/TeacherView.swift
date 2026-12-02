@@ -85,8 +85,14 @@ struct TeacherView: View {
         .padding(.horizontal, 28).padding(.vertical, 14)
     }
 
-    private var board: some View {
-        WhiteboardView(elements: teacher.elements, focus: teacher.focus, placeholder: AnyView(emptyBoard))
+    /// The whiteboard, or the camera while the teacher waits for the photo it asked for.
+    @ViewBuilder private var board: some View {
+        if teacher.phase == .camera {
+            TeacherCameraPanel(onPhoto: { teacher.sendPhoto($0, preview: $1) }, onCancel: { teacher.cancelPhoto() })
+                .transition(.opacity)
+        } else {
+            WhiteboardView(elements: teacher.elements, focus: teacher.focus, placeholder: AnyView(emptyBoard))
+        }
     }
 
     private var emptyBoard: some View {
@@ -149,6 +155,11 @@ struct TeacherView: View {
             HStack(alignment: .top, spacing: 8) {
                 Avatar(child: child, size: 30)
                 Text(teacher.heard).font(.system(size: 18)).foregroundStyle(Color.ink2).lineLimit(3)
+                if let photo = teacher.photo {
+                    Spacer(minLength: 0)
+                    Image(uiImage: photo).resizable().scaledToFit().frame(maxWidth: 96, maxHeight: 72)
+                        .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityLabel("拍给小熊的照片")
+                }
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.chip, in: RoundedRectangle(cornerRadius: 16))
         }
@@ -187,9 +198,10 @@ struct TeacherView: View {
         case .connecting: "正在叫小熊老师…"
         case .listening: teacher.muted ? "麦克风关着，可以打字" : (teacher.voiceInput ? "我在听，说吧" : "打字和小熊说话吧")
         case .hearing: "听着呢…"
-        case .thinking: "让我想一想…"
+        case .thinking: teacher.looking ? "小熊在看照片…" : "让我想一想…"
         case .speaking: "点我可以打断"
         case .ended: "下次见"
+        case .camera: "放好就会自动拍"
         case .failed(let message): message
         }
     }
@@ -244,5 +256,127 @@ struct BearOrb: View {
         case .failed: .redPen
         default: .ink3
         }
+    }
+}
+
+/// The camera the teacher asked for. It counts down and takes the photo by itself, so a child who asked by voice only
+/// has to put the paper under it; a tap takes it at once. Prefers the USB desk camera (its photo is cut down to the
+/// page), then the back camera. The photo is sent to the teacher, never stored.
+struct TeacherCameraPanel: View {
+    let onPhoto: (Data, UIImage) -> Void
+    let onCancel: () -> Void
+    @StateObject private var camera = CameraController()
+    @State private var remaining = 0
+    @State private var countdown: Task<Void, Never>?
+    @State private var shots = 0
+    @State private var processing = false
+
+    /// Long enough to slide the paper under a desk camera; a little longer to aim the iPad's own camera.
+    private var seconds: Int { camera.isExternal ? 3 : 5 }
+
+    var body: some View {
+        ZStack {
+            Color.black
+            switch camera.status {
+            case .denied:
+                note("没有相机权限", "请家长在“设置 → 小熊伴学”中允许使用相机。现在可以把题念给小熊听。")
+            case .unavailable:
+                note("没有可用的摄像头", "可以把题念给小熊听。")
+            case .failed:
+                note("摄像头暂时用不了", "可以把题念给小熊听。")
+            case .starting, .running:
+                CameraPreview(camera: camera)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: shoot)
+                    .accessibilityElement()
+                    .accessibilityLabel("摄像头画面，点一下马上拍")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { shoot() }
+                    .modifier(ShutterFlash(shots: shots))
+                if remaining > 0 {
+                    Text("\(remaining)").font(.system(size: 132, weight: .heavy, design: .rounded)).foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.5), radius: 10).id(remaining)
+                        .transition(.scale(scale: 1.6).combined(with: .opacity)).allowsHitTesting(false)
+                }
+            }
+            VStack(spacing: 12) {
+                HStack {
+                    Label(camera.isExternal ? "外接摄像头" : "把要给小熊看的地方对准摄像头", systemImage: camera.isExternal ? "web.camera" : "camera.fill")
+                        .font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8).background(.black.opacity(0.5), in: Capsule())
+                    Spacer()
+                    if camera.isExternal { ExternalCameraRotateButton(camera: camera) }
+                }
+                Spacer()
+                HStack(spacing: 14) {
+                    Button(action: cancel) {
+                        Text("不拍了").font(.system(size: 20, weight: .bold)).foregroundStyle(.white)
+                            .padding(.horizontal, 26).frame(height: 60).background(.black.opacity(0.5), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.7), lineWidth: 2))
+                    }
+                    Button(action: shoot) {
+                        Label(camera.capturing || processing ? "正在拍…" : "现在拍", systemImage: "camera.fill")
+                            .font(.system(size: 20, weight: .bold)).foregroundStyle(Color.black)
+                            .padding(.horizontal, 28).frame(height: 60).background(.white, in: Capsule())
+                    }
+                    .disabled(camera.status != .running || camera.capturing || processing)
+                }
+            }
+            .padding(16)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 24))
+        .onAppear { camera.start() }
+        .onDisappear { countdown?.cancel(); camera.stop() }
+        .onChange(of: camera.status, initial: true) { _, status in
+            if status == .running, countdown == nil { startCountdown() }
+        }
+    }
+
+    private func startCountdown() {
+        let total = seconds
+        countdown = Task { @MainActor in
+            for n in stride(from: total, through: 1, by: -1) {
+                withAnimation(.spring(duration: 0.3)) { remaining = n }
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+            }
+            remaining = 0
+            shoot()
+        }
+    }
+
+    private func cancel() {
+        countdown?.cancel()
+        onCancel()
+    }
+
+    private func shoot() {
+        guard camera.status == .running, !camera.capturing, !processing else { return }
+        countdown?.cancel()
+        remaining = 0
+        shots += 1
+        processing = true
+        let external = camera.isExternal, deliver = onPhoto, giveUp = onCancel
+        camera.capture { image in
+            // Cropping and encoding take a moment on a 4K picture: off the main thread.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let page = external ? ImageCropper.paper(image) : ImageCropper.upright(image)
+                let rendered = PhotoStore.render(page, longSide: 2000)
+                let jpeg = rendered.flatMap { PhotoStore.encode($0, from: 0.75, maxBytes: 2_500_000) }
+                DispatchQueue.main.async {
+                    processing = false
+                    if let jpeg, let rendered { deliver(jpeg, rendered) } else { giveUp() }
+                }
+            }
+        }
+    }
+
+    private func note(_ title: String, _ detail: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "camera.fill").font(.largeTitle)
+            Text(title).font(.title3.bold())
+            Text(detail).multilineTextAlignment(.center)
+        }
+        .foregroundStyle(.white).padding(28)
     }
 }

@@ -292,7 +292,7 @@ struct ExternalCameraRotateButton: View {
 }
 
 /// A white flash over the camera picture so the child sees that a photo was taken.
-private struct ShutterFlash: ViewModifier {
+struct ShutterFlash: ViewModifier {
     let shots: Int
     @State private var visible = false
     func body(content: Content) -> some View {

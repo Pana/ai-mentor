@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { createGateway } from '../src/gateway.mjs';
 import { createApi } from '../src/api.mjs';
-import { Board, describeLearner, normalizeElement, normalizeSegment } from '../src/board.mjs';
+import { Board, describeLearner, normalizeElement, normalizeSegment, segmentLine } from '../src/board.mjs';
+import { isPhoto, lookRequestBody } from '../src/look.mjs';
 import { segmentsFromStream } from '../src/teacher.mjs';
 import { createVolcTts } from '../src/volc-tts.mjs';
 import { createVolcAsr } from '../src/volc-asr.mjs';
@@ -123,11 +124,11 @@ test('Volc ASR stream queues audio until open, reports interim text and resolves
   assert.equal(frames.length, 4, 'full request, two audio packets, last packet');
 });
 
-async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withModel = true } = {}) {
+async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withModel = true, vision } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-teacher-'));
   const api = createApi({ dataDir, bootstrapToken });
   const server = createGateway({ token: tutorToken, api, voice: { mock },
-    teacher: { asr, tts, model: withModel ? model : {} } }, { fetchImpl });
+    teacher: { asr, tts, model: withModel ? model : {}, ...(vision ? { vision } : {}) } }, { fetchImpl });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `127.0.0.1:${server.address().port}`;
@@ -314,4 +315,90 @@ test('teacher session: mock lesson without a model, unknown child and bad creden
   const ops = events.filter(e => e.type === 'segment').flatMap(e => e.board);
   assert.ok(ops.some(op => op.el?.type === 'vertical' && op.el.reveal === 1));
   await assert.rejects(connect('not-a-real-token'));
+});
+
+// A base64 string that starts like a JPEG (FF D8 FF); the server only checks the shape, the vision model reads it.
+const jpegBase64 = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300, 7)]).toString('base64');
+const vision = { apiUrl: 'https://vision.example/v1/chat/completions', apiKey: 'vision-key-not-a-secret', model: 'vision-model', thinking: 'disabled' };
+
+test('photo segments: kept only for a client that can take photos, and they never also wait or end', () => {
+  const board = new Board();
+  assert.equal(normalizeSegment({ speech: '放到摄像头下面吧。', photo: true }, board).photo, undefined);
+  const segment = normalizeSegment({ speech: '放到摄像头下面吧。', photo: true, await: true }, board, { canPhoto: true });
+  assert.equal(segment.photo, true);
+  assert.equal(segment.await, false);
+  assert.equal(JSON.parse(segmentLine(segment)).photo, true, 'the history shows the model it asked for a photo');
+  assert.equal(normalizeSegment({ speech: '再见。', photo: true, end: true }, board, { canPhoto: true }).photo, undefined);
+  assert.ok(isPhoto(jpegBase64));
+  assert.ok(!isPhoto(Buffer.alloc(300, 1).toString('base64')), 'not a JPEG');
+  assert.ok(!isPhoto(`${jpegBase64}<script>`));
+  const body = lookRequestBody(vision, jpegBase64);
+  assert.equal(body.messages[1].content[1].image_url.url, `data:image/jpeg;base64,${jpegBase64}`);
+  assert.deepEqual(body.thinking, { type: 'disabled' });
+});
+
+test('teacher session: asked to look, the teacher asks for a photo, and the photo is read before it answers', async t => {
+  const requests = [], looks = [];
+  const replies = [
+    ['{"speech":"好，把题放到摄像头下面。","board":[],"photo":true}\n', '{"speech":"这句不该发出来。","board":[]}\n'],
+    ['{"speech":"我看到了，第一题三十五减十八。","board":[]}\n', '{"speech":"你写的是十七，对吗？","board":[],"await":true}\n']];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (url === vision.apiUrl) {
+      looks.push({ body, auth: init.headers.Authorization });
+      return new Response(JSON.stringify({ choices: [{ message: { content: '1. 35-18=  孩子写：17' } }] }));
+    }
+    requests.push(body);
+    return new Response(sse(replies[requests.length - 1] ?? []));
+  };
+  const { connect, childId } = await setup(t, { fetchImpl, vision });
+  const { send, until, events } = await connect();
+  send({ type: 'session.start', childId, capabilities: ['photo'] });
+  await until(e => e.type === 'session.ready');
+
+  send({ type: 'input.text', text: '你帮我拍一下这道题', turn: 1 });
+  await until(e => e.type === 'response.done');
+  assert.match(requests[0].messages[0].content, /"photo":true/, 'the teacher is told it can ask for a photo');
+  const asked = events.filter(e => e.type === 'segment');
+  assert.deepEqual(asked.map(e => e.photo), [true], 'the reply stops at the photo request');
+
+  send({ type: 'input.image', image: 'not a photo', turn: 2 });
+  assert.equal((await until(e => e.type === 'error')).code, 'invalid_image');
+  events.length = 0;
+  send({ type: 'input.image', image: jpegBase64, turn: 2 });
+  await until(e => e.type === 'response.done');
+  assert.equal(events.find(e => e.type === 'response.start').turn, 2);
+  assert.equal(looks.length, 1);
+  assert.equal(looks[0].auth, `Bearer ${vision.apiKey}`);
+  assert.equal(looks[0].body.model, 'vision-model');
+  const told = requests[1].messages.at(-1).content;
+  assert.match(told, /（孩子拍了照片）照片上的内容：\n1\. 35-18= {2}孩子写：17/);
+  assert.doesNotMatch(told, /孩子说：/, 'a photo is not something the child said');
+  assert.equal(JSON.parse(requests[1].messages.at(-2).content).photo, true, 'the history has the photo request');
+  assert.deepEqual(events.filter(e => e.type === 'segment').map(e => e.speech), ['我看到了，第一题三十五减十八。', '你写的是十七，对吗？']);
+});
+
+test('teacher session: a client without a camera never gets a photo request, and a photo without a vision model is explained', async t => {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push(JSON.parse(init.body));
+    return new Response(sse(['{"speech":"好，放到摄像头下面。","board":[],"photo":true}\n']));
+  };
+  const { connect, childId } = await setup(t, { fetchImpl });
+  const plain = await connect();
+  plain.send({ type: 'session.start', childId });
+  await plain.until(e => e.type === 'session.ready');
+  plain.send({ type: 'input.text', text: '你看看这道题', turn: 1 });
+  await plain.until(e => e.type === 'response.done');
+  assert.match(requests[0].messages[0].content, /不能拍照/);
+  assert.equal(plain.events.find(e => e.type === 'segment').photo, undefined);
+  plain.send({ type: 'input.image', image: jpegBase64, turn: 2 });
+  assert.equal((await plain.until(e => e.type === 'error')).code, 'invalid_image');
+
+  const camera = await connect();
+  camera.send({ type: 'session.start', childId, capabilities: ['photo'] });
+  await camera.until(e => e.type === 'session.ready');
+  camera.send({ type: 'input.image', image: jpegBase64, turn: 1 });
+  await camera.until(e => e.type === 'response.done');
+  assert.match(requests.at(-1).messages.at(-1).content, /还没有配置看图的模型/);
 });

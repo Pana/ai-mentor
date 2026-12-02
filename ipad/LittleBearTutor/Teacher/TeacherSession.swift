@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import UIKit
 import SwiftUI
 
 /// The mic level for the bear's ring. Kept apart from `TeacherSession` so 20 updates a second redraw only the ring.
@@ -19,9 +20,15 @@ import SwiftUI
 /// Talking over the bear pauses it rather than cancelling: the reply is held while the child's words are recognized.
 /// Once there are words the reply is cancelled; if nothing was said (a cough, a door, echo) the bear says the
 /// interrupted segment again from its start and carries on.
+///
+/// Asked to look at the child's paper, the teacher says one segment marked `photo`. Once it has been heard the view
+/// shows the camera and counts down (`phase == .camera`); the photo goes up as `input.image`, and the server has it
+/// read before the teacher answers.
 @MainActor final class TeacherSession: ObservableObject {
     enum Phase: Equatable {
         case connecting, listening, hearing, thinking, speaking, ended
+        /// The teacher asked to see the child's paper: the camera is up and counting down.
+        case camera
         case failed(String)
     }
 
@@ -39,6 +46,10 @@ import SwiftUI
     @Published private(set) var notice: String?
     /// The teacher has said goodbye (the child asked to stop): the view closes itself.
     @Published private(set) var finished = false
+    /// A photo was sent and the teacher is reading it.
+    @Published private(set) var looking = false
+    /// The last photo the child took for the teacher, shown beside what they said.
+    @Published private(set) var photo: UIImage?
     @Published var muted = false {
         didSet {
             audio.muted = muted
@@ -52,6 +63,7 @@ import SwiftUI
         var ops: [[String: Any]]
         var awaits: Bool
         var ends = false
+        var photo = false
         var chunks: [Data] = []
         /// Every chunk received, so a paused segment can be said again.
         var all: [Data] = []
@@ -110,7 +122,7 @@ import SwiftUI
     func start(session: DeviceSession, child: RemoteChild) {
         stop()
         finished = false
-        elements = []; focus = nil; caption = ""; heard = ""; notice = nil
+        elements = []; focus = nil; caption = ""; heard = ""; notice = nil; photo = nil; looking = false
         phase = .connecting
         guard let base = try? APIClient.validate(session.server),
               var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { phase = .failed("服务器地址不对，请让家长检查设置。"); return }
@@ -124,7 +136,10 @@ import SwiftUI
         socket = task
         task.resume()
         receiveTask = Task { [weak self] in await self?.receiveLoop(task) }
-        send(["type": "session.start", "childId": child.id.uuidString.lowercased()])
+        // With a camera, the teacher may ask for a photo of what the child is working on.
+        var start: [String: Any] = ["type": "session.start", "childId": child.id.uuidString.lowercased()]
+        if CameraController.hasCamera { start["capabilities"] = ["photo"] }
+        send(start)
     }
 
     func stop() {
@@ -144,6 +159,8 @@ import SwiftUI
         interruptIfNeeded()
         turn += 1
         heard = value
+        photo = nil
+        looking = false
         notice = nil
         phase = .thinking
         send(["type": "input.text", "text": String(value.prefix(1_000)), "turn": turn])
@@ -157,10 +174,33 @@ import SwiftUI
         phase = .listening
     }
 
+    /// The photo the teacher asked for (a JPEG): the teacher looks at it and answers.
+    func sendPhoto(_ jpeg: Data, preview: UIImage) {
+        guard phase == .camera, socket != nil else { return }
+        resetPresentation()
+        audio.resetDetection()
+        turn += 1
+        heard = "拍了一张照片"
+        photo = preview
+        looking = true
+        notice = nil
+        phase = .thinking
+        send(["type": "input.image", "image": jpeg.base64EncodedString(), "turn": turn])
+    }
+
+    /// The child closed the camera without taking a photo.
+    func cancelPhoto() {
+        guard phase == .camera else { return }
+        audio.resetDetection()
+        notice = "不拍啦。想让小熊看的时候，再说“帮我拍一下”。"
+        phase = .listening
+    }
+
     // MARK: Mic events
 
     private func speechStarted() {
-        guard voiceInput, canTalk else { return }
+        // While the camera counts down the child is arranging the paper, not talking to the bear.
+        guard voiceInput, canTalk, phase != .camera else { return }
         let prior = phase
         // VAD alone is not enough: coughs, doors and other speakers can cross its level threshold.
         candidatePhase = response >= 0 && (prior == .speaking || prior == .thinking) ? prior : nil
@@ -331,12 +371,14 @@ import SwiftUI
             guard wanted else { send(["type": "response.cancel", "response": responseId, "played": 0]); return }
             if heldTurn != nil { response = responseId; return } // keep the reply, but the child is still talking
             resetPresentation()
+            looking = false
             response = responseId
             phase = .thinking
         case "segment":
             guard let responseId, responseId == response, let index = (event["index"] as? NSNumber)?.intValue else { return }
             segments[index] = Segment(speech: event["speech"] as? String ?? "", ops: event["board"] as? [[String: Any]] ?? [],
-                                      awaits: event["await"] as? Bool ?? false, ends: event["end"] as? Bool ?? false)
+                                      awaits: event["await"] as? Bool ?? false, ends: event["end"] as? Bool ?? false,
+                                      photo: event["photo"] as? Bool ?? false)
             presentNextIfReady()
         case "segment.audio.done":
             guard let responseId, responseId == response, let index = (event["index"] as? NSNumber)?.intValue, segments[index] != nil else { return }
@@ -349,6 +391,7 @@ import SwiftUI
             if presenting == nil { presentNextIfReady() }
         case "error":
             if let eventTurn, eventTurn != turn { return } // about a sentence the child has moved on from
+            looking = false
             handleError(event["code"] as? String ?? "")
         default:
             break
@@ -376,6 +419,8 @@ import SwiftUI
             audio.resetDetection()
             notice = "服务器还没有配置语音识别，可以先打字和小熊说话。"
             phase = .listening
+        case "invalid_image":
+            recoverable("照片没发出去，再说一次“帮我拍一下”吧。")
         case "rate_limited":
             recoverable("说得太快啦，休息一下再问。")
         case "asr_unavailable":
@@ -482,6 +527,13 @@ import SwiftUI
         if segment.ends { // the goodbye has been heard: the conversation is over
             stop()
             finished = true
+            return
+        }
+        if segment.photo { // the teacher asked to see the paper: nothing comes after this segment
+            resetPresentation()
+            audio.resetDetection()
+            caption = segment.speech
+            phase = .camera
             return
         }
         presentNextIfReady()
