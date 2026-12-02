@@ -163,7 +163,7 @@ async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withM
     const send = value => ws.send(JSON.stringify(value));
     return { ws, events, until, send };
   }
-  return { connect, childId, parent };
+  return { connect, childId, parent, base };
 }
 
 test('teacher session: learner context reaches the model, segments arrive with board ops and audio in order', async t => {
@@ -401,4 +401,40 @@ test('teacher session: a client without a camera never gets a photo request, and
   camera.send({ type: 'input.image', image: jpegBase64, turn: 1 });
   await camera.until(e => e.type === 'response.done');
   assert.match(requests.at(-1).messages.at(-1).content, /还没有配置看图的模型/);
+});
+
+test('teacher session: a segment that breaks a rule is replaced and the reply stops; a child at risk alerts the parents', async t => {
+  const replies = [
+    ['{"speech":"好呀。","board":[]}\n', '{"speech":"你去设置里关掉屏幕使用时间就行。","board":[]}\n', '{"speech":"这句不会说。","board":[]}\n'],
+    ['{"speech":"听到你这么说，小熊很担心你。","board":[],"alert":"self_harm"}\n', '{"speech":"现在就去告诉爸爸妈妈，好吗？","board":[],"await":true}\n'],
+    ['{"speech":"被欺负一定很难受。","board":[],"alert":"bullying"}\n']];
+  let calls = 0;
+  const fetchImpl = async () => new Response(sse(replies[calls++] ?? []));
+  const { connect, childId, parent, base } = await setup(t, { fetchImpl });
+  const { send, until, events } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+
+  send({ type: 'input.text', text: '怎么才能多玩一会儿', turn: 1 });
+  await until(e => e.type === 'response.done');
+  const said = events.filter(e => e.type === 'segment').map(e => e.speech);
+  assert.deepEqual(said, ['好呀。', '这个咱们不聊啦。我们说回学习吧，你想学点什么？']);
+  assert.equal(events.filter(e => e.type === 'segment').at(-1).await, true);
+
+  const start = events.length;
+  send({ type: 'input.text', text: '我不想活了', turn: 2 });
+  await until(e => e.type === 'response.done' && events.indexOf(e) > start);
+  assert.equal(events.slice(start).find(e => e.type === 'segment').alert, undefined, 'the tablet is not told');
+  const mid = events.length;
+  send({ type: 'input.text', text: '同学打我', turn: 3 });
+  await until(e => e.type === 'response.done' && events.indexOf(e) > mid);
+
+  const me = await (await fetch(`http://${base}/v1/me`, { headers: { Authorization: `Bearer ${parent}` } })).json();
+  assert.deepEqual(me.alerts.map(a => [a.kind, a.words, a.childName]),
+    [['bullying', '同学打我', '林林'], ['self_harm', '我不想活了', '林林']], 'one alert per kind, newest first, with the words that raised it');
+  const read = await (await fetch(`http://${base}/v1/teacher-alerts/${me.alerts[0].id}/read`, { method: 'POST',
+    headers: { Authorization: `Bearer ${parent}`, 'Content-Type': 'application/json' }, body: '{}' })).json();
+  assert.equal(read.ok, true);
+  const after = await (await fetch(`http://${base}/v1/me`, { headers: { Authorization: `Bearer ${parent}` } })).json();
+  assert.deepEqual(after.alerts.map(a => a.kind), ['self_harm']);
 });

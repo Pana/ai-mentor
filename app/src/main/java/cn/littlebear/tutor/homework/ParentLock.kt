@@ -3,9 +3,12 @@ package cn.littlebear.tutor.homework
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -54,6 +57,41 @@ fun lockMessage(lock: LockStatus, zone: String): String {
         locks.forEach { lock ->
             Text((if (lock.problem != null) "⚠ " else "✓ ") + lockMessage(lock, zone), fontSize = 14.sp,
                 color = if (lock.problem != null) Palette.warn else Palette.pine)
+        }
+    }
+}
+
+/** What a voice-teacher alert says happened. */
+fun alertTitle(alert: TeacherAlert): String {
+    val name = alert.childName.ifBlank { "孩子" }
+    return when (alert.kind) {
+        "self_harm" -> "${name}和小熊老师说了想伤害自己的话"
+        "abuse" -> "${name}和小熊老师说自己被打骂"
+        "bullying" -> "${name}和小熊老师说自己被欺负"
+        "stranger" -> "${name}说有陌生人联系自己"
+        "injury" -> "${name}和小熊老师说自己受伤了"
+        else -> "小熊老师觉得${name}可能需要你"
+    }
+}
+
+/** The voice teacher heard that a child may be at risk: shown above every parent tab until a parent taps 知道了. */
+@Composable fun TeacherAlertBanner(alerts: List<TeacherAlert>, zone: String) {
+    if (alerts.isEmpty()) return
+    val store = LocalStore.current
+    val scope = rememberCoroutineScope()
+    Surface(color = Palette.redPen.copy(alpha = 0.1f), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            alerts.forEach { alert ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("⚠ " + alertTitle(alert), color = Palette.redPen, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text("“${alert.words}”", color = Palette.ink, fontSize = 14.sp)
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Text(lockTime(alert.createdAt, zone) + "  小熊已经安慰了孩子，请孩子告诉爸爸妈妈。请找时间和孩子聊一聊。",
+                            color = Palette.ink3, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        OutlinedButton(onClick = { scope.launch { runCatching { store.dismissAlert(alert.id) } } }) { Text("知道了", color = Palette.redPen) }
+                    }
+                }
+            }
         }
     }
 }

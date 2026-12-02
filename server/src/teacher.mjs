@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { acceptWebSocket } from './websocket.mjs';
 import { Board, describeLearner, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
 import { isPhoto, lookAt } from './look.mjs';
+import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
 import { wrongClaims } from './verify.mjs';
 import { writeCard } from './memory.mjs';
 
@@ -40,6 +41,8 @@ const maxHistory = 16;
  * vision model reads to text for the teacher, see look.mjs), binary audio frames (4-byte header: uint16 response, uint16 segment,
  * then PCM16LE at `audio.output.sample_rate`) and `segment.audio.done`, finally `response.done`.
  * The client applies a segment's board ops when that segment starts playing, so drawing follows the voice.
+ * Before a segment is sent its words are checked (safety.mjs); one that breaks a rule is replaced and the reply stops.
+ * When the child may be at risk (the model's `alert`, or the child's own words) the parent is alerted.
  * When the connection closes, the teacher's notes about the child are rewritten from what was said (memory.mjs);
  * the conversation itself is never stored.
  */
@@ -108,6 +111,17 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       }
     }
 
+    /** The parent's phone hears about it: once per kind of risk every 10 minutes of a conversation. */
+    const alerted = new Map();
+    function alertParent(kind, words) {
+      if (!ALERT_KINDS.includes(kind) || Date.now() - (alerted.get(kind) ?? 0) < 600_000) return;
+      alerted.set(kind, Date.now());
+      console.warn('teacher alert', kind);
+      trace(`⚠️ 通知家长：${kind} ${JSON.stringify(words)}`);
+      try { api?.saveTeacherAlert?.(ctx.familyId, learner.child.id, kind, String(words).slice(0, 300)); }
+      catch (error) { console.error('teacher alert error', error?.message); }
+    }
+
     /** A reply to what the child said (`text`), or to the photo they took (`image`). */
     async function respond(text, turn, { image } = {}) {
       inputTimes = inputTimes.filter(time => Date.now() - time < 60_000);
@@ -124,6 +138,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       latest = record;
       let index = 0;
       if (image) text = '（孩子拍了照片）';
+      else { const risk = riskInChild(text); if (risk) alertParent(risk, text); }
       try {
         if (image && (modelReady || mock)) {
           text = await photoMessage(image, signal);
@@ -131,8 +146,16 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         }
         const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image) }) : mock ? mockSegments(text) : null;
         if (!source) return send({ type: 'error', code: 'teacher_model_not_configured' });
-        for await (const raw of source) {
+        for await (const item of source) {
           if (stale()) return;
+          let raw = item, last = false;
+          if (ALERT_KINDS.includes(raw?.alert)) alertParent(raw.alert, text);
+          const blocked = unsafeSpeech(`${raw?.speech ?? ''}\n${JSON.stringify(raw?.board ?? [])}`);
+          if (blocked) {
+            console.warn('teacher safety', blocked);
+            trace(`  拦下（${blocked}）：${JSON.stringify(raw?.speech ?? '')}`);
+            raw = safeSegment; last = true;
+          }
           const segment = normalizeSegment(raw, board, { canPhoto });
           const rawOps = Array.isArray(raw?.board) ? raw.board : [];
           trace(`  段${index} ${JSON.stringify(segment?.speech ?? '')}${segment?.await ? ' ⏸' : ''}${segment?.photo ? ' 📷拍照' : ''}${segment?.end ? ' ⏹结束' : ''} 画 ${segment?.board.length ?? 0}/${rawOps.length}`,
@@ -164,6 +187,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           }
           send({ type: 'segment.audio.done', response, index, audio });
           index += 1;
+          if (last) break;
         }
         if (stale()) return;
         if (!index) return send({ type: 'error', code: 'teacher_model_unavailable' });

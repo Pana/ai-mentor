@@ -83,7 +83,13 @@ import okio.source
 @Serializable data class MeResponse(val cursor: Int, val device: DeviceInfo, val family: FamilyInfo, val children: List<RemoteChild> = emptyList(), val rules: RewardRules = RewardRules(),
     val locks: List<LockStatus> = emptyList(),
     /** The signed-in parent account; null on child tablets, on phones connected with the parent secret, and from older servers. */
-    val account: AccountInfo? = null)
+    val account: AccountInfo? = null,
+    /** Parent only: what the voice teacher flagged and no parent has dismissed yet. */
+    val alerts: List<TeacherAlert> = emptyList())
+
+/** The voice teacher heard that a child may be at risk. `kind`: self_harm, abuse, bullying, stranger or injury; `words` is what the child said. */
+@Serializable data class TeacherAlert(val id: String, val childId: String, val childName: String = "", val kind: String, val words: String = "",
+    val createdAt: String = "")
 
 /** A parent's own account: the phone number they sign in with and what the family calls them (妈妈, 爸爸…). */
 @Serializable data class AccountInfo(val id: String, val phone: String, val name: String = "")

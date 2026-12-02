@@ -121,6 +121,25 @@ struct MeResponse: Codable, Sendable {
     var locks: [LockStatus]?
     /// The signed-in parent account; nil on child tablets, on phones connected with the parent secret, and from older servers.
     var account: AccountInfo?
+    /// Parent only: what the voice teacher flagged and no parent has dismissed yet. Optional for older servers.
+    var alerts: [TeacherAlert]?
+}
+
+/// The voice teacher heard that a child may be at risk. `kind`: self_harm, abuse, bullying, stranger or injury;
+/// `words` is what the child said.
+struct TeacherAlert: Codable, Identifiable, Hashable, Sendable {
+    var id: UUID; var childId: UUID; var childName: String; var kind: String; var words: String; var createdAt: String
+
+    var title: String {
+        switch kind {
+        case "self_harm": "\(childName)和小熊老师说了想伤害自己的话"
+        case "abuse": "\(childName)和小熊老师说自己被打骂"
+        case "bullying": "\(childName)和小熊老师说自己被欺负"
+        case "stranger": "\(childName)说有陌生人联系自己"
+        case "injury": "\(childName)和小熊老师说自己受伤了"
+        default: "小熊老师觉得\(childName)可能需要你"
+        }
+    }
 }
 
 /// A parent's own account: the phone number they sign in with and what the family calls them (妈妈, 爸爸…).

@@ -103,6 +103,7 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
         null -> {
             var selected by rememberSaveable { mutableStateOf<String?>(null) }
             val page: @Composable (Modifier) -> Unit = { modifier -> Column(modifier) {
+                TeacherAlertBanner(state.alerts, state.timeZone)
                 LockAlertBanner(state.locks, state.timeZone) { tab = ParentTab.REWARDS }
                 Box(Modifier.weight(1f)) {
                     when (tab) {

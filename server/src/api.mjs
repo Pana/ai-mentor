@@ -506,6 +506,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       family: { id: f.id, name: f.name, timezone: f.timezone, today: today(familyId).date },
       children: q('SELECT * FROM children WHERE family_id = ? ORDER BY created_at').all(familyId).map(serializeChild),
       rules: rulesFor(familyId), locks: device.role === 'parent' ? familyLocks(familyId) : [],
+      // What the voice teacher flagged and no parent has dismissed yet; never sent to a child tablet.
+      alerts: device.role === 'parent' ? unreadAlerts(familyId) : [],
       // The signed-in parent account; null on child tablets and on parent phones connected with the bootstrap secret.
       account: device.role === 'parent' && accountOf(device) ? serializeAccount(accountOf(device)) : null };
   });
@@ -547,6 +549,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM routines WHERE child_id = ?').run(child.id);
     q('DELETE FROM reward_ledger WHERE child_id = ?').run(child.id);
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(child.id);
+    q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
@@ -559,6 +562,14 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   });
   route('DELETE', '/v1/children/:id/teacher-memory', PARENT, ({ familyId, params }) => {
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(childIn(familyId, params.id).id);
+    return { ok: true };
+  });
+
+  // A parent saw the voice teacher's alert: it leaves every parent's list (they share one family).
+  route('POST', '/v1/teacher-alerts/:id/read', PARENT, ({ familyId, params }) => {
+    const row = q('SELECT id FROM teacher_alerts WHERE id = ? AND family_id = ?').get(params.id, familyId) ?? fail(404, 'not_found');
+    q('UPDATE teacher_alerts SET read_at = COALESCE(read_at, ?) WHERE id = ?').run(iso(), row.id);
+    record(familyId, 'alert', row.id);
     return { ok: true };
   });
 
@@ -1009,6 +1020,20 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     return true;
   }
 
+  const unreadAlerts = familyId => q(`SELECT a.*, c.name AS child_name FROM teacher_alerts a JOIN children c ON c.id = a.child_id
+    WHERE a.family_id = ? AND a.read_at IS NULL ORDER BY a.created_at DESC, a.rowid DESC LIMIT 20`).all(familyId)
+    .map(a => ({ id: a.id, childId: a.child_id, childName: a.child_name, kind: a.kind, words: a.words, createdAt: a.created_at }));
+
+  /** The voice teacher heard that a child may be at risk: every parent device sees it in `/v1/me` until one dismisses it. */
+  function saveTeacherAlert(familyId, childId, kind, words) {
+    if (closed || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return null;
+    const id = randomUUID();
+    q('INSERT INTO teacher_alerts (id, family_id, child_id, kind, words, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, familyId, childId, kind, words, iso());
+    record(familyId, 'alert', id);
+    return id;
+  }
+
   let closed = false;
   function close() {
     closed = true;
@@ -1017,5 +1042,5 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     db.close();
   }
 
-  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, sweepFiles, close };
+  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, saveTeacherAlert, sweepFiles, close };
 }

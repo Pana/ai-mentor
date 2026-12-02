@@ -77,6 +77,14 @@ const migrations = [`
   CREATE TABLE family_invites (
     code_hash TEXT PRIMARY KEY, family_id TEXT NOT NULL, created_by TEXT, expires_at INTEGER NOT NULL,
     used_at TEXT, used_by TEXT);
+`, `
+  -- The voice teacher heard that a child may be at risk (wants to hurt themselves, is hit or bullied, a stranger
+  -- contacted them, is hurt): the parents are told. \`words\` is the child's sentence that raised it, the only place a
+  -- child's words are kept, so a parent knows what happened. Read by parent devices only.
+  CREATE TABLE teacher_alerts (
+    id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, kind TEXT NOT NULL, words TEXT NOT NULL,
+    created_at TEXT NOT NULL, read_at TEXT);
+  CREATE INDEX teacher_alerts_family ON teacher_alerts (family_id, read_at);
 `];
 
 export function openDatabase(path) {

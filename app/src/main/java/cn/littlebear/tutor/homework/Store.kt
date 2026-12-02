@@ -116,6 +116,8 @@ data class HomeworkState(
     val locks: List<LockStatus> = emptyList(),
     /** Parent phone: the account signed in here; null on phones connected with the parent secret (they can set one up). */
     val account: AccountInfo? = null,
+    /** Parent only: what the voice teacher flagged, newest first. Not cached: it comes with every sync. */
+    val alerts: List<TeacherAlert> = emptyList(),
     val syncing: Boolean = false,
     val lastSynced: Long? = null,
     /** Set when the server no longer accepts this device's credential. */
@@ -324,7 +326,7 @@ class HomeworkStore(
     }
 
     private fun apply(me: MeResponse) {
-        _state.update { it.copy(family = me.family, children = me.children, rules = me.rules, locks = me.locks, account = me.account) }
+        _state.update { it.copy(family = me.family, children = me.children, rules = me.rules, locks = me.locks, account = me.account, alerts = me.alerts) }
     }
 
     private suspend fun applyChanges(api: ApiClient) {
@@ -341,7 +343,7 @@ class HomeworkStore(
                     "routine" -> routinesChanged = true
                     "rules" -> rulesChanged = true
                     "reward" -> rewardChildren += change.id
-                    "device" -> devicesChanged = true
+                    "device", "alert" -> devicesChanged = true // both arrive with /v1/me
                 }
             }
             _state.update { it.copy(homework = it.homework - deletes) }
@@ -521,6 +523,11 @@ class HomeworkStore(
     @Serializable private data class DevicesPage(val devices: List<DeviceRecord> = emptyList())
     suspend fun devices(): List<DeviceRecord> = api().send("GET", "v1/devices", DevicesPage.serializer()).devices
     suspend fun revoke(device: String) { api().send("DELETE", "v1/devices/${device.lowercase()}", Ok.serializer()) }
+    /** A parent saw the voice teacher's alert: it leaves every parent's list. */
+    suspend fun dismissAlert(id: String) {
+        api().call<Empty, Ok>("POST", "v1/teacher-alerts/${id.lowercase()}/read", Empty())
+        _state.update { s -> s.copy(alerts = s.alerts.filterNot { it.id == id }) }
+    }
 
     // ---------- Account and family members (parent) ----------
 
