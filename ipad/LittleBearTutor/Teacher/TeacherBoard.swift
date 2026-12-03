@@ -564,6 +564,8 @@ struct Brace: Shape {
 /// (`marks` "ok", from the practice records); "weak" cells are in red pen; the asked cell (`focus`) is lit and hidden.
 struct TimesTableView: View {
     let focus: String, reveal: Bool, marks: [String: String]
+    /// Small cells for a phone (the parent page): colours and factors only, no products.
+    var compact = false
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -575,9 +577,9 @@ struct TimesTableView: View {
     }
 
     private var table: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: compact ? 3 : 6) {
             ForEach(1...9, id: \.self) { b in
-                HStack(spacing: 6) {
+                HStack(spacing: compact ? 3 : 6) {
                     ForEach(1...b, id: \.self) { a in cell(a, b) }
                 }
             }
@@ -587,16 +589,16 @@ struct TimesTableView: View {
 
     private func cell(_ a: Int, _ b: Int) -> some View {
         let key = "\(a)x\(b)", mark = marks[key], focused = key == focus
-        let product = focused && !reveal ? "?" : (reveal || mark == "ok") ? "\(a * b)" : ""
+        let product = compact ? "" : focused && !reveal ? "?" : (reveal || mark == "ok") ? "\(a * b)" : ""
         let ink: Color = focused ? .honeyInk : mark == "weak" ? .redPen : mark == "ok" || reveal ? .pine : .ink3
         let fill: Color = focused ? .honeySoft : mark == "weak" ? Color.redPen.opacity(0.1) : mark == "ok" ? .pineSoft : .card
         return Text(product.isEmpty ? "\(a)×\(b)" : "\(a)×\(b)=\(product)")
-            .font(.system(size: 18, weight: focused ? .heavy : .semibold, design: .rounded))
+            .font(.system(size: compact ? 11 : 18, weight: focused ? .heavy : .semibold, design: .rounded))
             .monospacedDigit()
             .foregroundStyle(ink)
-            .frame(width: 82, height: 42)
-            .background(fill, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(focused ? Color.honeyInk : Color.line, lineWidth: focused ? 3 : 1.5))
+            .frame(width: compact ? 34 : 82, height: compact ? 28 : 42)
+            .background(fill, in: RoundedRectangle(cornerRadius: compact ? 6 : 10))
+            .overlay(RoundedRectangle(cornerRadius: compact ? 6 : 10).stroke(focused ? Color.honeyInk : Color.line, lineWidth: focused ? 3 : compact ? 1 : 1.5))
     }
 }
 

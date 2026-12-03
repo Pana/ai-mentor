@@ -474,4 +474,5 @@ test('teacher session: a skill question is checked by the program, recorded in t
   const practice = await (await fetch(`http://${base}/v1/children/${childId}/practice`, { headers: { Authorization: `Bearer ${parent}` } })).json();
   assert.deepEqual(practice.points.map(p => [p.point, p.attempts, p.wrong, p.weak, p.lastWrong]), [['乘法口诀 3×7', 2, 1, true, '24']]);
   assert.deepEqual(practice.weak.map(p => p.point), ['乘法口诀 3×7']);
+  assert.deepEqual(practice.marks, { times_table: { '3x7': 'weak' } }, 'the parent page draws the same table');
 });

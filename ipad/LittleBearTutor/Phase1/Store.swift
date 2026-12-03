@@ -535,6 +535,8 @@ private struct Cache: Codable {
     }
     /// What the voice teacher remembers about a child: a short card of notes written after each conversation.
     func teacherMemory(_ child: UUID) async throws -> TeacherMemory { try await call("GET", "v1/children/\(child.uuidString.lowercased())/teacher-memory") }
+    /// The mistake book: what the child answered wrong when the voice teacher's skills checked it.
+    func practice(_ child: UUID) async throws -> PracticeReport { try await call("GET", "v1/children/\(child.uuidString.lowercased())/practice") }
     /// A parent saw the alert: it leaves every parent's list.
     func dismissAlert(_ id: UUID) async throws {
         let _: OK = try await call("POST", "v1/teacher-alerts/\(id.uuidString.lowercased())/read")

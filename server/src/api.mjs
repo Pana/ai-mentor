@@ -4,6 +4,7 @@ import { createReadStream, createWriteStream, mkdirSync, readdirSync, renameSync
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { openDatabase, transaction } from './db.mjs';
+import { skills } from './skills/index.mjs';
 import { homeworkSubjects, parseBody, validateParseReply } from './parse.mjs';
 
 /**
@@ -1026,7 +1027,10 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       weak: records.slice(0, 3).some(r => !r.correct), lastAt: records[0].createdAt,
       lastWrong: records.find(r => !r.correct)?.given ?? null }));
     points.sort((a, b) => (a.lastAt < b.lastAt ? 1 : a.lastAt > b.lastAt ? -1 : 0));
-    return { weak: points.filter(p => p.weak), practised: points.length, points };
+    // What each skill's board shows of the record, e.g. the times table's lit and weak cells: {times_table: {"3x7": "weak"}}.
+    const marks = Object.fromEntries(skills.filter(skill => skill.marks).map(skill =>
+      [skill.id, skill.marks(new Map([...byPoint].filter(([, records]) => records[0].skill === skill.id)))]));
+    return { weak: points.filter(p => p.weak), practised: points.length, points, marks };
   }
 
   /** A child's practice records grouped by point, newest first (optionally one skill's, since a time). */

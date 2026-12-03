@@ -523,6 +523,10 @@ class HomeworkStore(
     @Serializable private data class DevicesPage(val devices: List<DeviceRecord> = emptyList())
     suspend fun devices(): List<DeviceRecord> = api().send("GET", "v1/devices", DevicesPage.serializer()).devices
     suspend fun revoke(device: String) { api().send("DELETE", "v1/devices/${device.lowercase()}", Ok.serializer()) }
+    /** The mistake book: what the child answered wrong when the voice teacher's skills checked it. */
+    suspend fun practice(child: String): PracticeReport = api().get("v1/children/${child.lowercase()}/practice")
+    /** What the voice teacher remembers about a child: a short card of notes written after each conversation. */
+    suspend fun teacherMemory(child: String): TeacherMemory = api().get("v1/children/${child.lowercase()}/teacher-memory")
     /** A parent saw the voice teacher's alert: it leaves every parent's list. */
     suspend fun dismissAlert(id: String) {
         api().call<Empty, Ok>("POST", "v1/teacher-alerts/${id.lowercase()}/read", Empty())

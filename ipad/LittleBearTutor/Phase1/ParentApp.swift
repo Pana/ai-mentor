@@ -55,6 +55,7 @@ struct ParentOverview: View {
     @EnvironmentObject private var store: HomeworkStore
     @Binding var childIdText: String
     @State private var showingSettings = false
+    @State private var showingTeacher = false
     @State private var path: [UUID] = []
 
     var body: some View {
@@ -113,9 +114,13 @@ struct ParentOverview: View {
             .navigationDestination(for: UUID.self) { ParentHomeworkDetail(id: $0) }
             .toolbar {
                 ToolbarItem(placement: .principal) { ChildSwitcher(childIdText: $childIdText) }
+                ToolbarItem(placement: .topBarLeading) {
+                    if child != nil { Button { showingTeacher = true } label: { Image(systemName: "graduationcap") }.accessibilityLabel("小熊老师：错题本和记忆") }
+                }
                 ToolbarItem(placement: .topBarTrailing) { Button { showingSettings = true } label: { Image(systemName: "gearshape") }.accessibilityLabel("设置") }
             }
             .sheet(isPresented: $showingSettings) { ParentSettings() }
+            .sheet(isPresented: $showingTeacher) { if let child { ParentTeacherReport(child: child) } }
         }
     }
 }
