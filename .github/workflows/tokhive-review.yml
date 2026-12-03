@@ -4,9 +4,8 @@
 name: TokHive PR review
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
-  # A /tokhive review comment on a pull request runs the review again.
+  # TokHive starts this workflow for each change to a pull request, and again
+  # for a /tokhive review comment, with the pull request's number.
   workflow_dispatch:
     inputs:
       pull_request:
@@ -18,12 +17,11 @@ permissions:
   id-token: write
 
 concurrency:
-  group: tokhive-review-${{ github.event.pull_request.number || inputs.pull_request }}
+  group: tokhive-review-${{ inputs.pull_request }}
   cancel-in-progress: true
 
 jobs:
   review:
-    if: ${{ !github.event.pull_request.draft }}
     uses: tokhive/review-action/.github/workflows/review.yml@v1
     with:
       hive-url: https://dev.tokhive.ai
