@@ -2,6 +2,7 @@
 # Reviews each pull request with the model and settings chosen in the
 # TokHive console. The pull request's code is only read, never run.
 name: TokHive PR review
+run-name: TokHive PR review #${{ inputs.pull_request }}
 
 on:
   # TokHive starts this workflow for each change to a pull request, and again
