@@ -10,7 +10,9 @@
  */
 import timesTable from './times-table.mjs';
 
+/** Every skill, in the order their prompts appear. */
 export const skills = [timesTable];
+/** The skill with this id ("times_table"); also the board element type it draws, if any. Returns null when there is none. */
 export const skillById = id => skills.find(skill => skill.id === id) ?? null;
 
 export const skillsPrompt = `外挂能力（下面这些有专门的白板和核对；别的练习照常讲）：\n${skills.map(skill => skill.prompt).join('\n')}`;
