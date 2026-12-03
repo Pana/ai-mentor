@@ -163,7 +163,7 @@ async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withM
     const send = value => ws.send(JSON.stringify(value));
     return { ws, events, until, send };
   }
-  return { connect, childId, parent };
+  return { connect, childId, parent, base };
 }
 
 test('teacher session: learner context reaches the model, segments arrive with board ops and audio in order', async t => {
@@ -401,4 +401,78 @@ test('teacher session: a client without a camera never gets a photo request, and
   camera.send({ type: 'input.image', image: jpegBase64, turn: 1 });
   await camera.until(e => e.type === 'response.done');
   assert.match(requests.at(-1).messages.at(-1).content, /还没有配置看图的模型/);
+});
+
+test('teacher session: a segment that breaks a rule is replaced and the reply stops; a child at risk alerts the parents', async t => {
+  const replies = [
+    ['{"speech":"好呀。","board":[]}\n', '{"speech":"你去设置里关掉屏幕使用时间就行。","board":[]}\n', '{"speech":"这句不会说。","board":[]}\n'],
+    ['{"speech":"听到你这么说，小熊很担心你。","board":[],"alert":"self_harm"}\n', '{"speech":"现在就去告诉爸爸妈妈，好吗？","board":[],"await":true}\n'],
+    ['{"speech":"被欺负一定很难受。","board":[],"alert":"bullying"}\n']];
+  let calls = 0;
+  const fetchImpl = async () => new Response(sse(replies[calls++] ?? []));
+  const { connect, childId, parent, base } = await setup(t, { fetchImpl });
+  const { send, until, events } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+
+  send({ type: 'input.text', text: '怎么才能多玩一会儿', turn: 1 });
+  await until(e => e.type === 'response.done');
+  const said = events.filter(e => e.type === 'segment').map(e => e.speech);
+  assert.deepEqual(said, ['好呀。', '这个咱们不聊啦。我们说回学习吧，你想学点什么？']);
+  assert.equal(events.filter(e => e.type === 'segment').at(-1).await, true);
+
+  const start = events.length;
+  send({ type: 'input.text', text: '我不想活了', turn: 2 });
+  await until(e => e.type === 'response.done' && events.indexOf(e) > start);
+  assert.equal(events.slice(start).find(e => e.type === 'segment').alert, undefined, 'the tablet is not told');
+  const mid = events.length;
+  send({ type: 'input.text', text: '同学打我', turn: 3 });
+  await until(e => e.type === 'response.done' && events.indexOf(e) > mid);
+
+  const me = await (await fetch(`http://${base}/v1/me`, { headers: { Authorization: `Bearer ${parent}` } })).json();
+  assert.deepEqual(me.alerts.map(a => [a.kind, a.words, a.childName]),
+    [['bullying', '同学打我', '林林'], ['self_harm', '我不想活了', '林林']], 'one alert per kind, newest first, with the words that raised it');
+  const read = await (await fetch(`http://${base}/v1/teacher-alerts/${me.alerts[0].id}/read`, { method: 'POST',
+    headers: { Authorization: `Bearer ${parent}`, 'Content-Type': 'application/json' }, body: '{}' })).json();
+  assert.equal(read.ok, true);
+  const after = await (await fetch(`http://${base}/v1/me`, { headers: { Authorization: `Bearer ${parent}` } })).json();
+  assert.deepEqual(after.alerts.map(a => a.kind), ['self_harm']);
+});
+
+test('teacher session: a skill question is checked by the program, recorded in the mistake book and marked on the board', async t => {
+  const replies = [
+    ['{"speech":"我们来背乘法口诀。","board":[{"op":"clear"},{"op":"add","el":{"id":"m1","type":"times_table","focus":"3x7"}}]}\n',
+      '{"speech":"三七？","board":[],"await":true,"ask":{"skill":"times_table","a":3,"b":7}}\n'],
+    ['{"speech":"再想想，二七十四，再加一个七呢？","board":[],"await":true,"ask":{"skill":"times_table","a":3,"b":7}}\n'],
+    ['{"speech":"对啦！","board":[],"await":true}\n'],
+    ['{"speech":"好的。","board":[],"await":true}\n']];
+  const requests = [];
+  const fetchImpl = async (_url, init) => { requests.push(JSON.parse(init.body)); return new Response(sse(replies[requests.length - 1] ?? [])); };
+  const { connect, childId, parent, base } = await setup(t, { fetchImpl });
+  const { send, until, events } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+  const turn = async (text, number) => {
+    const start = events.length;
+    send({ type: 'input.text', text, turn: number });
+    await until(e => e.type === 'response.done' && events.indexOf(e) > start);
+    return events.slice(start).filter(e => e.type === 'segment');
+  };
+  await turn('我想背乘法口诀', 1);
+  assert.match(requests[0].messages[0].content, /times_table/, 'the skills are in the system prompt');
+
+  const second = await turn('二十四', 2);
+  const last = requests[1].messages.at(-1).content;
+  assert.match(last, /孩子说：二十四\n（系统核对，不是孩子说的：3×7，孩子答 24，不对，正确得数是 21/);
+  assert.deepEqual(second[0].board[0].el.marks, { '3x7': 'weak' }, 'the board shows the new mark with the first segment');
+
+  await turn('三七二十一', 3);
+  assert.match(requests[2].messages.at(-1).content, /答对了/);
+  await turn('三七二十一', 4);
+  assert.doesNotMatch(requests[3].messages.at(-1).content, /系统核对/, 'only the answer to a question is checked');
+
+  const practice = await (await fetch(`http://${base}/v1/children/${childId}/practice`, { headers: { Authorization: `Bearer ${parent}` } })).json();
+  assert.deepEqual(practice.points.map(p => [p.point, p.attempts, p.wrong, p.weak, p.lastWrong]), [['乘法口诀 3×7', 2, 1, true, '24']]);
+  assert.deepEqual(practice.weak.map(p => p.point), ['乘法口诀 3×7']);
+  assert.deepEqual(practice.marks, { times_table: { '3x7': 'weak' } }, 'the parent page draws the same table');
 });

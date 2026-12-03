@@ -19,6 +19,7 @@ struct BoardElement: Identifiable, Equatable, Sendable {
         case pinyin(title: String, lines: [PinyinLine])
         case hanzi(char: String, pinyin: String, parts: [String], words: [String], note: String)
         case word(word: String, syllables: String, meaning: String, example: String)
+        case timesTable(focus: String, reveal: Bool, marks: [String: String])
     }
 
     let id: String
@@ -75,6 +76,8 @@ struct BoardElement: Identifiable, Equatable, Sendable {
         case "word":
             guard let word = json["word"] as? String, !word.isEmpty else { return nil }
             kind = .word(word: word, syllables: string("syllables"), meaning: string("meaning"), example: string("example"))
+        case "times_table":
+            kind = .timesTable(focus: string("focus"), reveal: json["reveal"] as? Bool ?? false, marks: json["marks"] as? [String: String] ?? [:])
         default:
             return nil
         }
@@ -218,6 +221,7 @@ struct BoardElementView: View {
         case let .pinyin(title, lines): PinyinLinesView(title: title, lines: lines)
         case let .hanzi(char, pinyin, parts, words, note): HanziCardView(char: char, pinyin: pinyin, parts: parts, words: words, note: note)
         case let .word(word, syllables, meaning, example): WordCardView(word: word, syllables: syllables, meaning: meaning, example: example)
+        case let .timesTable(focus, reveal, marks): TimesTableView(focus: focus, reveal: reveal, marks: marks)
         }
     }
 }
@@ -553,6 +557,48 @@ struct Brace: Shape {
         path.addLine(to: CGPoint(x: rect.maxX - 12, y: rect.midY))
         path.addQuadCurve(to: CGPoint(x: rect.maxX, y: bottom), control: CGPoint(x: rect.maxX, y: rect.midY))
         return path
+    }
+}
+
+/// 乘法口诀表: 1×1 to 9×9 in the usual staircase. Products show when `reveal` is on, or for cells the child knows
+/// (`marks` "ok", from the practice records); "weak" cells are in red pen; the asked cell (`focus`) is lit and hidden.
+struct TimesTableView: View {
+    let focus: String, reveal: Bool, marks: [String: String]
+    /// Small cells for a phone (the parent page): colours and factors only, no products.
+    var compact = false
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            table
+            ScrollView(.horizontal, showsIndicators: false) { table }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("乘法口诀表")
+    }
+
+    private var table: some View {
+        VStack(alignment: .leading, spacing: compact ? 3 : 6) {
+            ForEach(1...9, id: \.self) { b in
+                HStack(spacing: compact ? 3 : 6) {
+                    ForEach(1...b, id: \.self) { a in cell(a, b) }
+                }
+            }
+        }
+        .fixedSize()
+    }
+
+    private func cell(_ a: Int, _ b: Int) -> some View {
+        let key = "\(a)x\(b)", mark = marks[key], focused = key == focus
+        let product = compact ? "" : focused && !reveal ? "?" : (reveal || mark == "ok") ? "\(a * b)" : ""
+        let ink: Color = focused ? .honeyInk : mark == "weak" ? .redPen : mark == "ok" || reveal ? .pine : .ink3
+        let fill: Color = focused ? .honeySoft : mark == "weak" ? Color.redPen.opacity(0.1) : mark == "ok" ? .pineSoft : .card
+        return Text(product.isEmpty ? "\(a)×\(b)" : "\(a)×\(b)=\(product)")
+            .font(.system(size: compact ? 11 : 18, weight: focused ? .heavy : .semibold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(ink)
+            .frame(width: compact ? 34 : 82, height: compact ? 28 : 42)
+            .background(fill, in: RoundedRectangle(cornerRadius: compact ? 6 : 10))
+            .overlay(RoundedRectangle(cornerRadius: compact ? 6 : 10).stroke(focused ? Color.honeyInk : Color.line, lineWidth: focused ? 3 : compact ? 1 : 1.5))
     }
 }
 

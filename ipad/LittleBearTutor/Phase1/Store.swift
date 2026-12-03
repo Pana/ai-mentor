@@ -142,6 +142,8 @@ private struct Cache: Codable {
     @Published private(set) var rewards: [UUID: RewardSummary] = [:]
     /// Parent only: each child tablet's reward-time lock, from the tablet's heartbeat.
     @Published private(set) var locks: [LockStatus] = []
+    /// What the voice teacher flagged (parent only), newest first.
+    @Published private(set) var alerts: [TeacherAlert] = []
     /// Parent phone: the account signed in here; nil on phones connected with the parent secret (they can set one up).
     @Published private(set) var account: AccountInfo?
     @Published private(set) var outbox: [PendingSubmission] = []
@@ -332,6 +334,7 @@ private struct Cache: Codable {
         children = me.children
         rules = me.rules
         locks = me.locks ?? []
+        alerts = me.alerts ?? []
         account = me.account
     }
 
@@ -352,7 +355,7 @@ private struct Cache: Codable {
                 case "routine": routinesChanged = true
                 case "rules": rulesChanged = true
                 case "reward": if let id { rewardChildren.insert(id) }
-                case "device": devicesChanged = true
+                case "device", "alert": devicesChanged = true // both arrive with /v1/me
                 default: break
                 }
             }
@@ -532,6 +535,13 @@ private struct Cache: Codable {
     }
     /// What the voice teacher remembers about a child: a short card of notes written after each conversation.
     func teacherMemory(_ child: UUID) async throws -> TeacherMemory { try await call("GET", "v1/children/\(child.uuidString.lowercased())/teacher-memory") }
+    /// The mistake book: what the child answered wrong when the voice teacher's skills checked it.
+    func practice(_ child: UUID) async throws -> PracticeReport { try await call("GET", "v1/children/\(child.uuidString.lowercased())/practice") }
+    /// A parent saw the alert: it leaves every parent's list.
+    func dismissAlert(_ id: UUID) async throws {
+        let _: OK = try await call("POST", "v1/teacher-alerts/\(id.uuidString.lowercased())/read")
+        alerts.removeAll { $0.id == id }
+    }
     func clearTeacherMemory(_ child: UUID) async throws { let _: OK = try await call("DELETE", "v1/children/\(child.uuidString.lowercased())/teacher-memory") }
     func pairingCode() async throws -> PairingCode { try await call("POST", "v1/devices/pairing-codes") }
     func devices() async throws -> [DeviceRecord] {

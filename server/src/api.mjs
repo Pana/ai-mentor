@@ -4,6 +4,7 @@ import { createReadStream, createWriteStream, mkdirSync, readdirSync, renameSync
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { openDatabase, transaction } from './db.mjs';
+import { skills } from './skills/index.mjs';
 import { homeworkSubjects, parseBody, validateParseReply } from './parse.mjs';
 
 /**
@@ -506,6 +507,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       family: { id: f.id, name: f.name, timezone: f.timezone, today: today(familyId).date },
       children: q('SELECT * FROM children WHERE family_id = ? ORDER BY created_at').all(familyId).map(serializeChild),
       rules: rulesFor(familyId), locks: device.role === 'parent' ? familyLocks(familyId) : [],
+      // What the voice teacher flagged and no parent has dismissed yet; never sent to a child tablet.
+      alerts: device.role === 'parent' ? unreadAlerts(familyId) : [],
       // The signed-in parent account; null on child tablets and on parent phones connected with the bootstrap secret.
       account: device.role === 'parent' && accountOf(device) ? serializeAccount(accountOf(device)) : null };
   });
@@ -547,6 +550,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM routines WHERE child_id = ?').run(child.id);
     q('DELETE FROM reward_ledger WHERE child_id = ?').run(child.id);
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(child.id);
+    q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
+    q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
@@ -559,6 +564,17 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   });
   route('DELETE', '/v1/children/:id/teacher-memory', PARENT, ({ familyId, params }) => {
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(childIn(familyId, params.id).id);
+    return { ok: true };
+  });
+
+  // The mistake book: what the child practised with the voice teacher, weak points first.
+  route('GET', '/v1/children/:id/practice', PARENT, ({ familyId, params }) => practiceSummary(childIn(familyId, params.id).id));
+
+  // A parent saw the voice teacher's alert: it leaves every parent's list (they share one family).
+  route('POST', '/v1/teacher-alerts/:id/read', PARENT, ({ familyId, params }) => {
+    const row = q('SELECT id FROM teacher_alerts WHERE id = ? AND family_id = ?').get(params.id, familyId) ?? fail(404, 'not_found');
+    q('UPDATE teacher_alerts SET read_at = COALESCE(read_at, ?) WHERE id = ?').run(iso(), row.id);
+    record(familyId, 'alert', row.id);
     return { ok: true };
   });
 
@@ -994,7 +1010,49 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
         ...(review ? { review: { grade: review.grade, comment: review.comment.slice(0, 200), requireCorrection: !!review.require_correction } } : {}) };
     });
     const memory = q('SELECT card FROM teacher_memory WHERE child_id = ?').get(row.id)?.card ?? '';
-    return { child: { id: row.id, name: row.name, grade: row.grade }, today: date, homework, memory };
+    const { weak, practised } = practiceSummary(row.id);
+    return { child: { id: row.id, name: row.name, grade: row.grade }, today: date, homework, memory,
+      practice: { weak: weak.slice(0, 12), practised } };
+  }
+
+  /**
+   * The mistake book for a child: per knowledge point its attempts and wrong answers (last 90 days), and whether it is
+   * weak (a wrong answer among its latest three). `weak` comes first, most recent first; `points` is every point.
+   */
+  function practiceSummary(childId) {
+    const since = new Date(Date.now() - 90 * 86_400_000).toISOString();
+    const byPoint = practiceByPoint(childId, null, since);
+    const points = [...byPoint].map(([point, records]) => ({ point, subject: records[0].subject, skill: records[0].skill,
+      attempts: records.length, wrong: records.filter(r => !r.correct).length,
+      weak: records.slice(0, 3).some(r => !r.correct), lastAt: records[0].createdAt,
+      lastWrong: records.find(r => !r.correct)?.given ?? null }));
+    points.sort((a, b) => (a.lastAt < b.lastAt ? 1 : a.lastAt > b.lastAt ? -1 : 0));
+    // What each skill's board shows of the record, e.g. the times table's lit and weak cells: {times_table: {"3x7": "weak"}}.
+    const marks = Object.fromEntries(skills.filter(skill => skill.marks).map(skill =>
+      [skill.id, skill.marks(new Map([...byPoint].filter(([, records]) => records[0].skill === skill.id)))]));
+    return { weak: points.filter(p => p.weak), practised: points.length, points, marks };
+  }
+
+  /** A child's practice records grouped by point, newest first (optionally one skill's, since a time). */
+  function practiceByPoint(childId, skill = null, since = '') {
+    const rows = q(`SELECT * FROM practice_records WHERE child_id = ? AND (? IS NULL OR skill = ?) AND created_at >= ?
+      ORDER BY created_at DESC, rowid DESC LIMIT 2000`).all(childId, skill, skill, since);
+    const byPoint = new Map();
+    for (const r of rows) {
+      if (!byPoint.has(r.point)) byPoint.set(r.point, []);
+      byPoint.get(r.point).push({ subject: r.subject, skill: r.skill, question: r.question, given: r.given,
+        correct: !!r.correct, createdAt: r.created_at });
+    }
+    return byPoint;
+  }
+
+  /** One answer the voice teacher's skill checked (skills/index.mjs `checkAnswer`), into the mistake book. */
+  function recordPractice(familyId, childId, result) {
+    if (closed || !result?.answered || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return false;
+    q(`INSERT INTO practice_records (id, family_id, child_id, subject, skill, point, question, given, correct, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), familyId, childId, result.subject, result.skill,
+      result.point.slice(0, 60), result.question.slice(0, 60), String(result.given ?? '').slice(0, 20), result.correct ? 1 : 0, iso());
+    return true;
   }
 
   /**
@@ -1009,6 +1067,20 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     return true;
   }
 
+  const unreadAlerts = familyId => q(`SELECT a.*, c.name AS child_name FROM teacher_alerts a JOIN children c ON c.id = a.child_id
+    WHERE a.family_id = ? AND a.read_at IS NULL ORDER BY a.created_at DESC, a.rowid DESC LIMIT 20`).all(familyId)
+    .map(a => ({ id: a.id, childId: a.child_id, childName: a.child_name, kind: a.kind, words: a.words, createdAt: a.created_at }));
+
+  /** The voice teacher heard that a child may be at risk: every parent device sees it in `/v1/me` until one dismisses it. */
+  function saveTeacherAlert(familyId, childId, kind, words) {
+    if (closed || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return null;
+    const id = randomUUID();
+    q('INSERT INTO teacher_alerts (id, family_id, child_id, kind, words, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, familyId, childId, kind, words, iso());
+    record(familyId, 'alert', id);
+    return id;
+  }
+
   let closed = false;
   function close() {
     closed = true;
@@ -1017,5 +1089,5 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     db.close();
   }
 
-  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, sweepFiles, close };
+  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
 }

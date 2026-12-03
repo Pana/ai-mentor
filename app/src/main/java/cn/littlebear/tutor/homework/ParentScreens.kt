@@ -63,6 +63,7 @@ sealed interface ParentRoute {
     data class Edit(val id: String) : ParentRoute
     data class Review(val homeworkId: String, val submissionId: String) : ParentRoute
     data object Settings : ParentRoute
+    data class Teacher(val childId: String) : ParentRoute
     data class EntryResult(val drafts: List<DraftItem>, val message: String) : ParentRoute
     data class RoutineEdit(val draft: RoutineDraft) : ParentRoute
 }
@@ -95,6 +96,7 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
             if (item != null && submission != null) ReviewFlow(item, submission, onClose = pop) else SideEffect { pop() }
         }
         ParentRoute.Settings -> ParentSettings(pop)
+        is ParentRoute.Teacher -> state.child(route.childId)?.let { ParentTeacherReport(it, pop) } ?: SideEffect { pop() }
         is ParentRoute.EntryResult -> EntryResult(route.drafts, route.message, entry, onBack = pop) {
             stack.clear(); entry.reset(); tab = ParentTab.HOMEWORK
         }
@@ -103,6 +105,7 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
         null -> {
             var selected by rememberSaveable { mutableStateOf<String?>(null) }
             val page: @Composable (Modifier) -> Unit = { modifier -> Column(modifier) {
+                TeacherAlertBanner(state.alerts, state.timeZone)
                 LockAlertBanner(state.locks, state.timeZone) { tab = ParentTab.REWARDS }
                 Box(Modifier.weight(1f)) {
                     when (tab) {
@@ -165,6 +168,7 @@ enum class ParentTab(val label: String, val icon: ImageVector) {
     val today = store.today
     Column(modifier) {
         PageHeader("作业") {
+            if (child != null) TextButton({ push(ParentRoute.Teacher(child.id)) }) { Text("小熊老师", color = Palette.pine, fontWeight = FontWeight.Bold) }
             IconButton({ push(ParentRoute.Settings) }) { Icon(Icons.Filled.Settings, "设置", tint = Palette.ink2) }
         }
         Box(Modifier.padding(horizontal = 16.dp)) { ChildSwitcher(child, onChild) }

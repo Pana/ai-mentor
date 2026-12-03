@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { acceptWebSocket } from './websocket.mjs';
 import { Board, describeLearner, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
 import { isPhoto, lookAt } from './look.mjs';
+import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
+import { checkAnswer, skillById, skillsPrompt, verdictText } from './skills/index.mjs';
 import { wrongClaims } from './verify.mjs';
 import { writeCard } from './memory.mjs';
 
@@ -40,6 +42,10 @@ const maxHistory = 16;
  * vision model reads to text for the teacher, see look.mjs), binary audio frames (4-byte header: uint16 response, uint16 segment,
  * then PCM16LE at `audio.output.sample_rate`) and `segment.audio.done`, finally `response.done`.
  * The client applies a segment's board ops when that segment starts playing, so drawing follows the voice.
+ * Before a segment is sent its words are checked (safety.mjs); one that breaks a rule is replaced and the reply stops.
+ * When the child may be at risk (the model's `alert`, or the child's own words) the parent is alerted.
+ * A segment may ask a question a skill can check (`ask`, skills/index.mjs): the child's next answer is checked by the
+ * program, recorded in the mistake book, and the verdict is told to the model with the child's words.
  * When the connection closes, the teacher's notes about the child are rewritten from what was said (memory.mjs);
  * the conversation itself is never stored.
  */
@@ -56,9 +62,19 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     const ctx = api?.deviceFor(request);
     if (!ctx) { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
 
-    const sessionID = randomUUID(), board = new Board(), history = [];
+    // Elements a skill decorates (the times table's marks) get the child's practice record when they are placed.
+    let marks = null;
+    const decorate = el => {
+      const skill = skillById(el.type);
+      if (!skill?.marks || !learner || !api?.practiceByPoint) return el;
+      marks ??= skill.marks(api.practiceByPoint(learner.child.id, skill.id));
+      return { ...el, marks };
+    };
+    const sessionID = randomUUID(), board = new Board({ decorate }), history = [];
     let learner = null, closed = false, generation = 0, controller = null, utterance = null, inputTimes = [], idleTimer;
     let connection = null, canPhoto = false;
+    // The question the last reply waits on (`ask` of a segment the child heard): {ask, response, index}.
+    let pending = null;
     const touch = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => connection?.close(true, 1000, 'idle'), idleMs); };
     const send = value => { if (!closed) connection?.sendJSON(value); };
 
@@ -108,6 +124,17 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       }
     }
 
+    /** The parent's phone hears about it: once per kind of risk every 10 minutes of a conversation. */
+    const alerted = new Map();
+    function alertParent(kind, words) {
+      if (!ALERT_KINDS.includes(kind) || Date.now() - (alerted.get(kind) ?? 0) < 600_000) return;
+      alerted.set(kind, Date.now());
+      console.warn('teacher alert', kind);
+      trace(`⚠️ 通知家长：${kind} ${JSON.stringify(words)}`);
+      try { api?.saveTeacherAlert?.(ctx.familyId, learner.child.id, kind, String(words).slice(0, 300)); }
+      catch (error) { console.error('teacher alert error', error?.message); }
+    }
+
     /** A reply to what the child said (`text`), or to the photo they took (`image`). */
     async function respond(text, turn, { image } = {}) {
       inputTimes = inputTimes.filter(time => Date.now() - time < 60_000);
@@ -123,21 +150,49 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       for (const id of records.keys()) if (records.size > 4) records.delete(id);
       latest = record;
       let index = 0;
+      // The answer to the question the bear asked, checked by its skill before the model hears it.
+      const asked = pending?.ask; pending = null;
+      let verdict = '', refresh = [];
       if (image) text = '（孩子拍了照片）';
+      else {
+        const risk = riskInChild(text); if (risk) alertParent(risk, text);
+        const result = asked ? checkAnswer(asked, text) : null;
+        if (result?.answered) {
+          verdict = verdictText(result);
+          trace(`  核对：${verdict}`);
+          try {
+            if (api?.recordPractice?.(ctx.familyId, learner.child.id, result)) {
+              marks = null;
+              refresh = board.elements.filter(el => skillById(el.type)?.marks).map(el => board.refresh(el.id)).filter(Boolean);
+            }
+          } catch (error) { console.error('teacher practice error', error?.message); }
+        }
+      }
       try {
         if (image && (modelReady || mock)) {
           text = await photoMessage(image, signal);
           if (stale()) return;
         }
-        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image) }) : mock ? mockSegments(text) : null;
+        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image), verdict }) : mock ? mockSegments(text) : null;
         if (!source) return send({ type: 'error', code: 'teacher_model_not_configured' });
-        for await (const raw of source) {
+        for await (const item of source) {
           if (stale()) return;
+          let raw = item, last = false;
+          if (ALERT_KINDS.includes(raw?.alert)) alertParent(raw.alert, text);
+          const blocked = unsafeSpeech(`${raw?.speech ?? ''}\n${JSON.stringify(raw?.board ?? [])}`);
+          if (blocked) {
+            console.warn('teacher safety', blocked);
+            trace(`  拦下（${blocked}）：${JSON.stringify(raw?.speech ?? '')}`);
+            raw = safeSegment; last = true;
+          }
           const segment = normalizeSegment(raw, board, { canPhoto });
           const rawOps = Array.isArray(raw?.board) ? raw.board : [];
           trace(`  段${index} ${JSON.stringify(segment?.speech ?? '')}${segment?.await ? ' ⏸' : ''}${segment?.photo ? ' 📷拍照' : ''}${segment?.end ? ' ⏹结束' : ''} 画 ${segment?.board.length ?? 0}/${rawOps.length}`,
             rawOps.length !== (segment?.board.length ?? 0) ? `丢弃：${JSON.stringify(rawOps)}` : '');
           if (!segment) continue;
+          // New practice marks show with the first thing the bear says about the answer.
+          if (refresh.length) { segment.board.unshift(...refresh); refresh = []; }
+          if (segment.ask) pending = { ask: segment.ask, response, index };
           send({ type: 'segment', response, index, ...segment });
           record.spoken.push(segment.speech);
           record.lines.push(segmentLine(segment));
@@ -164,6 +219,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           }
           send({ type: 'segment.audio.done', response, index, audio });
           index += 1;
+          if (last) break;
         }
         if (stale()) return;
         if (!index) return send({ type: 'error', code: 'teacher_model_unavailable' });
@@ -173,7 +229,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       } finally {
         // Keep what the child actually heard, even after a barge-in, so the next turn continues from there.
         record.entry = { role: 'assistant', content: said(record) };
-        history.push({ role: 'user', content: text }, record.entry);
+        history.push({ role: 'user', content: verdict ? `${text}\n${verdict}` : text }, record.entry);
         turns.push({ child: text, record });
         if (turns.length > 80) turns.shift();
         history.splice(0, Math.max(0, history.length - maxHistory));
@@ -181,12 +237,12 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       }
     }
 
-    async function* modelSegments(text, signal, { photo = false } = {}) {
+    async function* modelSegments(text, signal, { photo = false, verdict = '' } = {}) {
       const messages = [
-        { role: 'system', content: `${teacherPrompt}\n\n${canPhoto ? photoPrompt : noPhotoPrompt}` },
+        { role: 'system', content: `${teacherPrompt}\n\n${skillsPrompt}\n\n${canPhoto ? photoPrompt : noPhotoPrompt}` },
         { role: 'system', content: `学情资料：\n${describeLearner(learner)}` },
         ...history,
-        { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n${photo ? '' : '孩子说：'}${text}` }
+        { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n${photo ? '' : '孩子说：'}${text}${verdict ? `\n${verdict}` : ''}` }
       ];
       yield* checkedSegments(messages, (body, upstreamSignal) => fetchImpl(model.apiUrl, { method: 'POST', redirect: 'error',
         signal: upstreamSignal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${model.apiKey}` },
@@ -231,7 +287,11 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         case 'response.cancel':
           // A cancel naming a reply only stops that one: a late cancel must not kill the reply to a newer sentence.
           if (event.response === undefined || event.response === generation) cancelResponse();
-          if (records.has(event.response) && Number.isInteger(event.played) && event.played >= 0) cutBack(records.get(event.response), event.played);
+          if (records.has(event.response) && Number.isInteger(event.played) && event.played >= 0) {
+            cutBack(records.get(event.response), event.played);
+            // The question was never heard: what the child says next is not its answer.
+            if (pending?.response === event.response && event.played <= pending.index) pending = null;
+          }
           return send({ type: 'response.cancelled' });
         case 'input.audio.cancel': return dropUtterance();
         case 'input.audio.end': {
