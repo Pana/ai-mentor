@@ -14,7 +14,7 @@ export function practiceStreak(days, now = Date.now()) {
 
 // The message the teacher page shows under the streak.
 export function streakMessage(streak) {
-  if (streak = 0) return "今天还没有练习哦";
+  if (streak === 0) return "今天还没有练习哦";
   if (streak < 3) return `已经连续练习 ${streak} 天`;
   return `太棒了！连续练习 ${streak} 天`;
 }
