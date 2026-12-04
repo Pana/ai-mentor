@@ -8,7 +8,8 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Saving a video homework to the gallery (for the DingTalk check-in). Android 10+ uses MediaStore and needs no permission. -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
-    <!-- The USB desk camera is shown inside the app (Camera2), which needs CAMERA. Declaring it also means the system
+    <!-- The USB desk camera is shown inside the app (Camera2, or UVC over USB, whose USB permission Android only gives
+         apps holding CAMERA), which needs CAMERA. Declaring it also means the system
          camera app may only be opened once it is granted, so every capture intent asks first (rememberCameraGate). -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -42,6 +43,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+        <!-- USB desk camera: see UsbCameraAttachActivity. Translucent and gone at once; its own task, out of recents. -->
+        <activity android:name=".homework.UsbCameraAttachActivity" android:exported="true" android:noHistory="true"
+            android:excludeFromRecents="true" android:taskAffinity="" android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter><action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" /></intent-filter>
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/usb_camera" />
         </activity>
         <!-- Reward-time lock (PRD §6.3): the accessibility service sends locked apps back home outside reward time. -->
         <service android:name=".homework.RewardLockService" android:label="小熊伴学 · 奖励时间锁定" android:exported="true"

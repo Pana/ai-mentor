@@ -15,6 +15,8 @@ android {
         versionCode = 4
         versionName = "1.1.0-alpha.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // ARM only: ONNX Runtime (desk-photo page crop) would add about 15 MB more for the x86 emulator builds.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions {
@@ -22,6 +24,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // Native libraries compressed in the APK (installed by unpacking): ONNX Runtime is 31 MB stored as is, about 12 MB
+    // compressed, and the APK is downloaded by hand for updates.
+    packaging { jniLibs { useLegacyPackaging = true } }
     // Robolectric renders Compose screens on the JVM for the phone/tablet screenshot tests.
     testOptions { unitTests { isIncludeAndroidResources = true } }
 }
@@ -38,6 +43,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    // Finds the page in a desk-camera photo (PageCrop.kt, assets/page-gate.onnx).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     // Video homework: 480p H.264 compression before upload, and playback streamed with the device credential.
     implementation("androidx.media3:media3-transformer:1.9.4")
     implementation("androidx.media3:media3-effect:1.9.4")
@@ -49,4 +56,6 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

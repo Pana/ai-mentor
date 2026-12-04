@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
@@ -128,9 +129,10 @@ object Photos {
     /**
      * [open] gives a fresh stream of the original each time (bounds, pixels and EXIF are read separately).
      * [turn] is an extra clockwise rotation in degrees, for the USB desk camera, whose JPEGs carry no orientation.
+     * [crop] picks the part of the upright photo to keep (null: all of it), before it is scaled down ([PageCrop]).
      */
-    fun prepare(turn: Int = 0, maxSide: Int = PAGE_SIDE, open: () -> InputStream?): PreparedPhoto? = try {
-        page(open, maxSide, turn)?.let { bitmap ->
+    fun prepare(turn: Int = 0, maxSide: Int = PAGE_SIDE, crop: ((Bitmap) -> Rect?)? = null, open: () -> InputStream?): PreparedPhoto? = try {
+        page(open, maxSide, turn, crop)?.let { bitmap ->
             val data = jpeg(bitmap, PAGE_QUALITY)
             // Made from the same upright page, so it has the page's aspect ratio and the red-pen overlay lines up on it.
             val thumb = data?.let { thumbnail(bitmap) }
@@ -140,7 +142,7 @@ object Photos {
     } catch (_: Exception) { null }
 
     /** The photo decoded upright (EXIF orientation applied) and scaled to at most [maxSide] px on the long side. */
-    fun page(open: () -> InputStream?, maxSide: Int = PAGE_SIDE, turn: Int = 0): Bitmap? {
+    fun page(open: () -> InputStream?, maxSide: Int = PAGE_SIDE, turn: Int = 0, crop: ((Bitmap) -> Rect?)? = null): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         open().use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0) return null
@@ -161,7 +163,10 @@ object Photos {
             if (turn % 360 != 0) postRotate(turn.toFloat())
         }
         val upright = if (matrix.isIdentity) decoded else Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also { decoded.recycle() }
-        return shrink(upright, maxSide)
+        val keep = crop?.invoke(upright)?.takeIf { it.width() > 0 && it.height() > 0 && Rect(0, 0, upright.width, upright.height).contains(it) }
+        val page = if (keep == null || keep.width() == upright.width && keep.height() == upright.height) upright
+            else Bitmap.createBitmap(upright, keep.left, keep.top, keep.width(), keep.height()).also { if (it !== upright) upright.recycle() }
+        return shrink(page, maxSide)
     }
 
     /** Width and height scaled to at most [maxSide] on the long side, keeping the aspect ratio (rounded, never 0). */
@@ -172,9 +177,15 @@ object Photos {
         return maxOf(1, Math.round(width * scale).toInt()) to maxOf(1, Math.round(height * scale).toInt())
     }
 
-    /** Scales down in halving steps, then to the exact size, so fine handwriting does not alias; recycles what it replaces. */
+    /** Scales down to at most [maxSide] on the long side, so fine handwriting does not alias ([scaled]). */
     private fun shrink(bitmap: Bitmap, maxSide: Int): Bitmap {
         val (w, h) = fit(bitmap.width, bitmap.height, maxSide)
+        return scaled(bitmap, w, h)
+    }
+
+    /** [bitmap] scaled to [w]×[h], down in halving steps first, then to the exact size; recycles the steps between,
+     * but not [bitmap] itself. */
+    fun scaled(bitmap: Bitmap, w: Int, h: Int): Bitmap {
         var current = bitmap
         while (current.width / 2 >= w && current.height / 2 >= h) {
             val half = Bitmap.createScaledBitmap(current, current.width / 2, current.height / 2, true)
