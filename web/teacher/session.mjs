@@ -130,7 +130,7 @@ export class TeacherSession {
   cancelPhoto(notice = '不拍啦。想让小熊看的时候，再说“帮我拍一下”。') {
     if (this.state.phase !== 'camera') return;
     this.audio.resetDetection();
-    this.#set({ notice, phase: 'listening' });
+    this.#set({ notice, caption: '', phase: 'listening' });
   }
 
   /** The child tapped the bear while it was talking or thinking: stop and listen. */

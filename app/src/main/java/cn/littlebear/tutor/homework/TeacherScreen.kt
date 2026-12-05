@@ -78,9 +78,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
     /** Answers the page's photo request [ask]; the page drops an answer to any request but its latest. */
     fun answer(ask: PhotoAsk, call: String, vararg args: String?) {
         val list = (listOf(ask.request) + args).joinToString(",") { it?.let(org.json.JSONObject::quote) ?: "null" }
-        webView?.evaluateJavascript("window.littleBearPhoto && window.littleBearPhoto.$call($list)", null)
+        // The page reads the photo inside `taken()`; whatever it didn't take (it failed, or wasn't there) goes now.
+        webView?.evaluateJavascript("window.littleBearPhoto && window.littleBearPhoto.$call($list)") { host.photo = null }
+            ?: run { host.photo = null }
     }
-    BackHandler { camera?.let { ask -> camera = null; answer(ask, "cancelled", null) } ?: close() }
+    BackHandler { camera?.let { ask -> camera = null; host.photo = null; answer(ask, "cancelled", null) } ?: close() }
     if (unreachable) {
         Column(Modifier.fillMaxSize().background(Palette.paper).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterVertically)) {
@@ -91,7 +93,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
         }
         return
     }
-    DisposableEffect(Unit) { onDispose { webView?.apply { stopLoading(); loadUrl("about:blank"); destroy() } } }
+    DisposableEffect(Unit) { onDispose { host.photo = null; webView?.apply { stopLoading(); loadUrl("about:blank"); destroy() } } }
     if (!micAsked) { Box(Modifier.fillMaxSize().background(Palette.paper)); return } // the page asks for the mic once it loads
     Box(Modifier.fillMaxSize()) {
     AndroidView(modifier = Modifier.fillMaxSize().background(Palette.paper), factory = { ctx ->
@@ -114,7 +116,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                         WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), java.io.ByteArrayInputStream(ByteArray(0)))
                     else null
                 // The bridge answers only while the page itself is the family's server's.
-                override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) { host.trusted = sameOrigin(url?.let(Uri::parse), origin) }
+                override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                    // A new page knows nothing of an earlier page's photo request.
+                    camera = null; host.photo = null
+                    host.trusted = sameOrigin(url?.let(Uri::parse), origin)
+                }
                 override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) { host.trusted = sameOrigin(url?.let(Uri::parse), origin) }
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                     if (request.isForMainFrame) unreachable = true // our own message instead of the browser's error page
@@ -135,7 +141,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
         key(ask) {
             TeacherCameraPanel(ask.caption, Modifier.fillMaxSize(),
                 onPhoto = { image -> host.photo = image; camera = null; answer(ask, "taken") },
-                onCancel = { notice -> camera = null; answer(ask, "cancelled", notice) })
+                onCancel = { notice -> camera = null; host.photo = null; answer(ask, "cancelled", notice) })
         }
     }
     }
@@ -157,20 +163,24 @@ data class PhotoAsk(val caption: String, val request: String)
  */
 class TeacherHost(private val token: String, private val childId: String, private val camera: () -> Boolean, private val onClose: () -> Unit,
                   private val onTakePhoto: (PhotoAsk) -> Unit, private val onCloseCamera: () -> Unit) {
-    /** The main frame is on the family's server; set by the WebView client as pages start. */
+    /** Whether the main frame is on the family's server; set by the WebView client as pages start. When it isn't, the camera and any photo go. */
     @Volatile var trusted = false
+        set(value) {
+            field = value
+            if (!value) { photo = null; onCloseCamera() }
+        }
     /** The photo just taken (base64 JPEG), until the page reads it. */
     @Volatile var photo: String? = null
     @JavascriptInterface fun token(): String = if (trusted) token else ""
     @JavascriptInterface fun childId(): String = if (trusted) childId else ""
-    @JavascriptInterface fun close() = onClose()
+    @JavascriptInterface fun close() { if (trusted) onClose() }
     @JavascriptInterface fun canPhoto(): Boolean = trusted && camera()
     @JavascriptInterface fun takePhoto(caption: String?, request: String?) {
         if (!trusted) return
         photo = null
         onTakePhoto(PhotoAsk(caption.orEmpty().take(200), request.orEmpty().take(40)))
     }
-    @JavascriptInterface fun closeCamera() = onCloseCamera()
+    @JavascriptInterface fun closeCamera() { if (trusted) onCloseCamera() }
     /** The photo, once: the page asks for it after `littleBearPhoto.taken()`. */
     @JavascriptInterface fun photo(): String? = if (trusted) photo.also { photo = null } else null
 }

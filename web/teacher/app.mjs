@@ -186,8 +186,9 @@ session.onEnded = () => setTimeout(() => {
 let cameraOpen = false, cameraRequest = 0;
 session.onPhotoRequest = () => {
   cameraRequest += 1;
-  try { host.takePhoto(session.state.caption, String(cameraRequest)); cameraOpen = true; }
-  catch { session.cancelPhoto('相机打不开，可以把题念给小熊听。'); }
+  cameraOpen = true; // before asking: the app may answer at once
+  try { host.takePhoto(session.state.caption, String(cameraRequest)); }
+  catch { cameraOpen = false; session.cancelPhoto('相机打不开，可以把题念给小熊听。'); }
 };
 const current = request => cameraOpen && request === String(cameraRequest);
 function closeCamera() {

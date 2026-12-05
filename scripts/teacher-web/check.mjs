@@ -57,6 +57,17 @@ const lessons = {
   photo: [{ speech: '好呀，把本子放到摄像头下面吧。', board: [], photo: true }, { speech: '拍照这一段之后不该再有话。', board: [] }],
   look: [{ speech: '我看到了，第三题你写的是四十二。', board: [] }, { speech: '我们一起再算一遍好吗？', board: [], await: true }]
 };
+
+/** The lesson the stand-in model plays for what the child last said. */
+function lessonFor(said) {
+  if (/再见/.test(said)) return lessons.bye;
+  if (/孩子拍了照片/.test(said)) return lessons.look;
+  if (/帮我拍/.test(said)) return lessons.photo;
+  if (/所有图/.test(said)) return lessons.gallery;
+  if (/38/.test(said)) return lessons.add;
+  return lessons.other;
+}
+
 /** What the stand-in vision model "reads" on the photo. */
 const READING = '第3题：25 + 17 =，孩子写：42';
 /** A stand-in JPEG photo (base64), enough for the server's check. */
@@ -80,8 +91,7 @@ const model = http.createServer(async (req, res) => {
   }
   modelRequests.push(request);
   const said = request.messages.at(-1).content;
-  const lesson = /再见/.test(said) ? lessons.bye : /孩子拍了照片/.test(said) ? lessons.look : /帮我拍/.test(said) ? lessons.photo
-    : /所有图/.test(said) ? lessons.gallery : /38/.test(said) ? lessons.add : lessons.other;
+  const lesson = lessonFor(said);
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   for (const segment of lesson) {
     const line = `${JSON.stringify(segment)}\n`;
