@@ -12,8 +12,8 @@ android {
         applicationId = "cn.littlebear.tutor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.1.0-alpha.2"
+        versionCode = 5
+        versionName = "1.1.0-alpha.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // ARM only: ONNX Runtime (desk-photo page crop) would add about 15 MB more for the x86 emulator builds.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }

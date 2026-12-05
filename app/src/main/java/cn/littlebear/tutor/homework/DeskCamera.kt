@@ -204,20 +204,25 @@ private class DeskCameraSession(private val context: Context, private val camera
     val size: Size?
     /** The still photo's size: the camera's biggest, independent of the preview. */
     private val photoSize: Size?
+    /** The picture as it lands in the view: Camera2 turns a preview buffer by the sensor's orientation (0° for a USB
+     * camera; often 90° for a tablet's own camera), so a sideways sensor's picture is the buffer turned. */
+    private val shown: Size?
 
     init {
         val map = try { manager.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) } catch (e: Exception) { note("characteristics failed: $e"); null }
         photoSize = DeskCameras.photoSize(map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
         size = DeskCameras.previewSize(map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty(), photoSize)
-        note("session id=$cameraId preview=$size photo=$photoSize")
+        val sensor = try { manager.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_ORIENTATION) } catch (_: Exception) { null } ?: 0
+        shown = size?.let { if (sensor % 180 != 0) Size(it.height, it.width) else it }
+        note("session id=$cameraId preview=$size photo=$photoSize sensor=$sensor")
     }
 
     private fun note(line: String) = deskLog("camera $cameraId: $line")
 
     private fun post(status: DeskStatus) = main.post { if (!closed) onStatus(status) }
 
-    override fun attach(view: TextureView) { view.surfaceTexture?.let(::open); fit(view, size) }
-    override fun layout(view: TextureView) = fit(view, size)
+    override fun attach(view: TextureView) { view.surfaceTexture?.let(::open); fit(view, shown) }
+    override fun layout(view: TextureView) = fit(view, shown)
 
     fun open(texture: SurfaceTexture) = handler.post {
         val size = size ?: run { note("no preview size"); post(DeskStatus.FAILED); return@post }
@@ -303,6 +308,40 @@ private class DeskCameraSession(private val context: Context, private val camera
  * so the tablet can stay on its stand. [onPhoto] gets the JPEG and the clockwise turn that makes it upright.
  */
 @Composable fun DeskCameraPanel(desk: DeskCameraAvailability, buttonTitle: String, hint: String, modifier: Modifier = Modifier, onPhoto: (ByteArray, Int) -> Unit) {
+    CameraFeed(desk, modifier, failedHint = "点这里再试一次；还不行就拔下来重新插一下，或者用下面的按钮从相册选。", onPhoto = onPhoto) { camera ->
+        Column(Modifier.fillMaxSize().padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                CameraLabel("外接摄像头")
+                Spacer(Modifier.weight(1f))
+                camera.turn?.let { TurnButton(it) }
+            }
+            Spacer(Modifier.weight(1f))
+            Text(hint, color = Color.White, fontSize = 15.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), CircleShape).padding(horizontal = 12.dp, vertical = 6.dp))
+            Spacer(Modifier.height(12.dp))
+            Box(Modifier.height(64.dp).background(if (camera.ready) Color.White else Color.White.copy(alpha = 0.6f), CircleShape)
+                .clickable(enabled = camera.ready, role = Role.Button, onClick = camera.shoot)
+                .padding(horizontal = 28.dp), contentAlignment = Alignment.Center) {
+                Text(if (camera.busy) "正在拍…" else "📷  $buttonTitle", color = Color.Black, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+/** What a [CameraFeed]'s overlay can do: take the photo, and turn the picture (a desk camera only). */
+internal class CameraControls(val running: Boolean, val busy: Boolean, val shoot: () -> Unit, val turn: (() -> Unit)?) {
+    val ready get() = running && !busy
+}
+
+/**
+ * A live camera picture with [overlay] on top: the USB desk camera ([desk] is [DeskCameraAvailability.Usb] or
+ * [DeskCameraAvailability.Ready]), or with [builtIn] the tablet's own camera [desk] names, turned upright for the
+ * screen. Asks for the permissions it needs, lets go of the camera while the app is in the background, and takes the
+ * photo on a tap anywhere. [onPhoto] gets the JPEG and the clockwise turn that makes it upright.
+ */
+@Composable internal fun CameraFeed(desk: DeskCameraAvailability, modifier: Modifier = Modifier, builtIn: Boolean = false,
+                                    failedTitle: String = "外接摄像头暂时用不了", failedHint: String, onPhoto: (ByteArray, Int) -> Unit,
+                                    overlay: @Composable BoxScope.(CameraControls) -> Unit) {
     val context = LocalContext.current
     var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var asked by remember { mutableStateOf(false) }
@@ -336,7 +375,11 @@ private class DeskCameraSession(private val context: Context, private val camera
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    var rotation by remember { mutableIntStateOf(DeskCameras.rotation(context)) }
+    // The tablet's own camera follows the screen's rotation; a desk camera is turned by the child (↻), once.
+    val screen = rememberDisplayDegrees()
+    val own = remember(desk, builtIn, screen) { if (builtIn) (desk as? DeskCameraAvailability.Ready)?.let { BuiltInCameras.turns(context, it.cameraId, screen) } else null }
+    var deskRotation by remember { mutableIntStateOf(DeskCameras.rotation(context)) }
+    val rotation = own?.preview ?: deskRotation
     var status by remember(desk) { mutableStateOf(DeskStatus.STARTING) }
     var busy by remember { mutableStateOf(false) }
     var shots by remember { mutableIntStateOf(0) }
@@ -344,11 +387,11 @@ private class DeskCameraSession(private val context: Context, private val camera
     LaunchedEffect(shots) { if (shots > 0) { flash.snapTo(0.75f); flash.animateTo(0f, tween(350)) } }
     var camera by remember { mutableStateOf<DeskSession?>(null) }
 
-    fun shoot() {
-        val session = camera ?: return
-        if (status != DeskStatus.RUNNING || busy) return
+    val shoot: () -> Unit = shoot@{
+        val session = camera ?: return@shoot
+        if (status != DeskStatus.RUNNING || busy) return@shoot
         busy = true; shots++
-        val turn = rotation
+        val turn = own?.photo ?: deskRotation
         session.capture { bytes -> busy = false; if (bytes != null) onPhoto(bytes, turn) }
     }
 
@@ -359,7 +402,7 @@ private class DeskCameraSession(private val context: Context, private val camera
                 Note("要允许小熊伴学使用这个 USB 摄像头", if (usbAsked) "刚才没有允许。点这里再问一次。" else "在弹出的窗口里点「确定」。勾上「默认」以后，再插上就不用问了。")
             }
             status == DeskStatus.FAILED -> Box(Modifier.fillMaxSize().clickable { status = DeskStatus.STARTING }) {
-                Note("外接摄像头暂时用不了", "点这里再试一次；还不行就拔下来重新插一下，或者用下面的按钮从相册选。")
+                Note(failedTitle, failedHint)
             }
             !started -> {}
             else -> key(desk) {
@@ -381,32 +424,69 @@ private class DeskCameraSession(private val context: Context, private val camera
                 }, update = { view -> view.tag = rotation; session.layout(view) }, modifier = Modifier.fillMaxSize())
                 // Taps go to this layer: the TextureView underneath does not handle touches.
                 Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = flash.value))
-                    .semantics { contentDescription = "外接摄像头画面，点一下拍照" }
-                    .clickable(role = Role.Button, onClick = ::shoot))
-                Column(Modifier.fillMaxSize().padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("外接摄像头", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold,
-                            modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), CircleShape).padding(horizontal = 12.dp, vertical = 6.dp))
-                        Spacer(Modifier.weight(1f))
-                        Box(Modifier.size(56.dp).background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                            .semantics { contentDescription = "画面转一下" }
-                            .clickable(role = Role.Button) { rotation = DeskCameras.turn(context) }, contentAlignment = Alignment.Center) {
-                            Text("↻", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Text(hint, color = Color.White, fontSize = 15.sp, textAlign = TextAlign.Center,
-                        modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), CircleShape).padding(horizontal = 12.dp, vertical = 6.dp))
-                    Spacer(Modifier.height(12.dp))
-                    Box(Modifier.height(64.dp).background(if (status == DeskStatus.RUNNING && !busy) Color.White else Color.White.copy(alpha = 0.6f), CircleShape)
-                        .clickable(enabled = status == DeskStatus.RUNNING && !busy, role = Role.Button, onClick = ::shoot)
-                        .padding(horizontal = 28.dp), contentAlignment = Alignment.Center) {
-                        Text(if (busy) "正在拍…" else "📷  $buttonTitle", color = Color.Black, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
+                    .semantics { contentDescription = "摄像头画面，点一下拍照" }
+                    .clickable(role = Role.Button, onClick = shoot))
+                overlay(CameraControls(status == DeskStatus.RUNNING, busy, shoot, if (own == null) ({ deskRotation = DeskCameras.turn(context) }) else null))
             }
         }
     }
+}
+
+@Composable internal fun CameraLabel(text: String) {
+    Text(text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+        modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), CircleShape).padding(horizontal = 12.dp, vertical = 6.dp))
+}
+
+@Composable internal fun TurnButton(turn: () -> Unit) {
+    Box(Modifier.size(56.dp).background(Color.Black.copy(alpha = 0.5f), CircleShape)
+        .semantics { contentDescription = "画面转一下" }
+        .clickable(role = Role.Button, onClick = turn), contentAlignment = Alignment.Center) {
+        Text("↻", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+/** The screen's rotation in degrees, kept current: 90° to 270° changes no configuration, so a display listener. */
+@Composable fun rememberDisplayDegrees(): Int {
+    val context = LocalContext.current
+    var degrees by remember { mutableIntStateOf(BuiltInCameras.displayDegrees(context)) }
+    DisposableEffect(Unit) {
+        val displays = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val listener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayChanged(displayId: Int) { degrees = BuiltInCameras.displayDegrees(context) }
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+        }
+        displays?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        onDispose { displays?.unregisterDisplayListener(listener) }
+    }
+    return degrees
+}
+
+/**
+ * The tablet's own back camera. Camera2 already turns its picture upright for the screen's natural orientation (in
+ * a TextureView the buffer arrives turned by the sensor's orientation); what is left is the screen's own rotation.
+ */
+object BuiltInCameras {
+    /** Clockwise turns, in degrees: [preview] for the live picture, [photo] for the JPEG (which carries no rotation). */
+    class Turns(val preview: Int, val photo: Int)
+
+    fun backCameraId(context: Context): String? = try {
+        val manager = context.getSystemService(CameraManager::class.java)
+        manager?.cameraIdList?.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_BACK }
+    } catch (_: Exception) { null }
+
+    @Suppress("DEPRECATION") // Context.display needs API 30
+    fun displayDegrees(context: Context): Int =
+        (context.getSystemService(android.view.WindowManager::class.java)?.defaultDisplay?.rotation ?: Surface.ROTATION_0) * 90
+
+    fun turns(context: Context, cameraId: String, displayDegrees: Int): Turns {
+        val sensor = try { context.getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_ORIENTATION) } catch (_: Exception) { null } ?: 0
+        return turns(sensor, displayDegrees)
+    }
+
+    fun turns(sensorDegrees: Int, displayDegrees: Int) = Turns(
+        preview = DeskCameras.normalized(360 - displayDegrees),
+        photo = DeskCameras.normalized(sensorDegrees - displayDegrees + 360))
 }
 
 /** Fits the preview in the view, turned by the rotation kept in the view's tag (set on every recomposition). */

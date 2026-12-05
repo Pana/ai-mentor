@@ -47,8 +47,11 @@ function uuid() {
 /**
  * Inside the Android app the page runs in a WebView that already has this device's credential and knows which
  * child is using it: `window.LittleBearHost` hands them over (no pairing, no picking) and closes the screen at the end.
+ * It also takes the photos the teacher asks for with the tablet's camera (`canPhoto`, `takePhoto`, see below).
  */
 const host = (() => { try { return window.LittleBearHost?.token?.() ? window.LittleBearHost : null; } catch { return null; } })();
+/** An app build that can take photos for the teacher (older builds have no `canPhoto`). */
+const hostCanPhoto = () => { try { return Boolean(host?.canPhoto?.()); } catch { return false; } };
 let token = host ? host.token() : store.get('token'), role = '', children = [], child = null;
 const steps = ['loading', 'pair', 'add-child', 'pick', 'start'];
 
@@ -143,10 +146,12 @@ let typing = false, wakeLock = null;
 const statusText = state => ({
   idle: '', connecting: '正在叫小熊老师…',
   listening: state.muted ? '麦克风关着，可以打字' : state.voiceInput ? '我在听，说吧' : '打字和小熊说话吧',
-  hearing: '听着呢…', thinking: '让我想一想…', speaking: '点我可以打断', ended: '下次见', failed: state.failure
+  hearing: '听着呢…', thinking: state.looking ? '小熊在看照片…' : '让我想一想…', speaking: '点我可以打断',
+  camera: '放好就会自动拍', ended: '下次见', failed: state.failure
 }[state.phase] ?? '');
 
 function render(state) {
+  if (state.phase !== 'camera') closeCamera();
   $('orb').dataset.phase = state.phase;
   $('status').textContent = statusText(state);
   $('status').dataset.tone = state.phase;
@@ -175,6 +180,37 @@ session.onEnded = () => setTimeout(() => {
   board.clear(); show('start');
 }, 1500);
 
+// The teacher asked to see the child's paper: the app shows its camera over the page, counts down and takes the
+// photo, then calls `window.littleBearPhoto.taken(request)` (and the page fetches the JPEG with `host.photo()`, once)
+// or `.cancelled(request, notice)`. An answer to any request but the open one is dropped.
+let cameraOpen = false, cameraRequest = 0;
+session.onPhotoRequest = () => {
+  cameraRequest += 1;
+  cameraOpen = true; // before asking: the app may answer at once
+  try { host.takePhoto(session.state.caption, String(cameraRequest)); }
+  catch { cameraOpen = false; session.cancelPhoto('相机打不开，可以把题念给小熊听。'); }
+};
+const current = request => cameraOpen && request === String(cameraRequest);
+function closeCamera() {
+  if (!cameraOpen) return;
+  cameraOpen = false;
+  try { host.closeCamera(); } catch { /* already closed */ }
+}
+window.littleBearPhoto = {
+  taken(request) {
+    if (!current(request)) return;
+    cameraOpen = false;
+    let image = '';
+    try { image = host.photo() ?? ''; } catch { /* nothing to read */ }
+    if (!session.sendPhoto(image)) session.cancelPhoto('这张照片没拍好，再说一次“帮我拍一下”吧。');
+  },
+  cancelled(request, notice) {
+    if (!current(request)) return;
+    cameraOpen = false;
+    session.cancelPhoto(notice || undefined);
+  }
+};
+
 async function keepAwake() {
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* not allowed right now */ }
 }
@@ -186,7 +222,7 @@ function start() {
   if (!token || !child) return boot();
   board.clear();
   $('overlay').hidden = true;
-  session.start({ token, childId: child.id }); // inside the tap: unlocks sound
+  session.start({ token, childId: child.id, canPhoto: hostCanPhoto() }); // inside the tap: unlocks sound
   keepAwake();
 }
 $('start').addEventListener('click', start);
