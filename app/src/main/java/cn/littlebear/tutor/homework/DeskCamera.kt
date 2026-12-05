@@ -61,7 +61,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 // lifting the tablet. Android only offers such a camera to apps when the tablet's system ships the external camera
 // HAL (Camera2 then lists it as LENS_FACING_EXTERNAL); many tablets do not. A USB video device that Camera2 does not
 // list is reported as [DeskCameraAvailability.Unsupported], so the screen can say so instead of silently ignoring it.
-// A UVC camera that streams over bulk is driven by the app itself instead (UsbCamera.kt): no HAL needed, full 4K.
+// A UVC camera the app can open over USB is driven by the app itself instead (UsbCamera.kt, through libuvc): no HAL
+// needed, full 4K.
 
 sealed interface DeskCameraAvailability {
     data object None : DeskCameraAvailability

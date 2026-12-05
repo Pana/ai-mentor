@@ -24,6 +24,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // libusb + libuvc for the USB desk camera (src/main/cpp).
+    ndkVersion = "29.0.14206865"
+    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.31.6" } }
     // Native libraries compressed in the APK (installed by unpacking): ONNX Runtime is 31 MB stored as is, about 12 MB
     // compressed, and the APK is downloaded by hand for updates.
     packaging { jniLibs { useLegacyPackaging = true } }

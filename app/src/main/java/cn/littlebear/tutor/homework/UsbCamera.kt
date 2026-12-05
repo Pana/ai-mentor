@@ -29,11 +29,25 @@ import java.util.concurrent.locks.ReentrantLock
 
 // ---------- USB desk camera, driven by the app itself ----------
 //
+// Through libuvc (NativeUvc, app/src/main/cpp) where its native library loads; the built-in Kotlin reader below is the
+// fallback, for bulk cameras.
+
+/** libuvc on libusb, built from upstream sources (app/src/main/cpp). Frames arrive on libuvc's own thread. */
+internal object NativeUvc {
+    val available: Boolean by lazy { runCatching { System.loadLibrary("deskuvc"); true }.getOrElse { false } }
+
+    interface Sink { fun onFrame(jpeg: ByteArray) }
+
+    @JvmStatic external fun start(fd: Int, width: Int, height: Int, fps: Int, sink: Sink, error: IntArray): Long
+    @JvmStatic external fun stop(handle: Long)
+    @JvmStatic external fun errorName(code: Int): String
+}
+//
 // Some tablets' camera systems can't use a plugged-in UVC camera: the Xiaomi Pad 9 Pro's hides it from apps, and its
 // external camera HAL then rejects the Hikvision camera's stream (the camera asks for a bigger frame buffer than the
-// HAL allows). The libuvc-based libraries (UVCAndroid and its relatives) read the camera but assemble its frames
-// wrongly: they take every bulk transfer for a whole payload, while this camera's payloads span many transfers.
-// So the app talks UVC itself through UsbManager: it reads the camera's descriptors, negotiates an MJPEG mode
+// HAL allows). UVCAndroid (libuvc in the saki4510t fork, with an old libusb) gave only garbled frames from this
+// camera; the cause was not pinned down. So the app talks UVC itself through UsbManager: it reads the camera's
+// descriptors, negotiates an MJPEG mode
 // (probe/commit), and joins payloads the way the UVC spec and Linux's uvcvideo do — a header only at a payload's
 // start, the payload ending at a short transfer. Android's Java USB API has no isochronous transfers, so this covers
 // cameras that stream over a bulk endpoint, which the Hikvision does. It also gets the camera's full 4K.
@@ -203,15 +217,19 @@ object UsbCameras {
     fun bulkIn(intf: UsbInterface): UsbEndpoint? = (0 until intf.endpointCount).map(intf::getEndpoint)
         .firstOrNull { it.type == UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction == UsbConstants.USB_DIR_IN }
 
-    fun streaming(device: UsbDevice): UsbInterface? = interfaces(device)
-        .firstOrNull { it.interfaceClass == Uvc.CLASS_VIDEO && it.interfaceSubclass == Uvc.SUBCLASS_STREAMING && bulkIn(it) != null }
+    private fun isStreaming(i: UsbInterface) = i.interfaceClass == Uvc.CLASS_VIDEO && i.interfaceSubclass == Uvc.SUBCLASS_STREAMING
+
+    /** The camera's video streaming interface: the one with a bulk endpoint if any, else the first (isochronous). */
+    fun streaming(device: UsbDevice): UsbInterface? = interfaces(device).filter(::isStreaming).let { all -> all.firstOrNull { bulkIn(it) != null } ?: all.firstOrNull() }
 
     fun control(device: UsbDevice): UsbInterface? = interfaces(device)
         .firstOrNull { it.interfaceClass == Uvc.CLASS_VIDEO && it.interfaceSubclass == Uvc.SUBCLASS_CONTROL }
 
-    /** A plugged-in UVC camera that streams over bulk, which the app can drive itself. Needs no USB permission. */
+    /** A plugged-in UVC camera the app can drive itself: any, with libuvc; bulk only without it. Needs no USB permission. */
     fun find(context: Context): UsbDevice? = try {
-        context.getSystemService(UsbManager::class.java)?.deviceList?.values?.firstOrNull { streaming(it) != null }
+        context.getSystemService(UsbManager::class.java)?.deviceList?.values?.firstOrNull { d ->
+            streaming(d)?.let { bulkIn(it) != null || NativeUvc.available } == true
+        }
     } catch (_: Exception) { null }
 
     fun device(context: Context, name: String): UsbDevice? = try {
@@ -322,38 +340,79 @@ internal class UsbDeskCameraSession(private val context: Context, private val de
 
     private fun fail(why: String) { note("failed: $why"); post(DeskStatus.FAILED); running = false }
 
+    @Volatile private var lastFrame = 0L
+    private var firstAt = 0L
+    private var total = 0
+    private var frames = 0
+    private var bytes = 0L
+    private var since = 0L
+
+    private val sink = object : NativeUvc.Sink {
+        override fun onFrame(jpeg: ByteArray) { if (running) deliver(jpeg, "libuvc") }
+    }
+
     private fun read() {
         // A previous session on the same camera may still be letting go of it (its read times out within a second).
         if (!deviceLock.tryLock(3, TimeUnit.SECONDS)) return fail("camera still busy")
         var connection: UsbDeviceConnection? = null
-        var vs: UsbInterface? = null
-        var vc: UsbInterface? = null
-        var endpoint: UsbEndpoint? = null
-        val requests = mutableListOf<UsbRequest>()
         try {
-            vs = UsbCameras.streaming(device) ?: return fail("no bulk streaming interface")
-            vc = UsbCameras.control(device)
-            endpoint = UsbCameras.bulkIn(vs) ?: return fail("no bulk endpoint")
+            val vs = UsbCameras.streaming(device) ?: return fail("no streaming interface")
             val c = usb?.openDevice(device) ?: return fail("openDevice returned null (permission?)")
             connection = c
+            val raw = c.rawDescriptors ?: return fail("no raw descriptors")
+            val frame = Uvc.choose(Uvc.parse(raw, vs.id).mjpeg) ?: return fail("camera offers no MJPEG mode")
+            mode = frame
+            lastFrame = SystemClock.elapsedRealtime()
+            if (NativeUvc.available && streamWithLibuvc(c, frame)) return
+            streamBulk(c, vs, raw, frame)
+        } catch (e: Exception) {
+            fail("read threw $e")
+        } finally {
+            connection?.let { runCatching { it.close() } }
+            deviceLock.unlock()
+        }
+    }
+
+    /** Streams through libuvc until the session closes; false when libuvc couldn't start (the caller falls back). */
+    private fun streamWithLibuvc(c: UsbDeviceConnection, frame: UvcFrame): Boolean {
+        val error = IntArray(2)
+        val fps = if (frame.fastestInterval > 0) 10_000_000 / frame.fastestInterval else 30
+        val handle = NativeUvc.start(c.fileDescriptor, frame.width, frame.height, fps, sink, error)
+        if (handle == 0L) {
+            note("libuvc failed at step ${error[1]}: ${NativeUvc.errorName(error[0])} (${error[0]}); using the built-in reader")
+            return false
+        }
+        try {
+            while (running) {
+                Thread.sleep(200)
+                if (SystemClock.elapsedRealtime() - lastFrame > 4000) { fail(if (total == 0) "libuvc: no frames in 4 s" else "frames stopped (unplugged?)"); break }
+            }
+        } finally {
+            NativeUvc.stop(handle)
+        }
+        return true
+    }
+
+    /** The built-in reader: bulk cameras only (Android's Java USB API has no isochronous transfers). */
+    private fun streamBulk(c: UsbDeviceConnection, vs: UsbInterface, raw: ByteArray, frame: UvcFrame) {
+        val endpoint = UsbCameras.bulkIn(vs) ?: return fail("isochronous camera, and libuvc is not available")
+        val vc = UsbCameras.control(device)
+        val requests = mutableListOf<UsbRequest>()
+        try {
             // force = true detaches the system's uvcvideo driver, which holds the camera for the camera HAL.
             vc?.let { c.claimInterface(it, true) }
             if (!c.claimInterface(vs, true)) return fail("claimInterface(streaming) refused")
             c.setInterface(vs) // alternate setting 0: resets the camera's streaming state and the host's data toggles
-            val raw = c.rawDescriptors ?: return fail("no raw descriptors")
-            val d = Uvc.parse(raw, vs.id)
-            val frame = Uvc.choose(d.mjpeg) ?: return fail("camera offers no MJPEG mode")
-            mode = frame
-            val length = Uvc.probeLength(d.bcdUvc)
+            val length = Uvc.probeLength(Uvc.parse(raw, vs.id).bcdUvc)
             if (Uvc.setCur(c, Uvc.VS_PROBE, vs.id, Uvc.probe(length, frame, frame.fastestInterval)) < 0) return fail("probe SET_CUR failed")
             val agreed = ByteArray(length)
             val got = Uvc.getCur(c, Uvc.VS_PROBE, vs.id, agreed)
             if (got < 26) return fail("probe GET_CUR returned $got")
             if (Uvc.setCur(c, Uvc.VS_COMMIT, vs.id, agreed, got) < 0) return fail("commit SET_CUR failed")
             val maxPayload = Uvc.maxPayloadTransferSize(agreed)
-            // Several requests stay queued, so the camera always has somewhere to send the next packet: one synchronous
-            // read at a time left gaps that held it to 10 of its 15 fps at 4K. Each request takes one whole payload
-            // (a payload ends with a short packet or at maxPayload), so the assembler sees payload boundaries.
+            // Several requests stay queued, so the camera always has somewhere to send the next packet. Each request
+            // takes one whole payload (a payload ends with a short packet or at maxPayload), so the assembler sees
+            // payload boundaries.
             val size = (if (maxPayload in 1..(1 shl 20)) maxPayload else 64 shl 10).let { if (Build.VERSION.SDK_INT < 28) minOf(it, 16384) else it }
             val assembler = UvcFrameAssembler(maxPayload)
             repeat(QUEUED) {
@@ -363,9 +422,6 @@ internal class UsbDeskCameraSession(private val context: Context, private val de
                 requests += request
                 if (!request.queue(buffer)) return fail("UsbRequest.queue failed")
             }
-            var lastFrame = SystemClock.elapsedRealtime()
-            var firstAt = 0L
-            var frames = 0; var total = 0; var bytes = 0L; var since = lastFrame
             while (running) {
                 val done = try { c.requestWait(1000) } catch (_: TimeoutException) {
                     if (SystemClock.elapsedRealtime() - lastFrame > 4000) return fail(if (total == 0) "no frames in 4 s" else "frames stopped (unplugged?)")
@@ -373,41 +429,39 @@ internal class UsbDeskCameraSession(private val context: Context, private val de
                 }
                 if (done == null) { if (running) return fail("request failed (unplugged?)") else break }
                 val buffer = done.clientData as ByteBuffer
-                val n = buffer.position()
-                val jpeg = assembler.transfer(buffer.array(), n, size)
+                val jpeg = assembler.transfer(buffer.array(), buffer.position(), size)
                 buffer.clear()
                 if (running && !done.queue(buffer)) return fail("frames stopped (unplugged?)")
-                jpeg ?: continue
-                val now = SystemClock.elapsedRealtime()
-                lastFrame = now; frames++; total++; bytes += jpeg.size
-                if (total == 1) {
-                    firstAt = now
-                    note("streaming $frame, first frame ${jpeg.size} bytes")
-                    post(DeskStatus.RUNNING)
-                }
-                if (now - since >= 30_000) {
-                    note("%.1f fps, %d KB/frame".format(frames * 1000.0 / (now - since), bytes / frames / 1024))
-                    frames = 0; bytes = 0; since = now
-                }
-                val take = if (now - firstAt < SETTLE_MS) null else synchronized(captureLock) { pending.also { pending = null } }
-                if (take != null) main.post { take(jpeg) }
-                newest.set(jpeg)
-                synchronized(paintSignal) { paintSignal.notifyAll() }
+                jpeg?.let { deliver(it, "built-in reader") }
             }
-        } catch (e: Exception) {
-            fail("read threw $e")
         } finally {
             requests.forEach { runCatching { it.cancel() } }
-            connection?.let { c ->
-                // Tells a bulk camera to stop sending: CLEAR_FEATURE(ENDPOINT_HALT) on the streaming endpoint (UVC 1.1 §2.4.3).
-                endpoint?.let { runCatching { c.controlTransfer(UsbConstants.USB_DIR_OUT or 0x02, 0x01, 0, it.address, null, 0, 500) } }
-                vs?.let { runCatching { c.setInterface(it); c.releaseInterface(it) } }
-                vc?.let { runCatching { c.releaseInterface(it) } }
-                runCatching { c.close() }
-            }
+            // Tells a bulk camera to stop sending: CLEAR_FEATURE(ENDPOINT_HALT) on the streaming endpoint (UVC 1.1 §2.4.3).
+            runCatching { c.controlTransfer(UsbConstants.USB_DIR_OUT or 0x02, 0x01, 0, endpoint.address, null, 0, 500) }
+            runCatching { c.setInterface(vs); c.releaseInterface(vs) }
+            vc?.let { runCatching { c.releaseInterface(it) } }
             requests.forEach { runCatching { it.close() } }
-            deviceLock.unlock()
         }
+    }
+
+    /** One whole JPEG frame from either reader: preview, photo, status. */
+    private fun deliver(jpeg: ByteArray, via: String) {
+        if (jpeg.size < 4 || jpeg[0] != 0xFF.toByte() || jpeg[1] != 0xD8.toByte()) return
+        val now = SystemClock.elapsedRealtime()
+        lastFrame = now; frames++; total++; bytes += jpeg.size
+        if (total == 1) {
+            firstAt = now; since = now
+            note("streaming $mode via $via, first frame ${jpeg.size} bytes")
+            post(DeskStatus.RUNNING)
+        }
+        if (now - since >= 30_000) {
+            note("%.1f fps, %d KB/frame".format(frames * 1000.0 / (now - since), bytes / frames / 1024))
+            frames = 0; bytes = 0; since = now
+        }
+        val take = if (now - firstAt < SETTLE_MS) null else synchronized(captureLock) { pending.also { pending = null } }
+        if (take != null) main.post { take(jpeg) }
+        newest.set(jpeg)
+        synchronized(paintSignal) { paintSignal.notifyAll() }
     }
 
     private fun paint() {
