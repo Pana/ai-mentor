@@ -180,13 +180,29 @@ session.onEnded = () => setTimeout(() => {
   board.clear(); show('start');
 }, 1500);
 
-// The teacher asked to see the child's paper: the app shows its camera over the page, counts down and takes the
-// photo, then calls `window.littleBearPhoto.taken(request)` (and the page fetches the JPEG with `host.photo()`, once)
-// or `.cancelled(request, notice)`. An answer to any request but the open one is dropped.
+// The teacher asked to see the child's paper: the app shows its camera over the whiteboard, counts down and takes
+// the photo, then calls `window.littleBearPhoto.taken(request)` (and the page fetches the JPEG with `host.photo()`,
+// once) or `.cancelled(request, notice)`. An answer to any request but the open one is dropped.
 let cameraOpen = false, cameraRequest = 0;
+/**
+ * Tells the app where the whiteboard is, as fractions of the page, so the camera covers only it and the bear and
+ * what it said stay in sight. Again whenever the layout changes while the camera is up. Older app builds have no
+ * `cameraArea` and cover the whole page.
+ */
+function sendCameraArea() {
+  if (!cameraOpen || !innerWidth || !innerHeight) return;
+  const area = $('board').getBoundingClientRect();
+  try { host.cameraArea?.(area.left / innerWidth, area.top / innerHeight, area.width / innerWidth, area.height / innerHeight); }
+  catch { /* the app covers the whole page instead */ }
+}
+if (host) {
+  new ResizeObserver(sendCameraArea).observe($('board'));
+  addEventListener('resize', sendCameraArea);
+}
 session.onPhotoRequest = () => {
   cameraRequest += 1;
   cameraOpen = true; // before asking: the app may answer at once
+  sendCameraArea();
   try { host.takePhoto(session.state.caption, String(cameraRequest)); }
   catch { cameraOpen = false; session.cancelPhoto('相机打不开，可以把题念给小熊听。'); }
 };
