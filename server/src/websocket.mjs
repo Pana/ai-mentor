@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 
 // Small RFC 6455 server used by the gateway so the project does not need a
 // native module or a second public port. It supports text, binary, ping/pong
-// and close frames needed by the voice session.
+// and close frames needed by the voice session, and messages split over several
+// frames (Chromium, and so Android's WebView, sends anything over ~128 KB that way,
+// such as a photo for the voice teacher).
+
+/** The most one message may hold, all its frames together. */
+const MAX_MESSAGE = 4_000_000;
 export function acceptWebSocket(req, socket, head, onMessage, onClose, { protocol } = {}) {
   const key = req.headers['sec-websocket-key'];
   if (!key || req.headers.upgrade?.toLowerCase() !== 'websocket') {
@@ -20,6 +25,8 @@ export function acceptWebSocket(req, socket, head, onMessage, onClose, { protoco
 
 class WebSocketConnection {
   #socket; #buffer = Buffer.alloc(0); #onMessage; #onClose; #closed = false;
+  /** The frames so far of a message that isn't finished, and its opcode (text or binary). */
+  #parts = []; #partsLength = 0; #partsOpcode = 0;
   constructor(socket, onMessage, onClose) {
     this.#socket = socket; this.#onMessage = onMessage; this.#onClose = onClose;
     socket.on('data', data => this.receive(data));
@@ -36,7 +43,8 @@ class WebSocketConnection {
       let length = second & 0x7f, offset = 2;
       if (length === 126) { if (this.#buffer.length < 4) return; length = this.#buffer.readUInt16BE(2); offset = 4; }
       else if (length === 127) { if (this.#buffer.length < 10) return; if (this.#buffer.readUInt32BE(2) !== 0) return this.close(true, 1009, 'message too large'); length = this.#buffer.readUInt32BE(6); offset = 10; }
-      if (!masked || !fin || length > 4_000_000) return this.close(true, 1002, 'invalid frame');
+      if (!masked || length > MAX_MESSAGE) return this.close(true, 1002, 'invalid frame');
+      if (opcode >= 0x8 && (!fin || length > 125)) return this.close(true, 1002, 'invalid frame'); // control frames are whole
       if (this.#buffer.length < offset + 4 + length) return;
       const mask = this.#buffer.subarray(offset, offset + 4); offset += 4;
       const payload = Buffer.from(this.#buffer.subarray(offset, offset + length));
@@ -45,9 +53,19 @@ class WebSocketConnection {
       if (opcode === 0x8) return this.close(true, 1000, '');
       if (opcode === 0x9) { this.#writeFrame(0xA, payload); continue; }
       if (opcode === 0xA) continue;
-      if (opcode === 0x1) this.#onMessage(payload.toString('utf8'), false, this);
-      else if (opcode === 0x2) this.#onMessage(payload, true, this);
-      else return this.close(true, 1003, 'unsupported frame');
+      if (opcode !== 0x0 && opcode !== 0x1 && opcode !== 0x2) return this.close(true, 1003, 'unsupported frame');
+      // A data frame either starts a message (text/binary) or continues the one that is open (0x0).
+      if ((opcode === 0x0) !== (this.#partsOpcode !== 0)) return this.close(true, 1002, 'invalid frame');
+      if (opcode !== 0x0) this.#partsOpcode = opcode;
+      this.#partsLength += payload.length;
+      if (this.#partsLength > MAX_MESSAGE) return this.close(true, 1009, 'message too large');
+      this.#parts.push(payload);
+      if (!fin) continue;
+      const message = this.#parts.length === 1 ? this.#parts[0] : Buffer.concat(this.#parts);
+      const binary = this.#partsOpcode === 0x2;
+      this.#parts = []; this.#partsLength = 0; this.#partsOpcode = 0;
+      if (binary) this.#onMessage(message, true, this);
+      else this.#onMessage(message.toString('utf8'), false, this);
     }
   }
   sendJSON(value) { this.#writeFrame(0x1, Buffer.from(JSON.stringify(value))); }
