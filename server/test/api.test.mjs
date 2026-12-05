@@ -356,6 +356,55 @@ test('reward sessions follow the window, pending homework, daily cap and balance
   assert.equal(summary.usedToday, 8);
 });
 
+test('parents add or take away reward time by hand; it does not count toward the daily cap', async t => {
+  const { call, clock, parent, child, childId, balance } = await setup(t);
+  const adjust = (minutes, fields = {}) => call('POST', '/v1/rewards/adjustments', { token: parent, body: { id: randomUUID(), childId, minutes, ...fields } });
+  assert.equal((await call('POST', '/v1/rewards/adjustments', { token: child, body: { id: randomUUID(), childId, minutes: -5 } })).status, 403, 'children cannot');
+  assert.equal((await adjust(0)).status, 400);
+  assert.equal((await adjust(-241)).status, 400);
+  assert.equal((await adjust(-5, { note: 'x'.repeat(51) })).status, 400);
+  assert.equal((await adjust(5, { countsAsUsed: true })).status, 400, 'only taking time away can count as used');
+  assert.equal((await adjust(-5, { countsAsUsed: 'yes' })).status, 400);
+  assert.equal((await adjust(5, { childId: randomUUID() })).status, 404);
+  const id = randomUUID();
+  const added = await call('POST', '/v1/rewards/adjustments', { token: parent, body: { id, childId, minutes: 20, note: '帮忙做家务' } });
+  assert.equal(added.status, 200);
+  assert.equal(added.body.balance, 20);
+  assert.equal((await call('POST', '/v1/rewards/adjustments', { token: parent, body: { id, childId, minutes: 20 } })).body.balance, 20, 'retry is idempotent');
+  const taken = await adjust(-15, { note: '  看动画超时  ' });
+  assert.equal(taken.body.balance, 5);
+  assert.equal(taken.body.usedToday, 0, 'taken-away time is not time used');
+  const entry = (await balance()).entries[0];
+  assert.deepEqual([entry.reason, entry.minutes, entry.note], ['ADJUST', -15, '看动画超时']);
+  // Taking away more than the balance leaves it negative, and then the child cannot start a session.
+  assert.equal((await adjust(-10)).body.balance, -5);
+  clock.ms = beijing('2026-11-09', '19:10');
+  assert.equal((await call('POST', '/v1/rewards/sessions', { token: child, body: { id: randomUUID(), childId, minutes: 1 } })).body.error, 'insufficient_balance');
+  assert.equal((await adjust(10)).body.balance, 5);
+  assert.equal((await call('POST', '/v1/rewards/sessions', { token: child, body: { id: randomUUID(), childId, minutes: 5 } })).status, 200);
+  assert.equal((await balance()).usedToday, 5);
+});
+
+test('a parent can record taken-away time as time the child used, which counts toward the daily cap', async t => {
+  const { call, clock, parent, child, childId, balance } = await setup(t);
+  await call('PUT', '/v1/reward-rules', { token: parent, body: { finishTime: '19:30', onTime: 5, gradeExcellent: 5, gradeGood: 3,
+    gradeFair: 1, checkin: 3, streak7: 10, dailyCap: 30, windowStart: '19:00', windowEnd: '20:30', requireAllSubmitted: false } });
+  const adjust = (minutes, fields = {}) => call('POST', '/v1/rewards/adjustments', { token: parent, body: { id: randomUUID(), childId, minutes, ...fields } });
+  await adjust(60);
+  const id = randomUUID();
+  const used = await call('POST', '/v1/rewards/adjustments', { token: parent, body: { id, childId, minutes: -20, note: '看电视', countsAsUsed: true } });
+  assert.deepEqual([used.body.balance, used.body.usedToday], [40, 20]);
+  assert.equal((await call('POST', '/v1/rewards/adjustments', { token: parent, body: { id, childId, minutes: -20, countsAsUsed: true } })).body.balance, 40, 'retry is idempotent');
+  const penalty = await adjust(-5, { countsAsUsed: false });
+  assert.deepEqual([penalty.body.balance, penalty.body.usedToday], [35, 20], 'a penalty is not time used');
+  const entries = (await balance()).entries;
+  assert.deepEqual(entries.slice(0, 2).map(e => [e.reason, e.minutes, e.note]), [['ADJUST', -5, ''], ['USED', -20, '看电视']]);
+  clock.ms = beijing('2026-11-09', '19:10');
+  const session = minutes => call('POST', '/v1/rewards/sessions', { token: child, body: { id: randomUUID(), childId, minutes } });
+  assert.equal((await session(15)).body.error, 'daily_cap', '20 recorded + 15 is over the 30-minute cap');
+  assert.equal((await session(10)).status, 200);
+});
+
 test('files: type checks, downloads, and deletion with their homework', async t => {
   const { call, child, parent, upload, addHomework, submit, dataDir } = await setup(t);
   const bad = await call('PUT', `/v1/files/${randomUUID()}`, { token: child, raw: Buffer.from('not a jpeg'), type: 'image/jpeg' });

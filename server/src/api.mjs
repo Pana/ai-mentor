@@ -788,13 +788,35 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       childId,
       balance: sum('SELECT COALESCE(SUM(minutes), 0) AS n FROM reward_ledger WHERE child_id = ?', childId),
       earnedToday: sum('SELECT COALESCE(SUM(minutes), 0) AS n FROM reward_ledger WHERE child_id = ? AND local_date = ? AND minutes > 0', childId, date),
-      usedToday: -sum('SELECT COALESCE(SUM(minutes), 0) AS n FROM reward_ledger WHERE child_id = ? AND local_date = ? AND minutes < 0', childId, date),
-      entries: q('SELECT * FROM reward_ledger WHERE child_id = ? ORDER BY created_at DESC LIMIT 50').all(childId)
-        .map(e => ({ id: e.id, minutes: e.minutes, reason: e.reason, refId: e.ref_id, date: e.local_date, createdAt: e.created_at }))
+      // Time the child played (SPEND) or a parent recorded as played (USED) counts toward the daily cap; a penalty (ADJUST) does not.
+      usedToday: -sum("SELECT COALESCE(SUM(minutes), 0) AS n FROM reward_ledger WHERE child_id = ? AND local_date = ? AND reason IN ('SPEND', 'USED')", childId, date),
+      entries: q('SELECT * FROM reward_ledger WHERE child_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 50').all(childId)
+        .map(e => ({ id: e.id, minutes: e.minutes, reason: e.reason, refId: e.ref_id, note: e.note, date: e.local_date, createdAt: e.created_at }))
     };
   }
 
   route('GET', '/v1/rewards', ANY, ({ familyId, query }) => rewardSummary(familyId, childIn(familyId, query.get('childId')).id));
+
+  // A parent adds (minutes > 0) or takes away (minutes < 0) reward time by hand, with an optional note the child sees.
+  // Taking time away is either a penalty (ADJUST) or, with `countsAsUsed`, time the child already used some other way,
+  // e.g. on the TV (USED): that counts toward today's "used" and the daily cap like a session would.
+  // Taking away more than the balance leaves it negative: what the child earns next pays that back first.
+  route('POST', '/v1/rewards/adjustments', PARENT, ({ familyId, body }) => transaction(db, () => {
+    const id = uuid(body.id);
+    const child = childIn(familyId, body.childId);
+    const minutes = integer(body.minutes, -240, 240);
+    if (!minutes) fail(400, 'invalid_input');
+    const countsAsUsed = body.countsAsUsed == null ? false : bool(body.countsAsUsed);
+    if (countsAsUsed && minutes > 0) fail(400, 'invalid_input');
+    const note = text(body.note, 50);
+    // A retry of the same request (same id) is not counted twice.
+    if (!q("SELECT 1 FROM reward_ledger WHERE reason IN ('ADJUST', 'USED') AND ref_id = ? AND family_id = ?").get(id, familyId)) {
+      q(`INSERT INTO reward_ledger (id, family_id, child_id, minutes, reason, ref_id, note, local_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(randomUUID(), familyId, child.id, minutes, countsAsUsed ? 'USED' : 'ADJUST', id, note, today(familyId).date, iso());
+      record(familyId, 'reward', child.id);
+    }
+    return rewardSummary(familyId, child.id);
+  }));
 
   route('POST', '/v1/rewards/sessions', ANY, ({ familyId, body }) => transaction(db, () => {
     const id = uuid(body.id);

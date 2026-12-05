@@ -227,7 +227,7 @@ struct TodayView: View {
             Button(action: showRewards) {
                 HStack(spacing: 12) {
                     Image(systemName: "play.rectangle").font(.title2).foregroundStyle(Color.honey)
-                    VStack(alignment: .leading) { Text("我的奖励时间").font(.caption).foregroundStyle(Color(hex: 0xD9D2C5)); Text("已攒 \(store.rewards[child.id]?.balance ?? 0) 分钟").font(.title3.bold()) }
+                    VStack(alignment: .leading) { Text("我的奖励时间").font(.caption).foregroundStyle(Color(hex: 0xD9D2C5)); Text(balanceText(store.rewards[child.id]?.balance ?? 0)).font(.title3.bold()) }
                     Spacer(); Image(systemName: "chevron.right")
                 }
                 .foregroundStyle(Color.thread).padding(.horizontal, 20).frame(minHeight: 64).felt(.ink, radius: 24, stitch: Color.thread.opacity(0.3))
@@ -931,9 +931,9 @@ struct RewardView: View {
         let summary = store.rewards[child.id]
         HStack(alignment: .top, spacing: 20) {
             VStack(alignment: .leading, spacing: 18) {
-                Text("已经攒了").font(.title3).foregroundStyle(Color(hex: 0xD9D2C5))
+                Text((summary?.balance ?? 0) < 0 ? "还欠着" : "已经攒了").font(.title3).foregroundStyle(Color(hex: 0xD9D2C5))
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("\(summary?.balance ?? 0)").font(.system(size: 88, weight: .black)).foregroundStyle(Color.honey)
+                    Text("\(abs(summary?.balance ?? 0))").font(.system(size: 88, weight: .black)).foregroundStyle(Color.honey)
                     Text("分钟").font(.title.bold())
                 }
                 Text("今天最多能用 \(store.rules.dailyCap) 分钟，已用 \(summary?.usedToday ?? 0) 分钟").foregroundStyle(Color(hex: 0xD9D2C5))
@@ -1050,3 +1050,6 @@ struct IPadSettings: View {
         }
     }
 }
+
+/// "已攒 12 分钟", or "欠 5 分钟" after a parent took away more than the child had.
+func balanceText(_ balance: Int) -> String { balance < 0 ? "欠 \(-balance) 分钟" : "已攒 \(balance) 分钟" }

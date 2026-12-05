@@ -93,6 +93,9 @@ const migrations = [`
     id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, subject TEXT NOT NULL, skill TEXT NOT NULL,
     point TEXT NOT NULL, question TEXT NOT NULL, given TEXT NOT NULL, correct INTEGER NOT NULL, created_at TEXT NOT NULL);
   CREATE INDEX practice_records_child ON practice_records (child_id, skill, created_at);
+`, `
+  -- Why a parent added or took away reward time by hand (reason ADJUST or USED); empty for the automatic entries.
+  ALTER TABLE reward_ledger ADD COLUMN note TEXT NOT NULL DEFAULT '';
 `];
 
 export function openDatabase(path) {
