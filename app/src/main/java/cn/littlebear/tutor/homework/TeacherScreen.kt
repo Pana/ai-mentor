@@ -48,6 +48,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
  * Like any browser, the WebView only opens the microphone on an HTTPS server: on a plain-HTTP dev server the
  * child types (the teacher still talks). It also needs MODIFY_AUDIO_SETTINGS in the manifest besides RECORD_AUDIO,
  * or it finds no input device.
+ *
+ * When the teacher asks to see the child's paper, the page calls `takePhoto()` and the app shows its own camera over
+ * the page ([TeacherCameraPanel]); the photo goes back through `window.littleBearPhoto` and `photo()`.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable fun TeacherScreen(child: RemoteChild, close: () -> Unit) {
@@ -61,7 +64,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
     LaunchedEffect(Unit) { if (!micGranted) permission.launch(Manifest.permission.RECORD_AUDIO) else micAsked = true }
     var webView by remember { mutableStateOf<WebView?>(null) }
     var unreachable by remember { mutableStateOf(false) }
-    BackHandler { close() }
+    /** What the teacher said when it asked for a photo, while the camera is up. */
+    var camera by remember { mutableStateOf<String?>(null) }
+    val main = remember { Handler(Looper.getMainLooper()) }
+    val host = remember(session.token, child.id) {
+        TeacherHost(session.token, child.id, TeacherPhotos.available(context),
+            onClose = { main.post(close) },
+            onTakePhoto = { caption -> main.post { camera = caption } },
+            onCloseCamera = { main.post { camera = null } })
+    }
+    fun tellPage(script: String) = webView?.evaluateJavascript("window.littleBearPhoto && window.littleBearPhoto.$script", null)
+    BackHandler { if (camera != null) { camera = null; tellPage("cancelled(null)") } else close() }
     if (unreachable) {
         Column(Modifier.fillMaxSize().background(Palette.paper).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterVertically)) {
@@ -74,6 +87,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
     }
     DisposableEffect(Unit) { onDispose { webView?.apply { stopLoading(); loadUrl("about:blank"); destroy() } } }
     if (!micAsked) { Box(Modifier.fillMaxSize().background(Palette.paper)); return } // the page asks for the mic once it loads
+    Box(Modifier.fillMaxSize()) {
     AndroidView(modifier = Modifier.fillMaxSize().background(Palette.paper), factory = { ctx ->
         WebView.setWebContentsDebuggingEnabled(cn.littlebear.tutor.BuildConfig.DEBUG) // chrome://inspect on debug builds only
         WebView(ctx).apply {
@@ -98,11 +112,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                     if (micGranted && sameOrigin(request.origin, origin) && audio in request.resources) request.grant(arrayOf(audio)) else request.deny()
                 }
             }
-            addJavascriptInterface(TeacherHost(session.token, child.id) { Handler(Looper.getMainLooper()).post(close) }, "LittleBearHost")
+            addJavascriptInterface(host, "LittleBearHost")
             loadUrl("${session.server.trimEnd('/')}/teacher/")
             webView = this
         }
     })
+    camera?.let { caption ->
+        TeacherCameraPanel(caption, Modifier.fillMaxSize(),
+            onPhoto = { image -> host.photo = image; camera = null; tellPage("taken()") },
+            onCancel = { notice -> camera = null; tellPage("cancelled(${notice?.let(org.json.JSONObject::quote) ?: "null"})") })
+    }
+    }
 }
 
 private fun sameOrigin(url: Uri?, origin: Uri) =
@@ -111,9 +131,20 @@ private fun sameOrigin(url: Uri?, origin: Uri) =
 
 private fun defaultPort(scheme: String?) = if (scheme == "https") 443 else 80
 
-/** What the web teacher may ask the app: this device's credential, the child, and to close the screen. */
-class TeacherHost(private val token: String, private val childId: String, private val onClose: () -> Unit) {
+/**
+ * What the web teacher may ask the app: this device's credential, the child, to close the screen, and to take the
+ * photo the teacher asked for. Called on the WebView's own background thread.
+ */
+class TeacherHost(private val token: String, private val childId: String, private val camera: Boolean, private val onClose: () -> Unit,
+                  private val onTakePhoto: (caption: String) -> Unit, private val onCloseCamera: () -> Unit) {
+    /** The photo just taken (base64 JPEG), until the page reads it. */
+    @Volatile var photo: String? = null
     @JavascriptInterface fun token(): String = token
     @JavascriptInterface fun childId(): String = childId
     @JavascriptInterface fun close() = onClose()
+    @JavascriptInterface fun canPhoto(): Boolean = camera
+    @JavascriptInterface fun takePhoto(caption: String?) { photo = null; onTakePhoto(caption.orEmpty().take(200)) }
+    @JavascriptInterface fun closeCamera() = onCloseCamera()
+    /** The photo, once: the page asks for it after `littleBearPhoto.taken()`. */
+    @JavascriptInterface fun photo(): String? = photo.also { photo = null }
 }

@@ -67,4 +67,6 @@ scripts/teacher-web.sh       # Chromium 端到端：假麦克风说一句话，�
 
 ## 在 Android App 里
 
-Android 孩子端顶栏的“小熊老师”用 WebView 打开这个页面（`app/…/homework/TeacherScreen.kt`）。App 通过 `window.LittleBearHost` 把设备凭证（`token()`）和当前孩子（`childId()`）交给页面，所以不用再配对、选孩子，家长设置按钮也隐藏。页面左上角有“结束”（和 iPad 原生的位置一样，替换掉小熊图标），开始前的页面上有“返回”，点了都调用 `close()` 回到 App；孩子道别后也一样。系统返回手势同样能退出。WebView 只能停留在家里服务器这一个网址上。调试版可以用 `chrome://inspect` 看页面。
+Android 孩子端顶栏的“小熊老师”用 WebView 打开这个页面（`app/…/homework/TeacherScreen.kt`）。App 通过 `window.LittleBearHost` 把设备凭证（`token()`）和当前孩子（`childId()`）交给页面，所以不用再配对、选孩子，家长设置按钮也隐藏。页面左上角有“结束”（和 iPad 原生的位置一样，替换掉小熊图标），开始前的页面上有“返回”，点了都调用 `close()` 回到 App；孩子道别后也一样。系统返回手势同样能退出。WebView 只能停留在家里服务器这一个网址上。
+
+小熊要看孩子的纸时（模型给出 `photo` 段），页面调用 `takePhoto(那句话)`，App 在页面上面盖一层自己的相机：有 USB 台灯摄像头用它（倒数 3 秒，照片裁到纸面），没有就用平板后置摄像头（倒数 5 秒）；点画面或“现在拍”马上拍，“不拍了”取消。拍好后 App 调 `window.littleBearPhoto.taken()`，页面用 `photo()` 取一次照片（base64 JPEG）发 `input.image`；取消时调 `.cancelled(提示)`。只有 App 提供 `canPhoto()` 时页面才在 `session.start` 里带 `capabilities:["photo"]`，所以浏览器和旧版 App 里小熊仍然请孩子把题念出来。调试版可以用 `chrome://inspect` 看页面。

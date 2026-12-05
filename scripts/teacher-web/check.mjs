@@ -2,7 +2,7 @@
 // 再用 Chromium 带一段假麦克风声音把整个对话跑一遍：
 //   连接设备 → 添加孩子 → 点“开始” → 开口说话（实时字幕、定稿）→ 小熊分段讲解，白板跟着语音一步步画
 //   → 点小熊打断 → 打字提问 → 各种白板元素 → 竖屏和手机尺寸的布局 → 服务端断开后的提示
-//   → 小熊讲到一半孩子开口打断 → 服务端没配语音时只用打字。
+//   → 在 App 里小熊要看孩子的纸（拍照）→ 小熊讲到一半孩子开口打断 → 服务端没配语音时只用打字。
 // 替身只验证页面和协议，不代表真实模型、识别和合成的效果。
 // 用法：node scripts/teacher-web/check.mjs [截图目录]      由 scripts/teacher-web.sh 调用
 import http from 'node:http';
@@ -53,13 +53,26 @@ const lessons = {
       { op: 'add', el: { id: 't2', type: 'text', text: '52 − 17 = 35', style: 'answer' } }, { op: 'add', el: { id: 't3', type: 'text', text: '个位不够减，向十位借一', style: 'hint' } }] }
   ],
   other: [{ speech: '今天有一项数学作业，口算本第十二页，还没开始做。', board: [] }, { speech: '要不要现在一起看看？', board: [], await: true }],
-  bye: [{ speech: '好呀，今天学得不错，再见！', board: [], end: true }, { speech: '这一段不该出现。', board: [] }]
+  bye: [{ speech: '好呀，今天学得不错，再见！', board: [], end: true }, { speech: '这一段不该出现。', board: [] }],
+  photo: [{ speech: '好呀，把本子放到摄像头下面吧。', board: [], photo: true }, { speech: '拍照这一段之后不该再有话。', board: [] }],
+  look: [{ speech: '我看到了，第三题你写的是四十二。', board: [] }, { speech: '我们一起再算一遍好吗？', board: [], await: true }]
 };
+/** What the stand-in vision model "reads" on the photo. */
+const READING = '第3题：25 + 17 =，孩子写：42';
+/** A stand-in JPEG photo (base64), enough for the server's check. */
+const PHOTO = `/9j/${'A'.repeat(400)}`;
+const visionRequests = [];
 
 const modelRequests = [], memoryRequests = [];
 const model = http.createServer(async (req, res) => {
   let body = ''; for await (const chunk of req) body += chunk;
   const request = JSON.parse(body);
+  const picture = request.messages.at(-1)?.content;
+  if (Array.isArray(picture)) { // reading the photo the child took
+    visionRequests.push(picture.find(part => part.type === 'image_url')?.image_url?.url ?? '');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ choices: [{ message: { content: READING } }] }));
+  }
   if (!request.stream) { // the note written when a conversation ends
     memoryRequests.push(request);
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -67,7 +80,8 @@ const model = http.createServer(async (req, res) => {
   }
   modelRequests.push(request);
   const said = request.messages.at(-1).content;
-  const lesson = /再见/.test(said) ? lessons.bye : /所有图/.test(said) ? lessons.gallery : /38/.test(said) ? lessons.add : lessons.other;
+  const lesson = /再见/.test(said) ? lessons.bye : /孩子拍了照片/.test(said) ? lessons.look : /帮我拍/.test(said) ? lessons.photo
+    : /所有图/.test(said) ? lessons.gallery : /38/.test(said) ? lessons.add : lessons.other;
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   for (const segment of lesson) {
     const line = `${JSON.stringify(segment)}\n`;
@@ -279,6 +293,7 @@ try {
   const first = modelRequests[0];
   check(/林林，2年级/.test(first.messages[1].content) && /口算本第 12 页（还没做）/.test(first.messages[1].content), '模型收到了学情（孩子、今天的作业）');
   check(first.messages.at(-1).content.includes(`孩子说：${HEARD}`), '模型收到了识别出的这句话');
+  check(first.messages[0].content.includes('这台设备不能拍照'), '浏览器里打开时小熊知道不能拍照');
 
   // 3. Tap the bear to interrupt, then type.
   console.log('打断和打字');
@@ -354,6 +369,54 @@ try {
     await shot(hosted, name);
     await hosted.locator('#leave').click();
     check(await hosted.evaluate(() => window.hostClosed) === 2, `${name.slice(3)}：点“结束”关掉这一屏`);
+    await hosted.context().close();
+  }
+
+  // 4c. Inside the app the teacher may ask to see the child's paper: the page asks the app for a photo, then sends it.
+  console.log('小熊要看照片');
+  {
+    const hosted = await newPage(browser, { width: 1180, height: 820 });
+    await hosted.addInitScript(([deviceToken, childId, jpeg]) => {
+      window.photoAsks = []; window.cameraClosed = 0;
+      window.LittleBearHost = { token: () => deviceToken, childId: () => childId, close() {}, canPhoto: () => true,
+        takePhoto: caption => { window.photoAsks.push(caption); }, closeCamera: () => { window.cameraClosed += 1; }, photo: () => jpeg };
+    }, [token, me.children[0].id, PHOTO]);
+    await hosted.goto(`${base}/teacher/`);
+    await watchCaptions(hosted);
+    await hosted.locator('#start').click();
+    await hosted.locator('#status', { hasText: '我在听' }).waitFor({ timeout: 10_000 });
+    await hosted.locator('#mute').click(); // the fake mic would start a sentence of its own
+    modelRequests.length = 0;
+    const ask = async () => {
+      if (await hosted.locator('#input-bar').isHidden()) await hosted.locator('#keyboard').click();
+      await hosted.locator('#draft').fill('帮我拍一下');
+      await hosted.locator('#draft').press('Enter');
+    };
+    await ask();
+    await hosted.waitForFunction(() => window.photoAsks.length === 1, null, { timeout: 20_000 });
+    check(modelRequests[0]?.messages[0].content.includes('这台平板可以替你拍照'), '在 App 里小熊知道可以拍照');
+    const asked = await hosted.evaluate(() => ({ caption: window.photoAsks[0], phase: document.getElementById('orb').dataset.phase,
+      status: document.getElementById('status').textContent, captions: window.captions.map(c => c.text) }));
+    check(asked.caption === lessons.photo[0].speech && asked.phase === 'camera' && asked.status === '放好就会自动拍',
+      '小熊说完“放到摄像头下面”就请 App 拍照', asked);
+    await shot(hosted, '13-App拍照');
+    await hosted.evaluate(() => window.littleBearPhoto.taken());
+    await hosted.locator('#your-turn').waitFor({ timeout: 20_000 });
+    const looked = await hosted.evaluate(() => ({ heard: document.getElementById('heard-text').textContent, captions: window.captions.map(c => c.text), closed: window.cameraClosed }));
+    check(visionRequests.at(-1) === `data:image/jpeg;base64,${PHOTO}`, '照片发给了看图模型');
+    check(modelRequests.at(-1)?.messages.at(-1).content.includes(`（孩子拍了照片）照片上的内容：\n${READING}`), '小熊收到了照片上的内容');
+    check(looked.heard === '拍了一张照片' && looked.captions.at(-1) === lessons.look[1].speech && !looked.captions.includes(lessons.photo[1].speech),
+      '小熊看了照片接着讲，拍照那一段之后的话不说', looked);
+    await ask();
+    await hosted.waitForFunction(() => window.photoAsks.length === 2, null, { timeout: 20_000 });
+    await hosted.evaluate(() => window.littleBearPhoto.cancelled(null));
+    await hosted.locator('#notice', { hasText: '不拍啦' }).waitFor();
+    check(await hosted.locator('#orb[data-phase="listening"]').count() === 1, '不拍了就回到听孩子说话');
+    await ask();
+    await hosted.waitForFunction(() => window.photoAsks.length === 3, null, { timeout: 20_000 });
+    await hosted.locator('#orb').click(); // not while the camera is up: the bear is not talking
+    await hosted.locator('#leave').click();
+    check(await hosted.evaluate(() => window.cameraClosed) >= 1, '对话结束时 App 的相机也关掉');
     await hosted.context().close();
   }
 

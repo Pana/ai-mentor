@@ -13,13 +13,18 @@ import { TeacherAudio } from './audio.mjs';
  * Talking over the bear pauses it rather than cancelling: the reply is held while the child's words are recognized.
  * Once there are words the reply is cancelled; if nothing was said (a cough, a door, echo) the bear says the
  * interrupted segment again from its start and carries on.
+ *
+ * Where the page can take a photo (`start({canPhoto})`, inside the Android app), the teacher may ask to see the
+ * child's paper with a segment marked `photo`. Once it has been heard the phase is `camera` and `onPhotoRequest` asks
+ * the app for a photo; `sendPhoto` sends it up as `input.image` and the server has it read before the teacher answers.
  */
 /** No recognized words this long after the mic heard “speech”: it was noise, so stop listening to it. */
 const NO_WORDS_MS = 4000;
 
 export class TeacherSession {
-  /** phase: idle | connecting | listening | hearing | thinking | speaking | ended | failed */
-  state = { phase: 'idle', failure: '', caption: '', heard: '', awaiting: false, voiceInput: false, notice: '', muted: false };
+  /** phase: idle | connecting | listening | hearing | thinking | speaking | camera | ended | failed.
+   * `looking`: the photo has been sent and the teacher is reading it. */
+  state = { phase: 'idle', failure: '', caption: '', heard: '', awaiting: false, voiceInput: false, notice: '', muted: false, looking: false };
   /** Called after every state change. */
   onChange = null;
   /** Called with a segment's whiteboard ops when that segment starts. */
@@ -28,6 +33,8 @@ export class TeacherSession {
   onLevel = null;
   /** Called when the teacher has said goodbye and the conversation closed itself. */
   onEnded = null;
+  /** Called when the teacher asked to see the child's paper (phase `camera`): take a photo, then `sendPhoto` or `cancelPhoto`. */
+  onPhotoRequest = null;
 
   audio = new TeacherAudio();
   #ws = null;
@@ -62,10 +69,10 @@ export class TeacherSession {
   // ---------- lifecycle ----------
 
   /** Call from a tap, so the browser lets the page make sound. */
-  start({ token, childId }) {
+  start({ token, childId, canPhoto = false }) {
     this.stop();
     this.audio.unlock();
-    this.#set({ phase: 'connecting', failure: '', caption: '', heard: '', notice: '', awaiting: false });
+    this.#set({ phase: 'connecting', failure: '', caption: '', heard: '', notice: '', awaiting: false, looking: false });
     const url = new URL('/v1/teacher', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws;
@@ -73,7 +80,7 @@ export class TeacherSession {
     catch { this.#fail('连不上小熊老师，请检查网络。'); return; }
     ws.binaryType = 'arraybuffer';
     this.#ws = ws;
-    ws.onopen = () => this.#send({ type: 'session.start', childId });
+    ws.onopen = () => this.#send({ type: 'session.start', childId, ...(canPhoto ? { capabilities: ['photo'] } : {}) });
     ws.onmessage = event => {
       if (this.#ws !== ws) return;
       if (typeof event.data === 'string') { let value; try { value = JSON.parse(event.data); } catch { return; } this.#handle(value); }
@@ -103,9 +110,27 @@ export class TeacherSession {
     if (this.state.phase === 'hearing') this.audio.resetDetection();
     this.#interruptIfNeeded();
     this.#turn += 1;
-    this.#set({ heard: value, notice: '', phase: 'thinking' });
+    this.#set({ heard: value, notice: '', looking: false, phase: 'thinking' });
     this.#send({ type: 'input.text', text: value, turn: this.#turn });
     return true;
+  }
+
+  /** The photo the teacher asked for, a base64 JPEG: the teacher looks at it and answers. */
+  sendPhoto(image) {
+    if (this.state.phase !== 'camera' || !this.#ws || typeof image !== 'string' || !image) return false;
+    this.#resetPresentation();
+    this.audio.resetDetection();
+    this.#turn += 1;
+    this.#set({ heard: '拍了一张照片', notice: '', caption: '', looking: true, phase: 'thinking' });
+    this.#send({ type: 'input.image', image, turn: this.#turn });
+    return true;
+  }
+
+  /** The child closed the camera without taking a photo, or no photo could be taken. */
+  cancelPhoto(notice = '不拍啦。想让小熊看的时候，再说“帮我拍一下”。') {
+    if (this.state.phase !== 'camera') return;
+    this.audio.resetDetection();
+    this.#set({ notice, phase: 'listening' });
   }
 
   /** The child tapped the bear while it was talking or thinking: stop and listen. */
@@ -125,7 +150,8 @@ export class TeacherSession {
   // ---------- mic events ----------
 
   #speechStarted() {
-    if (!this.state.voiceInput || !this.canTalk) return;
+    // While the camera counts down the child is arranging the paper, not talking to the bear.
+    if (!this.state.voiceInput || !this.canTalk || this.state.phase === 'camera') return;
     const phase = this.state.phase;
     // VAD alone is not enough: coughs, doors and other speakers can cross its level threshold.
     this.#candidatePhase = this.#response >= 0 && ['speaking', 'thinking'].includes(phase) ? phase : null;
@@ -249,12 +275,12 @@ export class TeacherSession {
         if (this.#held) { this.#response = event.response; break; } // keep the reply, but the child is still talking
         this.#resetPresentation();
         this.#response = event.response;
-        this.#set({ phase: 'thinking' });
+        this.#set({ phase: 'thinking', looking: false });
         break;
       case 'segment':
         if (event.response !== this.#response || !Number.isInteger(event.index)) break;
         this.#segments.set(event.index, { speech: event.speech ?? '', ops: Array.isArray(event.board) ? event.board : [],
-          awaits: event.await === true, ends: event.end === true, chunks: [], all: [], audioDone: false, hasAudio: false, played: false, waiting: false, waited: false });
+          awaits: event.await === true, ends: event.end === true, photo: event.photo === true, chunks: [], all: [], audioDone: false, hasAudio: false, played: false, waiting: false, waited: false });
         this.#presentNextIfReady();
         break;
       case 'segment.audio.done': {
@@ -299,6 +325,7 @@ export class TeacherSession {
         this.#set({ voiceInput: false, notice: '服务器还没有配置语音识别，可以先打字和小熊说话。', phase: 'listening' }); break;
       case 'rate_limited': this.#recoverable('说得太快啦，休息一下再问。'); break;
       case 'asr_unavailable': this.#recoverable('刚才没听清，再说一遍好吗？'); break;
+      case 'invalid_image': this.#recoverable('这张照片没传好，再说一次“帮我拍一下”吧。'); break;
       default: this.#recoverable('小熊刚才走神了，再说一遍吧。');
     }
   }
@@ -309,14 +336,14 @@ export class TeacherSession {
     try { ws?.close(); } catch { /* already closed */ }
     this.#resetPresentation();
     this.audio.stop();
-    this.#set({ phase: 'failed', failure: message, awaiting: false, voiceInput: false });
+    this.#set({ phase: 'failed', failure: message, awaiting: false, voiceInput: false, looking: false });
   }
 
   /** Shows a hint and goes back to listening, unless the child is already saying the next sentence. */
   #recoverable(message) {
     if (this.state.phase === 'hearing') { this.#set({ notice: message }); return; }
     this.#resetPresentation();
-    this.#set({ notice: message, phase: 'listening' });
+    this.#set({ notice: message, looking: false, phase: 'listening' });
   }
 
   async #startAudio(serverHears, outputRate) {
@@ -393,6 +420,13 @@ export class TeacherSession {
     if (segment.ends) { // the goodbye has been heard: the conversation is over
       this.stop();
       this.onEnded?.();
+      return;
+    }
+    if (segment.photo) { // the teacher asked to see the paper: nothing comes after this segment
+      this.#resetPresentation();
+      this.audio.resetDetection();
+      this.#set({ phase: 'camera', caption: segment.speech });
+      this.onPhotoRequest?.();
       return;
     }
     this.#presentNextIfReady();
