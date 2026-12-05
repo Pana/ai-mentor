@@ -70,8 +70,8 @@ function lessonFor(said) {
 
 /** What the stand-in vision model "reads" on the photo. */
 const READING = '第3题：25 + 17 =，孩子写：42';
-/** A stand-in JPEG photo (base64), enough for the server's check. */
-const PHOTO = `/9j/${'A'.repeat(400)}`;
+/** A stand-in JPEG photo (base64) as big as a real one, so Chromium sends it over several frames. */
+const PHOTO = `/9j/${'A'.repeat(600_000)}`;
 const visionRequests = [];
 
 const modelRequests = [], memoryRequests = [];
@@ -387,9 +387,11 @@ try {
   {
     const hosted = await newPage(browser, { width: 1180, height: 820 });
     await hosted.addInitScript(([deviceToken, childId, jpeg]) => {
-      window.photoAsks = []; window.cameraClosed = 0;
+      window.photoAsks = []; window.cameraClosed = 0; window.cameraAreas = [];
       window.LittleBearHost = { token: () => deviceToken, childId: () => childId, close() {}, canPhoto: () => true,
-        takePhoto: (caption, request) => { window.photoAsks.push({ caption, request }); }, closeCamera: () => { window.cameraClosed += 1; }, photo: () => jpeg };
+        takePhoto: (caption, request) => { window.photoAsks.push({ caption, request, areas: window.cameraAreas.length }); },
+        closeCamera: () => { window.cameraClosed += 1; }, photo: () => jpeg,
+        cameraArea: (left, top, width, height) => { window.cameraAreas.push([left, top, width, height]); } };
     }, [token, me.children[0].id, PHOTO]);
     await hosted.goto(`${base}/teacher/`);
     await watchCaptions(hosted);
@@ -409,6 +411,12 @@ try {
       status: document.getElementById('status').textContent, captions: window.captions.map(c => c.text) }));
     check(asked.caption === lessons.photo[0].speech && asked.phase === 'camera' && asked.status === '放好就会自动拍',
       '小熊说完“放到摄像头下面”就请 App 拍照', asked);
+    const area = await hosted.evaluate(() => {
+      const board = document.getElementById('board').getBoundingClientRect();
+      return { sent: window.cameraAreas.at(-1), before: window.photoAsks[0].areas > 0,
+        board: [board.left / innerWidth, board.top / innerHeight, board.width / innerWidth, board.height / innerHeight] };
+    });
+    check(area.before && area.sent?.every((value, i) => Math.abs(value - area.board[i]) < 0.001), '请 App 拍照前先告诉它白板在哪，相机只盖住白板', area);
     await shot(hosted, '13-App拍照');
     await hosted.evaluate(() => window.littleBearPhoto.taken(window.photoAsks[0].request));
     await hosted.locator('#your-turn').waitFor({ timeout: 20_000 });

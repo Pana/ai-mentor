@@ -37,8 +37,10 @@ import kotlinx.coroutines.withContext
  * who asked by voice only has to put the paper under it; a tap takes it at once. Prefers the USB desk camera (its
  * photo is cut down to the page), then the tablet's back camera. [onPhoto] gets the photo as base64 JPEG for the
  * teacher; it is never stored. [onCancel] gets what to tell the child, or null for the usual "不拍啦".
+ * [inBoard]: the panel covers only the page's whiteboard, and the page itself still shows the bear and what it said.
  */
-@Composable fun TeacherCameraPanel(caption: String, modifier: Modifier = Modifier, onPhoto: (String) -> Unit, onCancel: (String?) -> Unit) {
+@Composable fun TeacherCameraPanel(caption: String, modifier: Modifier = Modifier, inBoard: Boolean = false,
+                                   onPhoto: (String) -> Unit, onCancel: (String?) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val desk = rememberDeskCamera()
@@ -60,12 +62,13 @@ import kotlinx.coroutines.withContext
         }
     }
 
-    Column(modifier.background(Palette.paper).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (caption.isNotBlank()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(if (inBoard) modifier else modifier.background(Palette.paper).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!inBoard && caption.isNotBlank()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             BearView(48.dp)
             Text(caption, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Palette.ink, modifier = Modifier.weight(1f))
         }
-        Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Color.Black)) {
+        // In the board: the same rounded corners as the page's whiteboard.
+        Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(if (inBoard) 28.dp else 24.dp)).background(Color.Black)) {
             if (source == null) Column(Modifier.align(Alignment.Center).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("📷", fontSize = 40.sp)
                 Text(if (desk is DeskCameraAvailability.Unsupported) "这台平板的系统不让应用用这个 USB 摄像头" else "没有可用的摄像头", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
