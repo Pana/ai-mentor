@@ -778,8 +778,10 @@ data class RoutineDraft(
     val state by store.state.collectAsStateWithLifecycle()
     var rules by remember { mutableStateOf(state.rules) }
     var saving by remember { mutableStateOf(false) }
+    var adjusting by remember { mutableStateOf<Boolean?>(null) } // true: take away, false: add
     LaunchedEffect(state.rules) { if (!saving) rules = state.rules }
     val summary = child?.let { state.rewards[it.id] }
+    if (child != null) adjusting?.let { takeAway -> AdjustRewardDialog(child, takeAway, summary, state.rules.dailyCap) { adjusting = null } }
     Column(Modifier.fillMaxSize()) {
         PageHeader("奖励")
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 640.dp),
@@ -788,6 +790,12 @@ data class RoutineDraft(
             if (summary != null) Row(Modifier.fillMaxWidth().felt(Palette.ink, radius = 18.dp, stitch = Palette.thread.copy(alpha = 0.3f)).padding(18.dp)) {
                 listOf(Triple("今天攒了", summary.earnedToday, Palette.honey), Triple("今天用了", summary.usedToday, Color.White), Triple("余额", summary.balance, Color.White)).forEach { (t, v, c) ->
                     Column(Modifier.weight(1f)) { Text(t, fontSize = 12.sp, color = Palette.onNight); Text("$v 分钟", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c) }
+                }
+            }
+            if (child != null) FormSection(footer = "手动扣或加的时间会记在明细里，孩子能看到原因。") {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    PrimaryButton("− 扣时间", Modifier.weight(1f), color = Palette.redPen, height = 50.dp) { adjusting = true }
+                    PrimaryButton("+ 加时间", Modifier.weight(1f), height = 50.dp) { adjusting = false }
                 }
             }
             LockStatusSection(state.locks, state.timeZone)
@@ -820,6 +828,60 @@ data class RoutineDraft(
     }
 }
 
+/** A parent takes away (or adds) reward time by hand, with a reason the child sees. */
+@Composable private fun AdjustRewardDialog(child: RemoteChild, takeAway: Boolean, summary: RewardSummary?, dailyCap: Int, onDismiss: () -> Unit) {
+    val store = LocalStore.current
+    var minutes by remember { mutableIntStateOf(10) }
+    var note by remember { mutableStateOf("") }
+    var countsAsUsed by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    val requestId = remember { newId() }
+    val verb = if (takeAway) "扣" else "加"
+    val balance = summary?.balance ?: 0
+    val usedToday = summary?.usedToday ?: 0
+    val after = balance + if (takeAway) -minutes else minutes
+    val penaltyReasons = listOf("超时玩", "作业拖拉", "不守约定")
+    val usedReasons = listOf("看电视", "玩手机", "在外面玩")
+    AlertDialog(onDismissRequest = { if (!saving) onDismiss() }, title = { Text("给${child.name}${verb}时间") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (takeAway) {
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        listOf(false to "惩罚扣除", true to "已经用掉了").forEachIndexed { i, (used, label) ->
+                            SegmentedButton(countsAsUsed == used, {
+                                // A quick reason picked for the other kind no longer fits.
+                                if (note in (if (used) penaltyReasons else usedReasons)) note = ""
+                                countsAsUsed = used
+                            }, SegmentedButtonDefaults.itemShape(i, 2),
+                                colors = SegmentedButtonDefaults.colors(activeContainerColor = Palette.pineSoft, activeContentColor = Palette.pine)) { Text(label) }
+                        }
+                    }
+                    Text(if (countsAsUsed) "孩子已经在别处用掉了这些时间（比如看电视、玩手机）。会算进“今天用了”，占每天最多能用的时间。"
+                        else "作为惩罚扣掉，不算“今天用了”，不影响孩子今天还能用多少。", fontSize = 13.sp, color = Palette.ink2)
+                }
+                Stepper("$verb $minutes 分钟", minutes, 5..240, 5) { minutes = it }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(5, 10, 15, 30).forEach { m -> FilterChip(minutes == m, { minutes = m }, { Text("$m") }, Modifier.weight(1f)) }
+                }
+                Text(if (after < 0) "余额会变成 $after 分钟，之后攒到的时间先补上欠的。" else "${child.name}的余额：$balance → $after 分钟", fontSize = 13.sp, color = Palette.ink2)
+                if (takeAway && countsAsUsed) Text("今天用了：$usedToday → ${usedToday + minutes} 分钟（每天最多 $dailyCap 分钟）", fontSize = 13.sp, color = Palette.ink2)
+                OutlinedTextField(note, { note = it.take(50) }, Modifier.fillMaxWidth(), label = { Text("原因（孩子能看到，可以不填）") }, singleLine = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    (if (!takeAway) listOf("做家务", "表现好", "主动学习") else if (countsAsUsed) usedReasons else penaltyReasons).forEach { r ->
+                        AssistChip({ note = r }, { Text(r, maxLines = 1) })
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton({
+                saving = true
+                store.launch({ saving = false; if (it) onDismiss() }) { adjustReward(requestId, child.id, if (takeAway) -minutes else minutes, note.trim(), takeAway && countsAsUsed) }
+            }, enabled = !saving) { Text("确定$verb", fontWeight = FontWeight.Bold, color = if (takeAway) Palette.redPen else Palette.pine) }
+        },
+        dismissButton = { TextButton(onDismiss, enabled = !saving) { Text("取消") } })
+}
+
 fun rewardReason(entry: RewardEntry, state: HomeworkState): String {
     val name = state.homework[entry.refId.take(36)]?.let { "${SubjectStyle.label(it.subject)} · ${it.content.take(12)}" }
     return when (entry.reason) {
@@ -828,6 +890,8 @@ fun rewardReason(entry: RewardEntry, state: HomeworkState): String {
         "CHECKIN" -> "${name ?: "每天坚持"} · 打卡"
         "STREAK7" -> "连续打卡 7 天"
         "SPEND" -> "使用奖励时间"
+        "ADJUST", "USED" -> (if (entry.reason == "USED") "家长记录用掉" else if (entry.minutes < 0) "家长扣除" else "家长奖励") +
+            if (entry.note.isEmpty()) "" else " · ${entry.note}"
         else -> entry.reason
     }
 }

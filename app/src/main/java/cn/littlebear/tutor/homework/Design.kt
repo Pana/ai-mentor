@@ -75,6 +75,7 @@ object Palette {
     val bear = Color(0xFFB07D55)
     val bearDeep = Color(0xFF1F160F)
     val redPen = Color(0xFFD23C2B)
+    val redPenDeep = Color(0xFF9E2A1D)
     val warn = Color(0xFFA04A06)
     val warnSoft = Color(0xFFFDEBDC)
     val waitInk = Color(0xFF34557A)
@@ -105,6 +106,7 @@ fun ledgeFor(fill: Color): Color = when (fill) {
     Palette.felt -> Palette.feltDeep
     Palette.cream -> Palette.creamDeep
     Palette.ink -> Palette.bearDeep
+    Palette.redPen -> Palette.redPenDeep
     else -> Color.Black.copy(alpha = 0.22f)
 }
 
@@ -237,10 +239,11 @@ private val avatarPalette = listOf(Color(0xFFCDE7DA) to Palette.pine, Color(0xFF
     val pressed by source.collectIsPressedAsState()
     val ledge = (height.value * 0.09f).dp
     val shape = RoundedCornerShape((height.value * 0.34f).dp)
+    // propagateMinConstraints: a button given a width (weight, fillMaxWidth) stretches its face to it, not just the shelf.
     Box(modifier.padding(bottom = ledge).drawBehind {
         drawRoundRect(if (enabled) ledgeFor(fill) else ledgeFor(fill).copy(alpha = 0.4f), topLeft = Offset(0f, ledge.toPx()), size = size,
             cornerRadius = CornerRadius((height.value * 0.34f).dp.toPx()))
-    }) {
+    }, propagateMinConstraints = true) {
         Surface(onClick = onClick, enabled = enabled, interactionSource = source, shape = shape, color = if (enabled) fill else fill.copy(alpha = 0.5f),
             modifier = Modifier.heightIn(min = height).offset(y = if (pressed) ledge * 0.7f else 0.dp)
                 .then(if (stitch != null) Modifier.drawBehind {

@@ -97,6 +97,8 @@ struct RewardEntry: Codable, Identifiable, Hashable, Sendable {
     var minutes: Int
     var reason: String
     var refId: String
+    /// Why a parent added or took away time by hand (reason ADJUST). Missing from older servers and caches.
+    var note: String?
     var date: String
     var createdAt: String
 }

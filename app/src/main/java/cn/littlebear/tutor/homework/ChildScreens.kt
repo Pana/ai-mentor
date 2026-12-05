@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.File
 import java.time.LocalTime
 import kotlinx.coroutines.Dispatchers
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -263,7 +264,7 @@ private fun rank(item: RemoteHomework) = when (item.status) { "NEEDS_CORRECTION"
                             Text("▶", color = Palette.honey, fontSize = 22.sp); Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text("我的奖励时间", fontSize = 12.sp, color = Palette.onNight)
-                                Text("已攒 ${state.rewards[child.id]?.balance ?: 0} 分钟", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                Text(balanceText(state.rewards[child.id]?.balance ?: 0), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
                             }
                             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Color.White)
                         }
@@ -810,9 +811,9 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
     val wide = isWide()
     val bank = @Composable { modifier: Modifier ->
         Column(modifier.felt(Palette.ink, radius = 28.dp, stitch = Palette.thread.copy(alpha = 0.3f)).padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("已经攒了", fontSize = 18.sp, color = Palette.onNight)
+            Text(if ((summary?.balance ?: 0) < 0) "还欠着" else "已经攒了", fontSize = 18.sp, color = Palette.onNight)
             Row(verticalAlignment = Alignment.Bottom) {
-                Text("${summary?.balance ?: 0}", fontSize = 80.sp, fontWeight = FontWeight.Black, color = Palette.honey)
+                Text("${abs(summary?.balance ?: 0)}", fontSize = 80.sp, fontWeight = FontWeight.Black, color = Palette.honey)
                 Spacer(Modifier.width(8.dp)); Text("分钟", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.padding(bottom = 16.dp))
             }
             Text("今天最多能用 ${state.rules.dailyCap} 分钟，已用 ${summary?.usedToday ?: 0} 分钟", color = Palette.onNight)
@@ -903,3 +904,6 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
         confirmButton = { TextButton({ confirmSignOut = false; close(); store.launch { signOut() } }) { Text("断开", color = Palette.redPen) } },
         dismissButton = { TextButton({ confirmSignOut = false }) { Text("取消") } })
 }
+
+/** "已攒 12 分钟", or "欠 5 分钟" after a parent took away more than the child had. */
+fun balanceText(balance: Int): String = if (balance < 0) "欠 ${-balance} 分钟" else "已攒 $balance 分钟"

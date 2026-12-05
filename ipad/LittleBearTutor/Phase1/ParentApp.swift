@@ -800,6 +800,7 @@ struct ParentRewards: View {
     @Binding var childIdText: String
     @State private var rules = RewardRules()
     @State private var saving = false
+    @State private var adjusting: AdjustDraft?
 
     var body: some View {
         NavigationStack {
@@ -814,6 +815,20 @@ struct ParentRewards: View {
                         }
                         .listRowBackground(Color.ink)
                     }
+                }
+                if let child {
+                    Section {
+                        HStack(spacing: 12) {
+                            Button { adjusting = AdjustDraft(child: child, takeAway: true) } label: {
+                                Label("扣时间", systemImage: "minus.circle.fill").bold().frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent).tint(Color.redPen)
+                            Button { adjusting = AdjustDraft(child: child, takeAway: false) } label: {
+                                Label("加时间", systemImage: "plus.circle.fill").bold().frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent).tint(Color.pine)
+                        }
+                    } footer: { Text("手动扣或加的时间会记在明细里，孩子能看到原因。") }
                 }
                 LockStatusSection()
                 Section("怎么攒") {
@@ -851,6 +866,7 @@ struct ParentRewards: View {
             .toolbar { ToolbarItem(placement: .principal) { ChildSwitcher(childIdText: $childIdText) } }
             .onAppear { rules = store.rules }
             .onChange(of: store.rules) { _, new in if !saving { rules = new } }
+            .sheet(item: $adjusting) { AdjustRewardSheet(draft: $0) }
         }
     }
 
@@ -862,6 +878,102 @@ struct ParentRewards: View {
     private func save() {
         saving = true
         Task { await perform(store) { try await store.saveRules(rules) }; saving = false }
+    }
+}
+
+struct AdjustDraft: Identifiable {
+    let id = UUID()
+    let child: RemoteChild
+    let takeAway: Bool
+}
+
+/// A parent takes away (or adds) reward time by hand, with a reason the child sees.
+struct AdjustRewardSheet: View {
+    @EnvironmentObject private var store: HomeworkStore
+    @Environment(\.dismiss) private var dismiss
+    let draft: AdjustDraft
+    @State private var minutes = 10
+    @State private var note = ""
+    @State private var countsAsUsed = false
+    @State private var saving = false
+    /// One id for the whole sheet: tapping 确定 again after a network error can't take the time away twice.
+    @State private var requestId = UUID()
+
+    private var verb: String { draft.takeAway ? "扣" : "加" }
+    private static let penaltyReasons = ["超时玩", "作业拖拉", "不守约定"], usedReasons = ["看电视", "玩手机", "在外面玩"]
+    private var reasons: [String] { draft.takeAway ? (countsAsUsed ? Self.usedReasons : Self.penaltyReasons) : ["做家务", "表现好", "主动学习"] }
+
+    var body: some View {
+        let summary = store.rewards[draft.child.id]
+        let balance = summary?.balance ?? 0
+        let after = balance + (draft.takeAway ? -minutes : minutes)
+        let usedToday = summary?.usedToday ?? 0
+        NavigationStack {
+            Form {
+                if draft.takeAway {
+                    Section {
+                        Picker("扣的是", selection: $countsAsUsed) {
+                            Text("惩罚扣除").tag(false)
+                            Text("已经用掉了").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                    } footer: {
+                        Text(countsAsUsed
+                             ? "孩子已经在别处用掉了这些时间（比如看电视、玩手机）。会算进“今天用了”，占每天最多能用的时间。"
+                             : "作为惩罚扣掉，不算“今天用了”，不影响孩子今天还能用多少。")
+                    }
+                }
+                Section {
+                    Stepper("\(verb) \(minutes) 分钟", value: $minutes, in: 5...240, step: 5)
+                    HStack {
+                        ForEach([5, 10, 15, 30], id: \.self) { m in
+                            Button("\(m)") { minutes = m }
+                                .frame(maxWidth: .infinity).padding(.vertical, 8)
+                                .background(minutes == m ? Color.ink : Color.chip, in: Capsule()).foregroundStyle(minutes == m ? .white : Color.ink)
+                                .buttonStyle(.plain).accessibilityAddTraits(minutes == m ? .isSelected : [])
+                        }
+                    }
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(after < 0 ? "余额会变成 \(after) 分钟，之后攒到的时间先补上欠的。" : "\(draft.child.name)的余额：\(balance) → \(after) 分钟")
+                        if draft.takeAway && countsAsUsed {
+                            Text("今天用了：\(usedToday) → \(usedToday + minutes) 分钟（每天最多 \(store.rules.dailyCap) 分钟）")
+                        }
+                    }
+                }
+                Section {
+                    TextField("原因（孩子能看到，可以不填）", text: $note)
+                    HStack {
+                        ForEach(reasons, id: \.self) { r in
+                            Button(r) { note = r }.buttonStyle(.bordered).tint(Color.ink)
+                        }
+                    }
+                }
+            }
+            .feltList()
+            .navigationTitle("给\(draft.child.name)\(verb)时间")
+            .navigationBarTitleDisplayMode(.inline)
+            // A quick reason picked for the other kind no longer fits.
+            .onChange(of: countsAsUsed) { _, used in if (used ? Self.penaltyReasons : Self.usedReasons).contains(note) { note = "" } }
+            .keyboardDoneButton()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确定\(verb)") {
+                        saving = true
+                        Task {
+                            await perform(store) {
+                                try await store.adjustReward(id: requestId, child: draft.child.id, minutes: draft.takeAway ? -minutes : minutes,
+                                                             note: String(note.prefix(50)), countsAsUsed: draft.takeAway && countsAsUsed)
+                                dismiss()
+                            }
+                            saving = false
+                        }
+                    }.bold().disabled(saving)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -885,6 +997,9 @@ func clockBinding(_ text: Binding<String>) -> Binding<Date> {
     case "CHECKIN": return "\(name ?? "每天坚持") · 打卡"
     case "STREAK7": return "连续打卡 7 天"
     case "SPEND": return "使用奖励时间"
+    case "ADJUST", "USED":
+        let who = entry.reason == "USED" ? "家长记录用掉" : entry.minutes < 0 ? "家长扣除" : "家长奖励"
+        return (entry.note ?? "").isEmpty ? who : "\(who) · \(entry.note!)"
     default: return entry.reason
     }
 }

@@ -74,7 +74,8 @@ import okio.source
     fun points(grade: String): Int = when (grade) { "EXCELLENT" -> gradeExcellent; "GOOD" -> gradeGood; "FAIR" -> gradeFair; else -> 0 }
 }
 
-@Serializable data class RewardEntry(val id: String, val minutes: Int, val reason: String, val refId: String = "", val date: String = "", val createdAt: String = "")
+/** `note`: why a parent added or took away time by hand (reason ADJUST). */
+@Serializable data class RewardEntry(val id: String, val minutes: Int, val reason: String, val refId: String = "", val date: String = "", val createdAt: String = "", val note: String = "")
 
 @Serializable data class RewardSummary(val childId: String, val balance: Int = 0, val earnedToday: Int = 0, val usedToday: Int = 0, val entries: List<RewardEntry> = emptyList())
 

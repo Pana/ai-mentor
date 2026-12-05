@@ -655,6 +655,16 @@ private struct Cache: Codable {
         let _: OK = try await call("DELETE", "v1/routines/\(id.uuidString.lowercased())")
         await sync()
     }
+    /// Adds (minutes > 0) or takes away (minutes < 0) reward time by hand. `id` makes a retry count once.
+    /// `countsAsUsed` (taking away only): the child already used this time some other way, so it counts toward today's
+    /// "used" and the daily cap; otherwise taking time away is a penalty that does not.
+    func adjustReward(id: UUID = UUID(), child: UUID, minutes: Int, note: String, countsAsUsed: Bool = false) async throws {
+        struct Body: Encodable { var id: UUID; var childId: UUID; var minutes: Int; var note: String; var countsAsUsed: Bool }
+        rewards[child] = try await call("POST", "v1/rewards/adjustments",
+                                        json: Body(id: id, childId: child, minutes: minutes, note: note, countsAsUsed: countsAsUsed))
+        saveCache()
+        await sync()
+    }
     func saveRules(_ new: RewardRules) async throws {
         rules = try await call("PUT", "v1/reward-rules", json: new)
         await sync()

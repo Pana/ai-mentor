@@ -616,6 +616,19 @@ class HomeworkStore(
         api().send("DELETE", "v1/routines/${id.lowercase()}", Ok.serializer())
         sync()
     }
+    @Serializable private data class AdjustBody(val id: String, val childId: String, val minutes: Int, val note: String, val countsAsUsed: Boolean)
+
+    /**
+     * Adds (minutes > 0) or takes away (minutes < 0) reward time by hand. `id` makes a retry count once.
+     * `countsAsUsed` (taking away only): the child already used this time some other way, so it counts toward today's
+     * "used" and the daily cap; otherwise taking time away is a penalty that does not.
+     */
+    suspend fun adjustReward(id: String, child: String, minutes: Int, note: String, countsAsUsed: Boolean = false) {
+        val summary: RewardSummary = api().call("POST", "v1/rewards/adjustments", AdjustBody(id, child, minutes, note, countsAsUsed))
+        _state.update { it.copy(rewards = it.rewards + (child to summary)) }
+        saveCache()
+        sync()
+    }
     suspend fun saveRules(rules: RewardRules) {
         val saved: RewardRules = api().call("PUT", "v1/reward-rules", rules)
         _state.update { it.copy(rules = saved) }

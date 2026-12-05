@@ -108,6 +108,8 @@ class ScreenshotTest {
             Routine("e0000000-0000-4000-8000-000000000003", ming.id, "课外阅读 20 分钟", "CHINESE", "ONLINE", "TIMER", 20, null, listOf(0, 6), false, 2),
         )
         val entries = listOf(
+            RewardEntry("f0", -15, "ADJUST", "a:1", today, iso, note = "看动画超时"),
+            RewardEntry("f00", -20, "USED", "a:2", today, iso, note = "看电视"),
             RewardEntry("f1", 5, "ON_TIME", homework[1].id, today, iso), RewardEntry("f2", 3, "CHECKIN", homework[6].id, today, iso),
             RewardEntry("f3", 5, "GRADE", homework[7].id + ":1", yesterday, iso), RewardEntry("f4", -10, "SPEND", "x", yesterday, iso),
             RewardEntry("f5", 10, "STREAK7", "r:1", yesterday, iso), RewardEntry("f6", 1, "GRADE", homework[3].id + ":1", yesterday, iso),
