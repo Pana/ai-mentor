@@ -196,7 +196,8 @@ function sendCameraArea() {
   catch { /* the app covers the whole page instead */ }
 }
 if (host) {
-  new ResizeObserver(sendCameraArea).observe($('board'));
+  // ResizeObserver also catches the board changing size on its own; an old WebView without it still has 'resize'.
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(sendCameraArea).observe($('board'));
   addEventListener('resize', sendCameraArea);
 }
 session.onPhotoRequest = () => {

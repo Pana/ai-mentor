@@ -29,15 +29,15 @@ async function connect() {
   return { socket, messages, received, isClosed: () => closed, settle, done };
 }
 
-/** One masked client frame, as a browser sends it. */
-function frame(opcode, payload, fin = true) {
+/** One masked client frame, as a browser sends it; `rsv` sets the reserved bits (0x70) of the first byte. */
+function frame(opcode, payload, fin = true, rsv = 0) {
   const body = Buffer.from(payload);
   const mask = randomBytes(4);
   let header;
   if (body.length < 126) header = Buffer.from([(fin ? 0x80 : 0) | opcode, 0x80 | body.length]);
   else if (body.length <= 0xffff) { header = Buffer.alloc(4); header[1] = 0x80 | 126; header.writeUInt16BE(body.length, 2); }
   else { header = Buffer.alloc(10); header[1] = 0x80 | 127; header.writeUInt32BE(0, 2); header.writeUInt32BE(body.length, 6); }
-  header[0] = (fin ? 0x80 : 0) | opcode;
+  header[0] = (fin ? 0x80 : 0) | rsv | opcode;
   const masked = Buffer.from(body.map((byte, i) => byte ^ mask[i % 4]));
   return Buffer.concat([header, mask, masked]);
 }
@@ -99,6 +99,25 @@ test('a message over the limit, all frames together, closes the connection', asy
   for (let i = 0; i < 4; i++) c.socket.write(frame(i === 0 ? 0x1 : 0x0, piece, false));
   c.socket.write(frame(0x0, 'A', true));
   await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(c.isClosed(), true);
+  assert.deepEqual(c.messages, []);
+  c.done();
+});
+
+test('a frame with a reserved bit set closes the connection: no extension was agreed', async () => {
+  const c = await connect();
+  c.socket.write(frame(0x1, 'compressed?', true, 0x40));
+  await c.settle();
+  assert.equal(c.isClosed(), true);
+  assert.deepEqual(c.messages, []);
+  c.done();
+});
+
+test('a message in too many frames, even empty ones, closes the connection', async () => {
+  const c = await connect();
+  const empty = frame(0x0, '', false);
+  c.socket.write(Buffer.concat([frame(0x1, '', false), ...Array(5000).fill(empty)]));
+  await c.settle();
   assert.equal(c.isClosed(), true);
   assert.deepEqual(c.messages, []);
   c.done();

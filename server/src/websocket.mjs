@@ -8,6 +8,21 @@ import { createHash } from 'node:crypto';
 
 /** The most one message may hold, all its frames together. */
 const MAX_MESSAGE = 4_000_000;
+/** The most frames one message may come in (Chromium uses about 31 for a full-size one); empty ones count too. */
+const MAX_FRAMES = 4096;
+
+/**
+ * Accepts a WebSocket upgrade on `socket` and returns the connection, or null when the request is not a valid
+ * upgrade (the socket is then destroyed). No extension is negotiated.
+ * @param {import('node:http').IncomingMessage} req the upgrade request
+ * @param {import('node:stream').Duplex} socket its socket
+ * @param {Buffer} head bytes that came after the request headers, if any
+ * @param {(message: string | Buffer, binary: boolean, connection: WebSocketConnection) => void} onMessage called
+ *   with each whole message: text as a string, binary as a Buffer
+ * @param {() => void} [onClose] called once when the connection closes, from either side
+ * @param {{ protocol?: string }} [options] `protocol`: the subprotocol the server picked from the client's offer
+ * @returns {WebSocketConnection | null}
+ */
 export function acceptWebSocket(req, socket, head, onMessage, onClose, { protocol } = {}) {
   const key = req.headers['sec-websocket-key'];
   if (!key || req.headers.upgrade?.toLowerCase() !== 'websocket') {
@@ -40,6 +55,7 @@ class WebSocketConnection {
       if (this.#buffer.length < 2) return;
       const first = this.#buffer[0], second = this.#buffer[1];
       const fin = (first & 0x80) !== 0, opcode = first & 0x0f, masked = (second & 0x80) !== 0;
+      if ((first & 0x70) !== 0) return this.close(true, 1002, 'reserved bits'); // no extension was negotiated
       let length = second & 0x7f, offset = 2;
       if (length === 126) { if (this.#buffer.length < 4) return; length = this.#buffer.readUInt16BE(2); offset = 4; }
       else if (length === 127) { if (this.#buffer.length < 10) return; if (this.#buffer.readUInt32BE(2) !== 0) return this.close(true, 1009, 'message too large'); length = this.#buffer.readUInt32BE(6); offset = 10; }
@@ -59,6 +75,7 @@ class WebSocketConnection {
       if (opcode !== 0x0) this.#partsOpcode = opcode;
       this.#partsLength += payload.length;
       if (this.#partsLength > MAX_MESSAGE) return this.close(true, 1009, 'message too large');
+      if (this.#parts.length >= MAX_FRAMES) return this.close(true, 1009, 'message in too many frames');
       this.#parts.push(payload);
       if (!fin) continue;
       const message = this.#parts.length === 1 ? this.#parts[0] : Buffer.concat(this.#parts);
@@ -76,6 +93,7 @@ class WebSocketConnection {
       const body = Buffer.alloc(2 + Buffer.byteLength(reason)); body.writeUInt16BE(code, 0); body.write(reason, 2); this.#writeFrame(0x8, body);
     }
     this.#closed = true;
+    this.#parts = []; this.#partsLength = 0; this.#buffer = Buffer.alloc(0);
     if (!this.#socket.destroyed) this.#socket.end();
     this.#onClose?.();
   }
