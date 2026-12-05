@@ -41,7 +41,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -377,7 +376,7 @@ internal class CameraControls(val running: Boolean, val busy: Boolean, val shoot
         onDispose { lifecycle.removeObserver(observer) }
     }
     // The tablet's own camera follows the screen's rotation; a desk camera is turned by the child (↻), once.
-    val screen = LocalConfiguration.current.let { remember(it.orientation) { BuiltInCameras.displayDegrees(context) } }
+    val screen = rememberDisplayDegrees()
     val own = remember(desk, builtIn, screen) { if (builtIn) (desk as? DeskCameraAvailability.Ready)?.let { BuiltInCameras.turns(context, it.cameraId, screen) } else null }
     var deskRotation by remember { mutableIntStateOf(DeskCameras.rotation(context)) }
     val rotation = own?.preview ?: deskRotation
@@ -444,6 +443,23 @@ internal class CameraControls(val running: Boolean, val busy: Boolean, val shoot
         .clickable(role = Role.Button, onClick = turn), contentAlignment = Alignment.Center) {
         Text("↻", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
     }
+}
+
+/** The screen's rotation in degrees, kept current: 90° to 270° changes no configuration, so a display listener. */
+@Composable fun rememberDisplayDegrees(): Int {
+    val context = LocalContext.current
+    var degrees by remember { mutableIntStateOf(BuiltInCameras.displayDegrees(context)) }
+    DisposableEffect(Unit) {
+        val displays = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val listener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayChanged(displayId: Int) { degrees = BuiltInCameras.displayDegrees(context) }
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+        }
+        displays?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        onDispose { displays?.unregisterDisplayListener(listener) }
+    }
+    return degrees
 }
 
 /**

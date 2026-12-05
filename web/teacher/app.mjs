@@ -181,26 +181,30 @@ session.onEnded = () => setTimeout(() => {
 }, 1500);
 
 // The teacher asked to see the child's paper: the app shows its camera over the page, counts down and takes the
-// photo, then calls `window.littleBearPhoto.taken()` (and the page fetches the JPEG with `host.photo()`, once) or
-// `.cancelled(notice)`.
-let cameraOpen = false;
+// photo, then calls `window.littleBearPhoto.taken(request)` (and the page fetches the JPEG with `host.photo()`, once)
+// or `.cancelled(request, notice)`. An answer to any request but the open one is dropped.
+let cameraOpen = false, cameraRequest = 0;
 session.onPhotoRequest = () => {
-  try { host.takePhoto(session.state.caption); cameraOpen = true; }
+  cameraRequest += 1;
+  try { host.takePhoto(session.state.caption, String(cameraRequest)); cameraOpen = true; }
   catch { session.cancelPhoto('相机打不开，可以把题念给小熊听。'); }
 };
+const current = request => cameraOpen && request === String(cameraRequest);
 function closeCamera() {
   if (!cameraOpen) return;
   cameraOpen = false;
   try { host.closeCamera(); } catch { /* already closed */ }
 }
 window.littleBearPhoto = {
-  taken() {
+  taken(request) {
+    if (!current(request)) return;
     cameraOpen = false;
     let image = '';
     try { image = host.photo() ?? ''; } catch { /* nothing to read */ }
     if (!session.sendPhoto(image)) session.cancelPhoto('这张照片没拍好，再说一次“帮我拍一下”吧。');
   },
-  cancelled(notice) {
+  cancelled(request, notice) {
+    if (!current(request)) return;
     cameraOpen = false;
     session.cancelPhoto(notice || undefined);
   }

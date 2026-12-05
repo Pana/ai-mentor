@@ -1,7 +1,6 @@
 package cn.littlebear.tutor.homework
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.util.Base64
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -76,15 +75,16 @@ import kotlinx.coroutines.withContext
                 failedHint = if (external) "点这里再试一次；还不行就拔下来重新插一下。" else "点这里再试一次，或者把题念给小熊听。",
                 onPhoto = ::photo) { camera ->
                 var remaining by remember { mutableIntStateOf(0) }
-                var counted by remember { mutableStateOf(false) }
-                LaunchedEffect(camera.running) {
-                    if (!camera.running || counted) return@LaunchedEffect
-                    counted = true
-                    for (n in seconds downTo 1) { remaining = n; delay(1000) }
+                // Set once the photo is taken (by the countdown or a tap) or the child gave up: the countdown stops.
+                var stopped by remember { mutableStateOf(false) }
+                LaunchedEffect(camera.running, stopped) {
+                    if (!camera.running || stopped) { remaining = 0; return@LaunchedEffect }
+                    for (n in seconds downTo 1) { remaining = n; delay(1000); if (stopped) return@LaunchedEffect }
                     remaining = 0
+                    stopped = true
                     camera.shoot()
                 }
-                val shoot = { remaining = 0; counted = true; camera.shoot() }
+                val shoot = { remaining = 0; stopped = true; camera.shoot() }
                 AnimatedContent(remaining, Modifier.align(Alignment.Center), transitionSpec = {
                     scaleIn(tween(250), initialScale = 1.6f) togetherWith fadeOut(tween(150))
                 }, label = "countdown") { n ->
@@ -99,7 +99,7 @@ import kotlinx.coroutines.withContext
                     }
                     Spacer(Modifier.weight(1f))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally)) {
-                        CancelPill { remaining = 0; counted = true; onCancel(null) }
+                        CancelPill { remaining = 0; stopped = true; onCancel(null) }
                         val ready = camera.ready && !processing
                         Box(Modifier.height(60.dp).background(if (ready) Color.White else Color.White.copy(alpha = 0.6f), CircleShape)
                             .clickable(enabled = ready, role = Role.Button, onClick = shoot)
@@ -125,16 +125,14 @@ object TeacherPhotos {
     /** Enough for the vision model to read a page; the server takes at most about 2.8 MB of JPEG. */
     private const val LONG_SIDE = 2000
 
-    /** Whether this tablet has a camera the teacher could use: its own, or a USB desk camera plugged in now. */
-    fun available(context: Context): Boolean =
-        context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) || DeskCameras.availability(context) != DeskCameraAvailability.None
+    /** Whether the panel would find a camera now: a USB desk camera the app can open, or the tablet's back camera. */
+    fun available(context: Context): Boolean = BuiltInCameras.backCameraId(context) != null ||
+        DeskCameras.availability(context).let { it is DeskCameraAvailability.Usb || it is DeskCameraAvailability.Ready }
 
     /** The photo upright, a desk camera's cut down to the page, as base64 JPEG; null when it can't be read. */
     fun prepare(context: Context, jpeg: ByteArray, turn: Int, desk: Boolean): String? = try {
         Photos.page({ jpeg.inputStream() }, LONG_SIDE, turn, crop = if (desk) ({ PageCrop.crop(context, it) }) else null)?.let { page ->
-            val data = Photos.jpeg(page, 75)
-            page.recycle()
-            data?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+            try { Photos.jpeg(page, 75)?.let { Base64.encodeToString(it, Base64.NO_WRAP) } } finally { page.recycle() }
         }
     } catch (_: Exception) { null }
 }

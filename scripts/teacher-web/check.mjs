@@ -379,7 +379,7 @@ try {
     await hosted.addInitScript(([deviceToken, childId, jpeg]) => {
       window.photoAsks = []; window.cameraClosed = 0;
       window.LittleBearHost = { token: () => deviceToken, childId: () => childId, close() {}, canPhoto: () => true,
-        takePhoto: caption => { window.photoAsks.push(caption); }, closeCamera: () => { window.cameraClosed += 1; }, photo: () => jpeg };
+        takePhoto: (caption, request) => { window.photoAsks.push({ caption, request }); }, closeCamera: () => { window.cameraClosed += 1; }, photo: () => jpeg };
     }, [token, me.children[0].id, PHOTO]);
     await hosted.goto(`${base}/teacher/`);
     await watchCaptions(hosted);
@@ -395,12 +395,12 @@ try {
     await ask();
     await hosted.waitForFunction(() => window.photoAsks.length === 1, null, { timeout: 20_000 });
     check(modelRequests[0]?.messages[0].content.includes('这台平板可以替你拍照'), '在 App 里小熊知道可以拍照');
-    const asked = await hosted.evaluate(() => ({ caption: window.photoAsks[0], phase: document.getElementById('orb').dataset.phase,
+    const asked = await hosted.evaluate(() => ({ caption: window.photoAsks[0].caption, phase: document.getElementById('orb').dataset.phase,
       status: document.getElementById('status').textContent, captions: window.captions.map(c => c.text) }));
     check(asked.caption === lessons.photo[0].speech && asked.phase === 'camera' && asked.status === '放好就会自动拍',
       '小熊说完“放到摄像头下面”就请 App 拍照', asked);
     await shot(hosted, '13-App拍照');
-    await hosted.evaluate(() => window.littleBearPhoto.taken());
+    await hosted.evaluate(() => window.littleBearPhoto.taken(window.photoAsks[0].request));
     await hosted.locator('#your-turn').waitFor({ timeout: 20_000 });
     const looked = await hosted.evaluate(() => ({ heard: document.getElementById('heard-text').textContent, captions: window.captions.map(c => c.text), closed: window.cameraClosed }));
     check(visionRequests.at(-1) === `data:image/jpeg;base64,${PHOTO}`, '照片发给了看图模型');
@@ -409,7 +409,9 @@ try {
       '小熊看了照片接着讲，拍照那一段之后的话不说', looked);
     await ask();
     await hosted.waitForFunction(() => window.photoAsks.length === 2, null, { timeout: 20_000 });
-    await hosted.evaluate(() => window.littleBearPhoto.cancelled(null));
+    await hosted.evaluate(() => { window.littleBearPhoto.taken(window.photoAsks[0].request); window.littleBearPhoto.cancelled(window.photoAsks[0].request, '旧的'); });
+    check(await hosted.locator('#orb[data-phase="camera"]').count() === 1, '上一次拍照迟到的回答不影响这一次');
+    await hosted.evaluate(() => window.littleBearPhoto.cancelled(window.photoAsks[1].request, null));
     await hosted.locator('#notice', { hasText: '不拍啦' }).waitFor();
     check(await hosted.locator('#orb[data-phase="listening"]').count() === 1, '不拍了就回到听孩子说话');
     await ask();
