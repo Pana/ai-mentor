@@ -118,7 +118,22 @@ async function readBody(req, max) {
   return Buffer.concat(chunks);
 }
 
-export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now }) {
+/**
+ * The phase-1 family API (homework, rewards, devices, accounts) on one SQLite database in `dataDir`.
+ * @param {object} options
+ * @param {string} options.dataDir database and uploaded files
+ * @param {string} [options.bootstrapToken] `PARENT_BOOTSTRAP_TOKEN`; empty disables connecting a parent phone with it
+ * @param {object} [options.model] chat-completions model `{apiUrl, apiKey, model}` for parsing homework text
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {() => number} [options.now] clock in milliseconds, for tests
+ * @param {{seal: Function, open: Function} | null} [options.voiceprint] the voiceprint engine (voiceprint.mjs), or null
+ *   when the server cannot do voiceprint; it encrypts the stored voiceprints
+ * @returns {{handle: Function, db: object, deviceFor: Function, learnerContext: Function, voiceprintFor: Function,
+ *   saveVoiceprint: Function, saveTeacherMemory: Function, saveTeacherAlert: Function, recordPractice: Function,
+ *   practiceByPoint: Function, sweepFiles: Function, close: Function}} `handle(req, res)` answers `/v1/*` requests
+ *   (resolves false for paths it does not own); the rest serve the voice teacher and maintenance
+ */
+export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now, voiceprint = null }) {
   if (bootstrapToken && (bootstrapToken.length < 24 || /\s/.test(bootstrapToken))) throw new Error('PARENT_BOOTSTRAP_TOKEN must contain at least 24 non-space characters');
   mkdirSync(join(dataDir, 'files'), { recursive: true });
   const db = openDatabase(join(dataDir, 'littlebear.db'));
@@ -552,6 +567,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(child.id);
     q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
     q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
+    q('DELETE FROM voiceprints WHERE child_id = ?').run(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
@@ -565,6 +581,29 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   route('DELETE', '/v1/children/:id/teacher-memory', PARENT, ({ familyId, params }) => {
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(childIn(familyId, params.id).id);
     return { ok: true };
+  });
+
+  // Voiceprint (声纹): the voice teacher listens only to this child's voice. The parent turns it on or off; the child
+  // enrolls on the tablet the next time they talk to the teacher (teacher.mjs). DELETE forgets the voice, so the child
+  // enrolls again. `available` is false when the server cannot do voiceprint (no model or key). `enrolled` means a
+  // voiceprint is stored that the current key opens, whether or not it is switched on: turning it off keeps it, so
+  // turning it back on needs no new enrollment. The teacher session reports `enrolled` the same way.
+  const voiceprintState = childId => {
+    const row = q('SELECT enabled, embedding, enrolled_at FROM voiceprints WHERE child_id = ?').get(childId);
+    const enrolled = Boolean(voiceprint?.open(row?.embedding ?? null, childId));
+    return { available: Boolean(voiceprint), enabled: !!row?.enabled, enrolled, enrolledAt: enrolled ? row.enrolled_at : null };
+  };
+  route('GET', '/v1/children/:id/voiceprint', PARENT, ({ familyId, params }) => voiceprintState(childIn(familyId, params.id).id));
+  route('PUT', '/v1/children/:id/voiceprint', PARENT, ({ familyId, params, body }) => {
+    const child = childIn(familyId, params.id), enabled = bool(body.enabled);
+    q(`INSERT INTO voiceprints (child_id, family_id, enabled, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (child_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`).run(child.id, familyId, enabled ? 1 : 0, iso());
+    return voiceprintState(child.id);
+  });
+  route('DELETE', '/v1/children/:id/voiceprint', PARENT, ({ familyId, params }) => {
+    const child = childIn(familyId, params.id);
+    q('UPDATE voiceprints SET embedding = NULL, enrolled_at = NULL, updated_at = ? WHERE child_id = ?').run(iso(), child.id);
+    return voiceprintState(child.id);
   });
 
   // The mistake book: what the child practised with the voice teacher, weak points first.
@@ -1111,5 +1150,29 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     db.close();
   }
 
-  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
+  /**
+   * The child's voiceprint setting as it is now (a parent may change it during a conversation).
+   * @param {string} childId
+   * @returns {{enabled: boolean, embedding: Float32Array | null, updatedAt: string | null}} `embedding` is the decrypted
+   *   voiceprint, null before enrolling or when the current key does not open it
+   */
+  function voiceprintFor(childId) {
+    const row = q('SELECT enabled, embedding, updated_at FROM voiceprints WHERE child_id = ?').get(childId);
+    return { enabled: !!row?.enabled, embedding: voiceprint?.open(row?.embedding ?? null, childId) ?? null, updatedAt: row?.updated_at ?? null };
+  }
+
+  /**
+   * The child finished enrolling: store their voiceprint, encrypted.
+   * @param {string} familyId
+   * @param {string} childId
+   * @param {ArrayLike<number>} embedding the voiceprint vector
+   * @returns {boolean} false when the child is gone, a parent turned voiceprint off meanwhile, or there is no engine
+   */
+  function saveVoiceprint(familyId, childId, embedding) {
+    if (closed || !voiceprint || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return false;
+    return q('UPDATE voiceprints SET embedding = ?, enrolled_at = ?, updated_at = ? WHERE child_id = ? AND family_id = ? AND enabled = 1')
+      .run(voiceprint.seal(embedding, childId), iso(), iso(), childId, familyId).changes > 0;
+  }
+
+  return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
 }

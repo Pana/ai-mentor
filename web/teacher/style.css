@@ -64,6 +64,20 @@ p, h1, h2 { margin: 0; }
 .board-content:empty { display: none; }
 .board-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; padding: 32px; text-align: center; }
 .board-content:not(:empty) + .board-empty { display: none; }
+/* Voiceprint enrollment covers the board while the child reads the sentences. */
+.board.enrolling .board-empty, .board.enrolling .board-content { visibility: hidden; }
+.enroll { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+  padding: 32px; text-align: center; background: var(--card-soft); }
+.enroll h2 { font: 800 clamp(24px, 3.4vmin, 32px)/1.3 var(--rounded); }
+.enroll-why { color: var(--ink2); font-size: 19px; }
+.enroll-dots { display: flex; gap: 12px; }
+.enroll-dots span { width: 16px; height: 16px; border-radius: 50%; background: var(--line); }
+.enroll-dots span.done { background: var(--pine); }
+.enroll-step { color: var(--ink3); font-weight: 600; font-size: 18px; min-height: 1.5em; }
+.enroll-sentence { max-width: 720px; padding: 24px 28px; border: 4px solid transparent; border-radius: 24px; background: var(--card);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 6%); font: 700 clamp(26px, 4.6vmin, 38px)/1.4 var(--rounded); transition: border-color .2s; }
+.enroll-sentence.reading { border-color: var(--pine); }
+.enroll-hint { color: var(--honey-ink); font-weight: 600; font-size: 19px; min-height: 1.5em; }
 .board-empty p { font: 700 clamp(22px, 3.2vmin, 30px)/1.3 var(--rounded); color: var(--ink2); }
 .suggestions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; max-width: 560px; }
 .suggestion { border: 0; border-radius: 999px; min-height: 48px; padding: 8px 18px; background: var(--pine-soft); color: var(--pine); font-weight: 600; font-size: 19px; }
@@ -81,8 +95,8 @@ p, h1, h2 { margin: 0; }
 .orb-spin { display: none; border: 6px solid transparent; border-top-color: var(--honey); animation: spin 1s linear infinite; }
 .orb-bear { width: 64%; height: 64%; position: relative; }
 .orb[data-phase="listening"] .orb-fill { animation: breathe 1.8s ease-in-out infinite; }
-.orb[data-phase="hearing"] { --ring: var(--pine); }
-.orb[data-phase="hearing"] .orb-fill { transform: scale(calc(.9 + var(--level) * .35)); }
+.orb[data-phase="hearing"], .orb[data-phase="enrolling"] { --ring: var(--pine); }
+.orb[data-phase="hearing"] .orb-fill, .orb[data-phase="enrolling"] .orb-fill { transform: scale(calc(.9 + var(--level) * .35)); }
 .orb[data-phase="thinking"] .orb-spin { display: block; }
 .orb[data-phase="speaking"] { --ring: var(--honey); }
 .orb[data-phase="speaking"] .orb-fill, .orb[data-phase="speaking"] .orb-ring { animation: talk .9s ease-in-out infinite alternate; }
@@ -98,7 +112,7 @@ p, h1, h2 { margin: 0; }
 .caption { width: 100%; background: var(--card); border-radius: 20px; padding: 16px; text-align: center; font: 500 22px/1.45 var(--rounded); overflow-wrap: anywhere; }
 .heard { width: 100%; display: flex; gap: 8px; align-items: flex-start; background: var(--chip); border-radius: 16px; padding: 12px; color: var(--ink2); font-size: 18px; overflow-wrap: anywhere; }
 .avatar { flex: none; width: 30px; height: 30px; border-radius: 50%; background: #cde7da; color: var(--pine); display: grid; place-items: center; font-weight: 900; font-size: 14px; }
-.notice { color: var(--honey-ink); font-size: 16px; text-align: center; }
+.notice { color: var(--honey-ink); font-size: 16px; text-align: center; white-space: pre-line; }
 
 .primary, .secondary { border-radius: 999px; min-height: 52px; padding: 8px 26px; font-weight: 700; font-size: 18px; }
 .primary { border: 0; background: var(--pine); color: #fff; }

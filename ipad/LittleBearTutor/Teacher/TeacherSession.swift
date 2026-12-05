@@ -24,12 +24,32 @@ import SwiftUI
 /// Asked to look at the child's paper, the teacher says one segment marked `photo`. Once it has been heard the view
 /// shows the camera and counts down (`phase == .camera`); the photo goes up as `input.image`, and the server has it
 /// read before the teacher answers.
+///
+/// Voiceprint (声纹): when a parent turned on 只听孩子的声音 and the child has not enrolled yet, the conversation starts
+/// with the child reading three sentences (`phase == .enrolling`). After that the server drops sentences in another
+/// voice (`input.rejected`) the way noise is dropped.
 @MainActor final class TeacherSession: ObservableObject {
     enum Phase: Equatable {
         case connecting, listening, hearing, thinking, speaking, ended
         /// The teacher asked to see the child's paper: the camera is up and counting down.
         case camera
+        /// The child reads sentences so the bear learns their voice (`enrollment`).
+        case enrolling
         case failed(String)
+    }
+
+    /// Teaching the bear the child's voice: which sentence to read and how it went.
+    struct Enrollment: Equatable {
+        var sentences: [String] = []
+        var needed = 3
+        /// Sentences read well so far.
+        var count = 0
+        /// The mic hears the child reading.
+        var reading = false
+        /// The sentence was sent; the server is checking it.
+        var checking = false
+        var hint: String?
+        var sentence: String { sentences.isEmpty ? "" : sentences[min(count, sentences.count - 1)] }
     }
 
     @Published private(set) var phase: Phase = .connecting
@@ -50,12 +70,20 @@ import SwiftUI
     @Published private(set) var looking = false
     /// The last photo the child took for the teacher, shown beside what they said.
     @Published private(set) var photo: UIImage?
+    /// While `phase == .enrolling`.
+    @Published private(set) var enrollment: Enrollment?
     @Published var muted = false {
         didSet {
             audio.muted = muted
             if muted, phase == .hearing { cancelHearing() }
+            if muted, enrollment?.reading == true {
+                send(["type": "input.audio.cancel"])
+                enrollment?.reading = false
+            }
         }
     }
+    /// The parent turned on voiceprint and the child has not enrolled: enroll once the mic is up.
+    private var wantsEnrollment = false
     let voiceLevel = VoiceLevel()
 
     private struct Segment {
@@ -112,9 +140,32 @@ import SwiftUI
     /// The conversation is connected and can take a sentence.
     var canTalk: Bool {
         switch phase {
-        case .connecting, .ended, .failed: return false
+        case .connecting, .ended, .failed, .enrolling: return false
         default: return socket != nil
         }
+    }
+
+    // MARK: Voiceprint enrollment
+
+    private func beginEnrollment() {
+        enrollment = Enrollment()
+        phase = .enrolling
+        send(["type": "voiceprint.enroll.start"])
+    }
+
+    /// The child would rather not read now: this conversation hears everyone; the tablet asks again next time.
+    func skipEnrollment() {
+        guard phase == .enrolling else { return }
+        send(["type": "voiceprint.enroll.cancel"])
+        finishEnrollment(notice: "这次先不录。旁边有人说话，小熊也会听到。")
+    }
+
+    private func finishEnrollment(notice message: String?) {
+        enrollment = nil
+        wantsEnrollment = false
+        audio.resetDetection()
+        notice = message
+        if phase == .enrolling { phase = .listening }
     }
 
     // MARK: Lifecycle
@@ -123,6 +174,7 @@ import SwiftUI
         stop()
         finished = false
         elements = []; focus = nil; caption = ""; heard = ""; notice = nil; photo = nil; looking = false
+        enrollment = nil; wantsEnrollment = false
         phase = .connecting
         guard let base = try? APIClient.validate(session.server),
               var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { phase = .failed("服务器地址不对，请让家长检查设置。"); return }
@@ -199,6 +251,12 @@ import SwiftUI
     // MARK: Mic events
 
     private func speechStarted() {
+        if phase == .enrolling {
+            guard enrollment != nil, enrollment?.checking == false, !enrollment!.sentences.isEmpty else { return }
+            enrollment?.reading = true
+            enrollment?.hint = nil
+            return
+        }
         // While the camera counts down the child is arranging the paper, not talking to the bear.
         guard voiceInput, canTalk, phase != .camera else { return }
         let prior = phase
@@ -218,12 +276,19 @@ import SwiftUI
     }
 
     private func sendAudio(_ data: Data) {
-        guard voiceInput, phase == .hearing else { return }
+        guard voiceInput, phase == .hearing || (phase == .enrolling && enrollment?.reading == true) else { return }
         // The completion-handler send queues in call order, so audio and `input.audio.end` stay in sequence.
         socket?.send(.data(data)) { _ in }
     }
 
     private func speechEnded() {
+        if phase == .enrolling {
+            guard enrollment?.reading == true else { return }
+            enrollment?.reading = false
+            enrollment?.checking = true
+            send(["type": "input.audio.end"])
+            return
+        }
         guard voiceInput, phase == .hearing else { return }
         wordsTask?.cancel(); wordsTask = nil
         turn += 1
@@ -284,8 +349,11 @@ import SwiftUI
 
     private func captureLost() {
         if phase == .hearing { cancelHearing() }
+        let wasEnrolling = phase == .enrolling
+        if wasEnrolling { send(["type": "voiceprint.enroll.cancel"]); finishEnrollment(notice: nil) }
         voiceInput = false
-        notice = "麦克风断开了，可以先打字，或者退出再进来。"
+        let lost = "麦克风断开了，可以先打字，或者退出再进来。"
+        notice = wasEnrolling ? pendingEnrollmentNotice(after: lost) : lost
     }
 
     private func interruptIfNeeded() {
@@ -301,6 +369,8 @@ import SwiftUI
         do {
             while !Task.isCancelled {
                 let message = try await task.receive()
+                // A message from a connection that was stopped or replaced: it belongs to an earlier conversation.
+                guard !Task.isCancelled, socket === task else { return }
                 switch message {
                 case .string(let text): handle(text)
                 case .data(let data): handleAudio(data)
@@ -330,7 +400,47 @@ import SwiftUI
             let audioInfo = event["audio"] as? [String: Any]
             let output = audioInfo?["output"] as? [String: Any]
             voiceInput = audioInfo?["input"] is [String: Any]
-            Task { await startAudio(outputRate: (output?["sample_rate"] as? NSNumber)?.doubleValue ?? 24_000) }
+            let voiceprint = event["voiceprint"] as? [String: Any]
+            wantsEnrollment = voiceprint?["enabled"] as? Bool == true && voiceprint?["enrolled"] as? Bool != true
+            let rate = (output?["sample_rate"] as? NSNumber)?.doubleValue ?? 24_000
+            if let connection = socket { Task { await startAudio(outputRate: rate, for: connection) } }
+        case "voiceprint.enroll.ready":
+            guard phase == .enrolling else { return }
+            enrollment?.sentences = event["sentences"] as? [String] ?? []
+            // Nothing to read means nothing can be enrolled: talk now rather than wait on a sentence that never comes.
+            if enrollment?.sentences.isEmpty != false {
+                send(["type": "voiceprint.enroll.cancel"])
+                finishEnrollment(notice: "这次没录好声音，先直接聊吧。下次进来再录。")
+                return
+            }
+            enrollment?.needed = min(max((event["needed"] as? NSNumber)?.intValue ?? 3, 1), 10)
+        case "voiceprint.enroll.sample":
+            guard phase == .enrolling else { return }
+            enrollment?.checking = false
+            let needed = enrollment?.needed ?? 3
+            enrollment?.count = min(max((event["count"] as? NSNumber)?.intValue ?? enrollment?.count ?? 0, 0), needed)
+            if event["ok"] as? Bool == true {
+                enrollment?.hint = (enrollment?.count ?? 0) < (enrollment?.needed ?? 3) ? "很好！读下一句。" : "读完啦，小熊在记…"
+            } else {
+                enrollment?.hint = event["reason"] as? String == "short" ? "没听完整，再读一遍这句吧。" : "没听清，再读一遍吧。"
+            }
+        case "voiceprint.enroll.failed":
+            guard phase == .enrolling else { return }
+            if event["reason"] as? String == "inconsistent" {
+                enrollment?.checking = false
+                enrollment?.count = 0
+                enrollment?.hint = "要你自己读哦，旁边别人别说话。我们从第一句再来一遍。"
+            } else {
+                finishEnrollment(notice: nil)
+            }
+        case "voiceprint.enroll.done":
+            // Only for the enrollment on screen: a late one after 先跳过 or a lost mic must not claim filtering is on.
+            guard phase == .enrolling, enrollment != nil else { return }
+            finishEnrollment(notice: "小熊记住你的声音啦！现在只听你说话。")
+        case "input.rejected":
+            // Another person's voice (voiceprint): dropped like noise; the bear carries on.
+            guard phase == .hearing else { return }
+            cancelHearing()
         case "input.transcript.partial":
             guard phase == .hearing, let text = event["text"] as? String else { return }
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -425,6 +535,8 @@ import SwiftUI
             recoverable("说得太快啦，休息一下再问。")
         case "asr_unavailable":
             recoverable("刚才没听清，再说一遍好吗？")
+        case "voiceprint_unavailable":
+            finishEnrollment(notice: nil)
         default:
             recoverable("小熊刚才走神了，再说一遍吧。")
         }
@@ -444,12 +556,16 @@ import SwiftUI
         phase = .listening
     }
 
-    private func startAudio(outputRate: Double) async {
-        if voiceInput, !(await AVAudioApplication.requestRecordPermission()) {
+    /// Starts the mic and speaker for the conversation on `connection`; does nothing once that conversation is over.
+    private func startAudio(outputRate: Double, for connection: URLSessionWebSocketTask) async {
+        let serverHears = voiceInput
+        let allowed = voiceInput ? await AVAudioApplication.requestRecordPermission() : true
+        // The page was closed, or a new conversation started, while the permission prompt was up.
+        guard socket === connection else { return }
+        if !allowed {
             voiceInput = false
             notice = "没有麦克风权限，可以先打字。家长可以在系统设置里打开。"
         }
-        guard socket != nil else { return } // the page was closed while the permission prompt was up
         do {
             try audio.start(capture: voiceInput, outputRate: outputRate)
         } catch {
@@ -460,7 +576,16 @@ import SwiftUI
             try? audio.start(capture: false, outputRate: outputRate)
         }
         audio.muted = muted
-        if phase == .connecting { phase = .listening }
+        guard phase == .connecting else { return }
+        if wantsEnrollment, voiceInput { beginEnrollment(); return }
+        if wantsEnrollment, serverHears { notice = pendingEnrollmentNotice(after: notice) }
+        phase = .listening
+    }
+
+    /// The parent turned voiceprint on but the child cannot enroll now (no mic): say so, so it is not silently skipped.
+    private func pendingEnrollmentNotice(after earlier: String?) -> String {
+        let pending = "家长打开了“只听你的声音”，要先录一下声音。麦克风能用了以后，再进来一次就能录。"
+        return [earlier, pending].compactMap { $0 }.joined(separator: "\n")
     }
 
     // MARK: Presentation

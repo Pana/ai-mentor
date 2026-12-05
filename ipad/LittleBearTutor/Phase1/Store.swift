@@ -543,6 +543,14 @@ private struct Cache: Codable {
         alerts.removeAll { $0.id == id }
     }
     func clearTeacherMemory(_ child: UUID) async throws { let _: OK = try await call("DELETE", "v1/children/\(child.uuidString.lowercased())/teacher-memory") }
+    /// Voiceprint (只听孩子的声音): whether it is on for this child and whether the child has enrolled on the tablet.
+    func voiceprint(_ child: UUID) async throws -> VoiceprintState { try await call("GET", "v1/children/\(child.uuidString.lowercased())/voiceprint") }
+    func setVoiceprint(_ child: UUID, enabled: Bool) async throws -> VoiceprintState {
+        struct Body: Encodable { var enabled: Bool }
+        return try await call("PUT", "v1/children/\(child.uuidString.lowercased())/voiceprint", json: Body(enabled: enabled))
+    }
+    /// Forgets the child's voice; the tablet asks the child to enroll again the next time they talk to the teacher.
+    func clearVoiceprint(_ child: UUID) async throws -> VoiceprintState { try await call("DELETE", "v1/children/\(child.uuidString.lowercased())/voiceprint") }
     func pairingCode() async throws -> PairingCode { try await call("POST", "v1/devices/pairing-codes") }
     func devices() async throws -> [DeviceRecord] {
         struct Page: Decodable, Sendable { var devices: [DeviceRecord] }

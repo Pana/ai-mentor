@@ -147,10 +147,36 @@ const statusText = state => ({
   idle: '', connecting: '正在叫小熊老师…',
   listening: state.muted ? '麦克风关着，可以打字' : state.voiceInput ? '我在听，说吧' : '打字和小熊说话吧',
   hearing: '听着呢…', thinking: state.looking ? '小熊在看照片…' : '让我想一想…', speaking: '点我可以打断',
-  camera: '放好就会自动拍', ended: '下次见', failed: state.failure
+  camera: '放好就会自动拍', ended: '下次见', failed: state.failure,
+  enrolling: enrollingText(state)
 }[state.phase] ?? '');
 
+function enrollingText(state) {
+  if (state.muted) return '麦克风关着，打开才能录';
+  if (state.enrollment?.reading) return '听着呢…';
+  if (state.enrollment?.checking) return '小熊在听…';
+  return '大声读出这句话';
+}
+
+/** 让小熊记住你的声音: which sentence to read, how many are done, and how the last one went. */
+function renderEnrollment(enrollment) {
+  $('enroll').hidden = !enrollment;
+  $('board').classList.toggle('enrolling', Boolean(enrollment));
+  if (!enrollment) return;
+  if (child) $('enroll-title').textContent = `让小熊记住${child.name}的声音`;
+  const dots = $('enroll-dots');
+  if (dots.children.length !== enrollment.needed) dots.replaceChildren(...Array.from({ length: enrollment.needed }, () => document.createElement('span')));
+  [...dots.children].forEach((dot, index) => dot.classList.toggle('done', index < enrollment.count));
+  dots.setAttribute('aria-label', `读完 ${enrollment.count} 句，一共 ${enrollment.needed} 句`);
+  const sentence = enrollment.sentences[Math.min(enrollment.count, enrollment.sentences.length - 1)] ?? '';
+  $('enroll-step').textContent = sentence ? `第 ${Math.min(enrollment.count + 1, enrollment.needed)} 句，大声读：` : '';
+  $('enroll-sentence').textContent = sentence || '…';
+  $('enroll-sentence').classList.toggle('reading', enrollment.reading);
+  $('enroll-hint').textContent = enrollment.hint;
+}
+
 function render(state) {
+  renderEnrollment(state.phase === 'enrolling' ? state.enrollment : null);
   if (state.phase !== 'camera') closeCamera();
   $('orb').dataset.phase = state.phase;
   $('status').textContent = statusText(state);
@@ -239,6 +265,7 @@ if (host) {
   for (const id of ['leave', 'sheet-leave']) { $(id).hidden = false; $(id).addEventListener('click', leave); }
 }
 $('orb').addEventListener('click', () => session.interrupt());
+$('enroll-skip').addEventListener('click', () => session.skipEnrollment());
 $('mute').addEventListener('click', () => session.setMuted(!session.state.muted));
 $('suggestions').addEventListener('click', event => {
   const button = event.target.closest('.suggestion');

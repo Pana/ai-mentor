@@ -1089,6 +1089,110 @@ struct TeacherMemory: Decodable, Sendable {
     var updatedAt: String?
 }
 
+/// Voiceprint for the voice teacher (`GET /v1/children/:id/voiceprint`): `available` is false when the server has no
+/// speaker model; `enrolled` once the child has read the three sentences on the tablet.
+struct VoiceprintState: Decodable, Sendable {
+    var available: Bool
+    var enabled: Bool
+    var enrolled: Bool
+    var enrolledAt: String?
+}
+
+/// 只听孩子的声音: a parent turns it on; the child enrolls on the tablet the next time they open 小熊老师.
+struct VoiceprintSection: View {
+    @EnvironmentObject private var store: HomeworkStore
+    let childID: UUID
+    let name: String
+    @State private var state: VoiceprintState?
+    /// The switch position being saved: shown until the server answers.
+    @State private var saving: Bool?
+    /// A save or delete is waiting for the server: everything stays disabled, so requests cannot overlap and an
+    /// older answer cannot overwrite a newer one.
+    @State private var busy = false
+    /// The request in flight, cancelled when the editor closes so a late answer changes nothing.
+    @State private var request: Task<Void, Never>?
+    @State private var loadFailed = false
+    @State private var confirmingReset = false
+
+    var body: some View {
+        Section {
+            if let state {
+                Toggle("只听\(name)的声音", isOn: Binding(get: { saving ?? state.enabled }, set: { on in save(on) }))
+                    .disabled(!state.available || busy)
+                if !state.available {
+                    Text("服务器还没有安装声纹模型，暂时不能打开。").font(.callout).foregroundStyle(Color.ink2)
+                } else if state.enabled && !state.enrolled {
+                    Label("下次打开小熊老师时，请\(name)在平板上读三句话，录下声音。", systemImage: "mic").font(.callout).foregroundStyle(Color.ink2)
+                } else if state.enrolled {
+                    LabeledContent("声纹", value: enrolledText(state.enrolledAt))
+                    if !state.enabled {
+                        Text("已关闭，声纹还保存着，再打开不用重新录。").font(.callout).foregroundStyle(Color.ink2)
+                    }
+                    Button(state.enabled ? "重新录入" : "删除声纹", role: .destructive) { confirmingReset = true }
+                        .disabled(busy)
+                        .confirmationDialog(state.enabled ? "删除现在的声纹？下次打开小熊老师时，\(name)要重新读三句话。" : "删除\(name)的声纹？再打开时要重新读三句话。",
+                                            isPresented: $confirmingReset, titleVisibility: .visible) {
+                            Button("删除", role: .destructive) {
+                                run { try await store.clearVoiceprint(childID) }
+                            }
+                            Button("取消", role: .cancel) {}
+                        }
+                }
+            } else if loadFailed {
+                Button("没有读到声纹设置，点这里再试一次") { Task { await load() } }
+            } else {
+                Text("正在读取…").foregroundStyle(Color.ink2)
+            }
+        } header: { Text("声纹识别") } footer: {
+            Text("打开后，小熊老师只听\(name)说话：旁边有人说话、看电视时不会被打断。很短的回答（“对”“嗯”）不检查。声纹是孩子的生物识别信息，打开即表示你同意在服务器上加密保存一串声音特征数字（不保存录音）；“删除声纹”或“重新录入”会删掉它。")
+        }
+        .task { await load() }
+        // Also when a list scrolls the section away: `.task` reads the setting again when it comes back.
+        .onDisappear { request?.cancel(); request = nil; saving = nil; busy = false }
+    }
+
+    private func load() async {
+        loadFailed = false
+        do { state = try await store.voiceprint(childID) } catch { loadFailed = state == nil }
+    }
+
+    /// Turns it on or off; the switch then shows what the server stored.
+    private func save(_ on: Bool) {
+        guard !busy else { return }
+        saving = on
+        run { try await store.setVoiceprint(childID, enabled: on) }
+    }
+
+    /// One request at a time, failed or not: `busy` is cleared only once it is answered.
+    /// The server's answer is applied only while the editor is open; closing it cancels the request.
+    private func run(_ call: @escaping () async throws -> VoiceprintState) {
+        guard !busy else { saving = nil; return }
+        busy = true
+        request = Task {
+            await perform(store) {
+                let answer = try await call()
+                try Task.checkCancellation()
+                state = answer
+            }
+            guard !Task.isCancelled else { return }
+            saving = nil
+            busy = false
+            request = nil
+        }
+    }
+
+    private func enrolledText(_ iso: String?) -> String {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let iso, let date = parser.date(from: iso) else { return "已录入" }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "zh_CN")
+        format.timeZone = store.timeZone
+        format.dateFormat = "M月d日录入"
+        return format.string(from: date)
+    }
+}
+
 struct ChildEditor: View {
     @EnvironmentObject private var store: HomeworkStore
     @Environment(\.dismiss) private var dismiss
@@ -1117,6 +1221,7 @@ struct ChildEditor: View {
                     } header: { Text("小熊老师的记忆") } footer: {
                         Text("每次语音对话结束后，小熊老师会把学了什么、哪里卡住记成几行小结，下次接着教。录音和对话原文不会保存。")
                     }
+                    VoiceprintSection(childID: draft.id, name: draft.name)
                 }
             }
             .task { if !draft.isNew { memory = (try? await store.teacherMemory(draft.id)) ?? TeacherMemory(card: "", sessions: 0, updatedAt: nil) } }

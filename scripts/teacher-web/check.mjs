@@ -8,7 +8,7 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -494,6 +494,36 @@ try {
   asrHearsNothing = false;
   await coughing.close();
   third.child.kill();
+
+  // 6c. Voiceprint (只听孩子的声音): the parent turns it on, the child reads three sentences, then the same voice is
+  //     heard as usual. Needs the speaker model (scripts/fetch-speaker-model.sh); skipped without it.
+  const speakerModel = process.env.SPEAKER_MODEL || join(root, 'server/data/models/speaker-campplus.onnx');
+  if (existsSync(speakerModel)) {
+    console.log('声纹录入');
+    const fourth = await gateway('data-voiceprint', { ...speechServices, SPEAKER_MODEL: speakerModel, VOICEPRINT_KEY: 'ab'.repeat(32) });
+    const reader = await launch('voiceprint', [3, 6.5, 10, 15], { speech: 2.4 });
+    const enroll = await newPage(reader, { width: 1180, height: 820 });
+    await connect(enroll, fourth.url);
+    const deviceToken = await enroll.evaluate(() => localStorage.getItem('teacher.token'));
+    const kid = (await (await fetch(`${fourth.url}/v1/me`, { headers: { Authorization: `Bearer ${deviceToken}` } })).json()).children[0];
+    const voiceprint = async (method, body) => (await fetch(`${fourth.url}/v1/children/${kid.id}/voiceprint`, { method,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${deviceToken}` }, body: body && JSON.stringify(body) })).json();
+    check((await voiceprint('PUT', { enabled: true })).available === true, '服务器装了声纹模型，家长可以打开');
+    await enroll.locator('#start').click();
+    await enroll.locator('#enroll-sentence', { hasText: '小熊老师你好' }).waitFor({ timeout: 10_000 });
+    check(await enroll.locator('#enroll-title').textContent() === '让小熊记住林林的声音' && !(await enroll.locator('.suggestion').first().isVisible()),
+      '打开后第一次进来先录声纹，白板上显示要读的句子');
+    await shot(enroll, '13-录声纹');
+    await enroll.locator('#enroll-dots span.done').first().waitFor({ timeout: 15_000 });
+    check((await enroll.locator('#enroll-hint').textContent()) === '很好！读下一句。', '读完一句点亮一个圆点，提示读下一句');
+    await enroll.locator('#notice', { hasText: '小熊记住你的声音啦' }).waitFor({ timeout: 20_000 });
+    check(await enroll.locator('#enroll').isHidden() && (await enroll.locator('#status').textContent()) === '我在听，说吧', '读完三句后录好，回到对话');
+    check((await voiceprint('GET')).enrolled === true, '服务端存下了声纹');
+    await enroll.locator('#heard-text', { hasText: HEARD }).waitFor({ timeout: 15_000 });
+    check(true, '录好之后，同一个声音说话照常听到');
+    await reader.close();
+    fourth.child.kill();
+  } else console.log('声纹录入：没有声纹模型，跳过（scripts/fetch-speaker-model.sh）');
 
   // 7. No speech services on the server: typing only, each segment stays long enough to read.
   console.log('没有配置语音');
