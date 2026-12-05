@@ -24,6 +24,17 @@ import { TeacherAudio } from './audio.mjs';
  */
 /** No recognized words this long after the mic heard “speech”: it was noise, so stop listening to it. */
 const NO_WORDS_MS = 4000;
+/** How long enrollment waits for the server to start or to take a sentence before giving up. */
+const ENROLL_WAIT_MS = 15_000;
+
+/** What the child is told after reading an enrollment sentence (`voiceprint.enroll.sample`). */
+function sampleHint(event, allRead) {
+  if (allRead) return '读完啦，小熊在记…';
+  if (event.ok) return '很好！读下一句。';
+  if (event.reason === 'short') return '没听完整，再读一遍这句吧。';
+  return '没听清，再读一遍吧。';
+}
+
 /** The parent turned voiceprint on, but the child cannot enroll now: added to what is already said. */
 const pendingEnrollment = earlier => [earlier, '家长打开了“只听你的声音”，要先录一下声音。麦克风能用了以后，再进来一次就能录。'].filter(Boolean).join('\n');
 
@@ -60,6 +71,8 @@ export class TeacherSession {
   #held = null;
   /** The parent turned on voiceprint and the child has not enrolled: enroll once the mic is up. */
   #wantsEnrollment = false;
+  /** Armed while enrollment waits on the server (to start, or to take a sentence): no answer means no enrollment. */
+  #enrollTimer = null;
 
   constructor() {
     this.audio.onSpeechStart = () => this.#speechStarted();
@@ -88,6 +101,7 @@ export class TeacherSession {
     this.stop();
     this.audio.unlock();
     this.#wantsEnrollment = false;
+    this.#awaitEnrollment(false);
     this.#set({ phase: 'connecting', failure: '', caption: '', heard: '', notice: '', awaiting: false, looking: false, enrollment: null });
     const url = new URL('/v1/teacher', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -171,6 +185,20 @@ export class TeacherSession {
   #beginEnrollment() {
     this.#set({ phase: 'enrolling', enrollment: { sentences: [], needed: 3, count: 0, reading: false, checking: false, hint: '' } });
     this.#send({ type: 'voiceprint.enroll.start' });
+    this.#awaitEnrollment(true);
+  }
+
+  /** Waits at most ENROLL_WAIT_MS for the server; then enrollment is given up and the conversation goes on. */
+  #awaitEnrollment(waiting) {
+    clearTimeout(this.#enrollTimer);
+    this.#enrollTimer = null;
+    if (!waiting) return;
+    this.#enrollTimer = setTimeout(() => {
+      this.#enrollTimer = null;
+      if (this.state.phase !== 'enrolling') return;
+      this.#send({ type: 'voiceprint.enroll.cancel' });
+      this.#finishEnrollment('这次没录好声音，先直接聊吧。下次进来再录。');
+    }, ENROLL_WAIT_MS);
   }
 
   /** The child would rather not read now: this conversation hears everyone; the tablet asks again next time. */
@@ -181,6 +209,7 @@ export class TeacherSession {
   }
 
   #finishEnrollment(notice) {
+    this.#awaitEnrollment(false);
     this.#wantsEnrollment = false;
     this.audio.resetDetection();
     this.#set({ enrollment: null, notice, ...(this.state.phase === 'enrolling' ? { phase: 'listening' } : {}) });
@@ -247,6 +276,7 @@ export class TeacherSession {
       if (!this.state.enrollment?.reading) return;
       this.#enroll({ reading: false, checking: true });
       this.#send({ type: 'input.audio.end' });
+      this.#awaitEnrollment(true);
       return;
     }
     if (!this.state.voiceInput || this.state.phase !== 'hearing') return;
@@ -287,19 +317,23 @@ export class TeacherSession {
         this.#startAudio(Boolean(event.audio?.input), event.audio?.output?.sample_rate ?? 24000);
         break;
       case 'voiceprint.enroll.ready':
-        if (phase === 'enrolling') this.#enroll({ sentences: Array.isArray(event.sentences) ? event.sentences : [], needed: event.needed ?? 3 });
+        if (phase !== 'enrolling') break;
+        this.#awaitEnrollment(false);
+        this.#enroll({ sentences: Array.isArray(event.sentences) ? event.sentences.filter(text => typeof text === 'string') : [],
+          needed: Number.isInteger(event.needed) ? Math.min(Math.max(event.needed, 1), 10) : 3 });
         break;
       case 'voiceprint.enroll.sample': {
         if (phase !== 'enrolling') break;
         const count = Number.isInteger(event.count) ? event.count : this.state.enrollment?.count ?? 0;
         const needed = this.state.enrollment?.needed ?? 3;
-        const hint = event.ok ? (count < needed ? '很好！读下一句。' : '读完啦，小熊在记…')
-          : event.reason === 'short' ? '没听完整，再读一遍这句吧。' : '没听清，再读一遍吧。';
-        this.#enroll({ checking: false, count, hint });
+        const allRead = Boolean(event.ok) && count >= needed;
+        this.#enroll({ checking: false, count, hint: sampleHint(event, allRead) });
+        this.#awaitEnrollment(allRead); // all read: the voiceprint is being saved, `done` or `failed` comes next
         break;
       }
       case 'voiceprint.enroll.failed':
         if (phase !== 'enrolling') break;
+        this.#awaitEnrollment(false);
         if (event.reason === 'inconsistent') this.#enroll({ checking: false, count: 0, hint: '要你自己读哦，旁边别人别说话。我们从第一句再来一遍。' });
         else this.#finishEnrollment('');
         break;

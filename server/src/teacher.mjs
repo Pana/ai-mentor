@@ -102,8 +102,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     let learner = null, closed = false, generation = 0, controller = null, utterance = null, inputTimes = [], idleTimer;
     let connection = null, canPhoto = false;
     // Voiceprint: whether a parent turned it on, the child's stored voice, the voice to compare with (stored and on),
-    // and enrollment in progress (`{embeddings, chunks, bytes, queue}`: the sentences read so far, the audio of the one
-    // being read, and the sentences still being turned into embeddings).
+    // and enrollment in progress (`{embeddings, chunks, bytes, queue, waiting}`: the sentences read so far, the audio of
+    // the one being read, the sentences still being turned into embeddings and how many of those there are).
     let voiceprintOn = false, enrolled = null, speaker = null, enrolling = null;
     // The question the last reply waits on (`ask` of a segment the child heard): {ask, response, index}.
     let pending = null;
@@ -140,27 +140,32 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     }
 
     /**
-     * Whether the sentence being heard is the child's voice (`current.chunks`, the audio so far), judged once per
+     * While the voice is not yet known, the sentence's audio waits here (`current.waiting`) and the recognition service
+     * gets none of it: another person's words never leave the server. Once the voice is the child's, it all goes on.
+     */
+    function release(current) {
+      for (const chunk of current.waiting) current.stream.write(chunk);
+      current.waiting = null;
+    }
+
+    /**
+     * Whether the sentence being heard is the child's voice (`current.waiting`, the audio so far), judged once per
      * sentence on the model's worker thread. Another voice is dropped like noise: recognition stops and, if the
      * sentence is still going, the client is told (`input.rejected`). Fails open: if the model errs, the sentence is heard.
      * @returns {Promise<boolean>} whether it is the child's voice (the same promise on every call for one sentence)
      */
     function checkSpeaker(current) {
       if (current.verdict) return current.verdict;
-      const chunks = current.chunks, reference = speaker, seconds = current.bytes / PCM_BYTES_PER_SECOND;
-      current.checking = false; current.chunks = null;
+      const chunks = current.waiting.slice(), reference = speaker, seconds = current.bytes / PCM_BYTES_PER_SECOND;
       current.verdict = (async () => {
         let score = 1;
         try { score = cosine(await voiceprint.embed(chunks), reference); } catch (error) { console.error('teacher voiceprint error', error?.message); }
         const ok = score >= voiceprint.threshold;
         trace(`声纹 ${score.toFixed(2)}（${seconds.toFixed(1)} 秒）${ok ? '是孩子' : '不是孩子的声音，不听'}`);
         if (closed || current.dropped) return ok;
-        if (ok) {
-          if (current.held && !current.ended) send({ type: 'input.transcript.partial', text: current.held });
-          current.held = null;
-          return true;
-        }
+        if (ok) { release(current); return true; }
         current.rejected = true;
+        current.waiting = null;
         current.stream.abort();
         if (!current.ended) send({ type: 'input.rejected', reason: 'speaker' });
         return false;
@@ -175,7 +180,11 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     function enrollSentence() {
       const run = enrolling, { chunks, bytes } = run;
       run.chunks = []; run.bytes = 0;
+      // At most the sentences still needed wait their turn; more is a client misbehaving, not a child reading.
+      if (run.waiting >= ENROLL_SAMPLES) return undefined;
+      run.waiting += 1;
       run.queue = run.queue.then(async () => {
+        run.waiting -= 1;
         const sample = (ok, reason) => send({ type: 'voiceprint.enroll.sample', ok, count: run.embeddings.length,
           needed: ENROLL_SAMPLES, ...(reason ? { reason } : {}) });
         if (enrolling !== run) return;
@@ -373,22 +382,19 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           refreshVoiceprint(); // a parent may have turned it off, or on, since the last sentence
           const stream = asr.stream({
             onText: text => {
-              if (utterance?.stream !== stream) return;
-              if (utterance.checking) utterance.held = text; // shown once the voice is known to be the child's
-              else send({ type: 'input.transcript.partial', text });
+              // Only audio of the child's voice reaches the recognizer (see `release`), so its words can be shown.
+              if (utterance?.stream === stream) send({ type: 'input.transcript.partial', text });
             },
             // The recognizer heard the sentence end: the client ends the turn as if its own detector had.
             onEndpoint: () => { if (utterance?.stream === stream) { trace('识别服务判定说完'); send({ type: 'input.speech_end' }); } }
           });
-          utterance = { stream, started: Date.now(), bytes: 0, ...(speaker ? { checking: true, chunks: [], held: null } : {}) };
+          utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null };
         }
-        utterance.stream.write(message);
-        if (utterance.bytes !== undefined) utterance.bytes += message.length;
-        if (utterance.checking) {
-          utterance.chunks.push(Buffer.from(message));
-          if (utterance.bytes >= CHECK_AFTER_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(utterance);
-        }
-        return;
+        utterance.bytes += message.length;
+        if (!utterance.waiting) return utterance.stream.write(message);
+        utterance.waiting.push(Buffer.from(message));
+        if (utterance.bytes >= CHECK_AFTER_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(utterance);
+        return undefined;
       }
       let event; try { event = JSON.parse(message); } catch { return send({ type: 'error', code: 'invalid_json' }); }
       if (event?.type === 'session.start') {
@@ -419,7 +425,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           refreshVoiceprint();
           if (!voiceprint || !voiceprintOn || !api?.saveVoiceprint) return send({ type: 'error', code: 'voiceprint_unavailable' });
           dropUtterance();
-          enrolling = { embeddings: [], chunks: [], bytes: 0, queue: Promise.resolve() };
+          enrolling = { embeddings: [], chunks: [], bytes: 0, queue: Promise.resolve(), waiting: 0 };
           return send({ type: 'voiceprint.enroll.ready', sentences: ENROLL_SENTENCES, needed: ENROLL_SAMPLES });
         case 'voiceprint.enroll.cancel': enrolling = null; return undefined;
         case 'input.audio.cancel':
@@ -431,8 +437,10 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (current?.started) trace(`录音 ${(current.bytes / 32_000).toFixed(1)} 秒，开口后 ${((Date.now() - current.started) / 1000).toFixed(1)} 秒才收到“说完了”`);
           if (current) current.ended = true;
           if (!current || current.unsupported || current.rejected) return send({ type: 'input.transcript.empty', turn });
-          if (current.checking && current.bytes < MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) trace('太短，不查声纹');
-          else if (current.checking) checkSpeaker(current);
+          if (current.waiting && !current.verdict) {
+            if (current.bytes >= MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(current);
+            else { trace('太短，不查声纹'); release(current); }
+          }
           // A check still running (started mid-sentence, or just now) decides first; another voice is not heard.
           if (current.verdict && !(await current.verdict)) return send({ type: 'input.transcript.empty', turn });
           if (closed) return;
@@ -463,7 +471,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         }
         default: return undefined;
       }
-    }, () => { closed = true; clearTimeout(idleTimer); cancelResponse(); dropUtterance(); remember(); }, { protocol: selected });
+    }, () => { closed = true; enrolling = null; clearTimeout(idleTimer); cancelResponse(); dropUtterance(); remember(); }, { protocol: selected });
     if (!connection) return;
     touch();
     connection.sendJSON({ type: 'hello', protocol: PROTOCOL });

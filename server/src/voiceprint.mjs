@@ -161,8 +161,8 @@ export async function createVoiceprint({ modelPath, key = null, threshold = DEFA
   if (!key) return off('VOICEPRINT_KEY is missing or not 32 bytes');
   try { createRequire(import.meta.url).resolve('sherpa-onnx-node'); } catch { return off('sherpa-onnx-node is not installed'); }
 
+  // Kept referenced while the model loads: before the HTTP server listens it may be the only thing keeping Node alive.
   const worker = new Worker(new URL('./voiceprint-worker.mjs', import.meta.url), { workerData: { modelPath, numThreads } });
-  worker.unref();
   const pending = new Map();
   let nextId = 1, broken = null;
   const fail = error => {
@@ -182,6 +182,7 @@ export async function createVoiceprint({ modelPath, key = null, threshold = DEFA
     if (!quiet) console.error('Voiceprint off: speaker model could not load:', error?.message);
     return null;
   }
+  worker.unref(); // loaded: an idle worker must not keep the process from exiting
   worker.on('message', ({ id, vector, error }) => {
     const call = pending.get(id);
     if (!call) return;

@@ -233,7 +233,7 @@ struct VoiceprintEnrollPanel: View {
             Text("让小熊记住\(name)的声音").font(.system(size: 30, weight: .heavy, design: .rounded)).foregroundStyle(Color.ink)
             Text("记住以后，旁边有人说话，小熊也只听你的。").font(.system(size: 19)).foregroundStyle(Color.ink2)
             HStack(spacing: 12) {
-                ForEach(0..<enrollment.needed, id: \.self) { index in
+                ForEach(0..<max(0, enrollment.needed), id: \.self) { index in
                     Circle().fill(index < enrollment.count ? Color.pine : Color.line).frame(width: 16, height: 16)
                 }
             }

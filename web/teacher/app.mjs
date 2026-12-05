@@ -148,8 +148,15 @@ const statusText = state => ({
   listening: state.muted ? '麦克风关着，可以打字' : state.voiceInput ? '我在听，说吧' : '打字和小熊说话吧',
   hearing: '听着呢…', thinking: state.looking ? '小熊在看照片…' : '让我想一想…', speaking: '点我可以打断',
   camera: '放好就会自动拍', ended: '下次见', failed: state.failure,
-  enrolling: state.muted ? '麦克风关着，打开才能录' : state.enrollment?.reading ? '听着呢…' : state.enrollment?.checking ? '小熊在听…' : '大声读出这句话'
+  enrolling: enrollingText(state)
 }[state.phase] ?? '');
+
+function enrollingText(state) {
+  if (state.muted) return '麦克风关着，打开才能录';
+  if (state.enrollment?.reading) return '听着呢…';
+  if (state.enrollment?.checking) return '小熊在听…';
+  return '大声读出这句话';
+}
 
 /** 让小熊记住你的声音: which sentence to read, how many are done, and how the last one went. */
 function renderEnrollment(enrollment) {

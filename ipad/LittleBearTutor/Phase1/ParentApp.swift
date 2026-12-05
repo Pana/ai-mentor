@@ -1104,8 +1104,11 @@ struct VoiceprintSection: View {
     let childID: UUID
     let name: String
     @State private var state: VoiceprintState?
-    /// A change being saved: the switch shows it and stays disabled until the server answers, so taps cannot overlap.
+    /// The switch position being saved: shown until the server answers.
     @State private var saving: Bool?
+    /// A save or delete is waiting for the server: everything stays disabled, so requests cannot overlap and an
+    /// older answer cannot overwrite a newer one.
+    @State private var busy = false
     @State private var loadFailed = false
     @State private var confirmingReset = false
 
@@ -1113,7 +1116,7 @@ struct VoiceprintSection: View {
         Section {
             if let state {
                 Toggle("只听\(name)的声音", isOn: Binding(get: { saving ?? state.enabled }, set: { on in save(on) }))
-                    .disabled(!state.available || saving != nil)
+                    .disabled(!state.available || busy)
                 if !state.available {
                     Text("服务器还没有安装声纹模型，暂时不能打开。").font(.callout).foregroundStyle(Color.ink2)
                 } else if state.enabled && !state.enrolled {
@@ -1124,11 +1127,11 @@ struct VoiceprintSection: View {
                         Text("已关闭，声纹还保存着，再打开不用重新录。").font(.callout).foregroundStyle(Color.ink2)
                     }
                     Button(state.enabled ? "重新录入" : "删除声纹", role: .destructive) { confirmingReset = true }
-                        .disabled(saving != nil)
+                        .disabled(busy)
                         .confirmationDialog(state.enabled ? "删除现在的声纹？下次打开小熊老师时，\(name)要重新读三句话。" : "删除\(name)的声纹？再打开时要重新读三句话。",
                                             isPresented: $confirmingReset, titleVisibility: .visible) {
                             Button("删除", role: .destructive) {
-                                Task { await perform(store) { self.state = try await store.clearVoiceprint(childID) } }
+                                run { self.state = try await store.clearVoiceprint(childID) }
                             }
                             Button("取消", role: .cancel) {}
                         }
@@ -1149,13 +1152,21 @@ struct VoiceprintSection: View {
         do { state = try await store.voiceprint(childID) } catch { loadFailed = state == nil }
     }
 
-    /// One change at a time: the switch is disabled until this one is saved, then shows what the server stored.
+    /// Turns it on or off; the switch then shows what the server stored.
     private func save(_ on: Bool) {
-        guard saving == nil else { return }
+        guard !busy else { return }
         saving = on
+        run { self.state = try await store.setVoiceprint(childID, enabled: on) }
+    }
+
+    /// One request at a time, failed or not: `busy` is cleared only once it is answered.
+    private func run(_ request: @escaping () async throws -> Void) {
+        guard !busy else { saving = nil; return }
+        busy = true
         Task {
-            await perform(store) { self.state = try await store.setVoiceprint(childID, enabled: on) }
+            await perform(store, request)
             saving = nil
+            busy = false
         }
     }
 

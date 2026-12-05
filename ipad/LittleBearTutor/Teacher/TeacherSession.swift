@@ -369,6 +369,8 @@ import SwiftUI
         do {
             while !Task.isCancelled {
                 let message = try await task.receive()
+                // A message from a connection that was stopped or replaced: it belongs to an earlier conversation.
+                guard !Task.isCancelled, socket === task else { return }
                 switch message {
                 case .string(let text): handle(text)
                 case .data(let data): handleAudio(data)
@@ -404,11 +406,12 @@ import SwiftUI
         case "voiceprint.enroll.ready":
             guard phase == .enrolling else { return }
             enrollment?.sentences = event["sentences"] as? [String] ?? []
-            enrollment?.needed = (event["needed"] as? NSNumber)?.intValue ?? 3
+            enrollment?.needed = min(max((event["needed"] as? NSNumber)?.intValue ?? 3, 1), 10)
         case "voiceprint.enroll.sample":
             guard phase == .enrolling else { return }
             enrollment?.checking = false
-            enrollment?.count = (event["count"] as? NSNumber)?.intValue ?? enrollment?.count ?? 0
+            let needed = enrollment?.needed ?? 3
+            enrollment?.count = min(max((event["count"] as? NSNumber)?.intValue ?? enrollment?.count ?? 0, 0), needed)
             if event["ok"] as? Bool == true {
                 enrollment?.hint = (enrollment?.count ?? 0) < (enrollment?.needed ?? 3) ? "很好！读下一句。" : "读完啦，小熊在记…"
             } else {

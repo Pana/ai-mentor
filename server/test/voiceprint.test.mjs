@@ -185,6 +185,7 @@ test('voiceprint: another voice is dropped like noise, the child is heard, short
   await until(e => e.type === 'input.rejected');
   assert.equal(events.find(e => e.type === 'input.rejected').reason, 'speaker');
   assert.equal(asrLog.aborted, 1, 'recognition stops');
+  assert.equal(asrLog.written, 0, "another person's audio never reaches the recognition service");
   const written = asrLog.written;
   ws.send(voice(2, 0.5)); // still in flight when the client cancels
   send({ type: 'input.audio.cancel' });
@@ -197,8 +198,9 @@ test('voiceprint: another voice is dropped like noise, the child is heard, short
   await until(e => e.type === 'input.rejected' && events.filter(x => x.type === 'input.rejected').length === 2);
   send({ type: 'input.audio.end', turn: 1 });
   assert.equal((await until(e => e.type === 'input.transcript.empty')).turn, 1);
+  assert.equal(asrLog.written, 0);
 
-  // The child: the words held back during the check are shown, and the sentence is answered.
+  // The child: the audio held back during the check goes on to recognition, and the sentence is answered.
   ws.send(voice(1, 1)); ws.send(voice(1, 1));
   assert.equal((await until(e => e.type === 'input.transcript.partial')).text, '我会了');
   send({ type: 'input.audio.end', turn: 2 });
@@ -287,6 +289,21 @@ test('voiceprint: results that come back after the child skipped enrollment are 
   for (let i = 0; i < 3; i++) { ws.send(voice(1, 2)); send({ type: 'input.audio.end' }); }
   await until(e => e.type === 'voiceprint.enroll.done');
   assert.deepEqual(events.filter(e => e.type === 'voiceprint.enroll.sample').map(e => e.count), [1, 2, 3]);
+});
+
+test('voiceprint: a client that floods enrollment with sentences gets no more than three worked on', async t => {
+  const { connect, call, parent, childId } = await setup(t, { voiceprint: { ...fakeVoiceprint, delayMs: 40 } });
+  await call('PUT', `/v1/children/${childId}/voiceprint`, parent, { enabled: true });
+  const { ws, send, until, events, settle } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+  send({ type: 'voiceprint.enroll.start' });
+  await until(e => e.type === 'voiceprint.enroll.ready');
+  for (let i = 0; i < 20; i++) { ws.send(voice(1, 2)); send({ type: 'input.audio.end' }); }
+  await until(e => e.type === 'voiceprint.enroll.done');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  await settle();
+  assert.ok(events.filter(e => e.type === 'voiceprint.enroll.sample').length <= 4, JSON.stringify(events.map(e => e.type)));
 });
 
 test('voiceprint: without the model the session says so and the parent sees it is not available', async t => {
