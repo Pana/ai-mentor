@@ -500,7 +500,7 @@ try {
   const speakerModel = process.env.SPEAKER_MODEL || join(root, 'server/data/models/speaker-campplus.onnx');
   if (existsSync(speakerModel)) {
     console.log('声纹录入');
-    const fourth = await gateway('data-voiceprint', { ...speechServices, SPEAKER_MODEL: speakerModel });
+    const fourth = await gateway('data-voiceprint', { ...speechServices, SPEAKER_MODEL: speakerModel, VOICEPRINT_KEY: 'ab'.repeat(32) });
     const reader = await launch('voiceprint', [3, 6.5, 10, 15], { speech: 2.4 });
     const enroll = await newPage(reader, { width: 1180, height: 820 });
     await connect(enroll, fourth.url);

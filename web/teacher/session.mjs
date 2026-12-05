@@ -24,6 +24,8 @@ import { TeacherAudio } from './audio.mjs';
  */
 /** No recognized words this long after the mic heard “speech”: it was noise, so stop listening to it. */
 const NO_WORDS_MS = 4000;
+/** The parent turned voiceprint on, but the child cannot enroll now: added to what is already said. */
+const pendingEnrollment = earlier => [earlier, '家长打开了“只听你的声音”，要先录一下声音。麦克风能用了以后，再进来一次就能录。'].filter(Boolean).join('\n');
 
 export class TeacherSession {
   /** phase: idle | connecting | enrolling | listening | hearing | thinking | speaking | camera | ended | failed.
@@ -68,8 +70,10 @@ export class TeacherSession {
     this.audio.onLevel = level => this.onLevel?.(level);
     this.audio.onCaptureLost = () => {
       if (this.state.phase === 'hearing') this.#cancelHearing();
-      if (this.state.phase === 'enrolling') { this.#send({ type: 'voiceprint.enroll.cancel' }); this.#finishEnrollment(''); }
-      this.#set({ voiceInput: false, notice: '麦克风断开了，可以先打字，或者刷新页面再试。' });
+      const wasEnrolling = this.state.phase === 'enrolling';
+      if (wasEnrolling) { this.#send({ type: 'voiceprint.enroll.cancel' }); this.#finishEnrollment(''); }
+      const lost = '麦克风断开了，可以先打字，或者刷新页面再试。';
+      this.#set({ voiceInput: false, notice: wasEnrolling ? pendingEnrollment(lost) : lost });
     };
   }
 
@@ -300,6 +304,8 @@ export class TeacherSession {
         else this.#finishEnrollment('');
         break;
       case 'voiceprint.enroll.done':
+        // Only for the enrollment on screen: a late one after 先跳过 or a lost mic must not claim filtering is on.
+        if (phase !== 'enrolling' || !this.state.enrollment) break;
         this.#finishEnrollment('小熊记住你的声音啦！现在只听你说话。');
         break;
       case 'input.rejected':
@@ -434,6 +440,8 @@ export class TeacherSession {
     if (this.#ws !== ws || !ws) return; // closed while the permission prompt was up
     this.audio.muted = this.state.muted;
     const connecting = this.state.phase === 'connecting';
+    // The parent turned voiceprint on but the child cannot enroll without a mic: say so rather than skip it silently.
+    if (connecting && serverHears && !voiceInput && this.#wantsEnrollment) notice = pendingEnrollment(notice);
     this.#set({ voiceInput, notice, phase: connecting ? 'listening' : this.state.phase });
     if (connecting && voiceInput && this.#wantsEnrollment) this.#beginEnrollment();
   }

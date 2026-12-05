@@ -4,16 +4,17 @@ import { createHanzi } from './hanzi.mjs';
 import { createPoems } from './poems.mjs';
 import { createVolcAsr } from './volc-asr.mjs';
 import { createVolcTts } from './volc-tts.mjs';
-import { createVoiceprint, DEFAULT_THRESHOLD } from './voiceprint.mjs';
+import { createVoiceprint, DEFAULT_THRESHOLD, parseKey } from './voiceprint.mjs';
 import { join } from 'node:path';
 
 const model = { apiUrl: process.env.MODEL_API_URL, apiKey: process.env.MODEL_API_KEY, model: process.env.MODEL_NAME,
   jsonMode: process.env.MODEL_JSON_MODE !== 'false' };
-// 小熊老师 voiceprint (只听孩子的声音): off unless the speaker model is installed (scripts/fetch-speaker-model.sh).
-const voiceprint = createVoiceprint({ modelPath: process.env.SPEAKER_MODEL || join(process.env.DATA_DIR || './data', 'models', 'speaker-campplus.onnx'),
-  threshold: Number(process.env.SPEAKER_THRESHOLD || DEFAULT_THRESHOLD), quiet: !process.env.SPEAKER_MODEL });
-const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model,
-  voiceprintAvailable: Boolean(voiceprint) });
+// 小熊老师 voiceprint (只听孩子的声音): off unless the speaker model is installed (scripts/fetch-speaker-model.sh) and
+// VOICEPRINT_KEY is set. Says why it is off only when one of them was configured.
+const voiceprint = await createVoiceprint({ modelPath: process.env.SPEAKER_MODEL || join(process.env.DATA_DIR || './data', 'models', 'speaker-campplus.onnx'),
+  key: parseKey(process.env.VOICEPRINT_KEY), threshold: Number(process.env.SPEAKER_THRESHOLD || DEFAULT_THRESHOLD),
+  quiet: !process.env.SPEAKER_MODEL && !process.env.VOICEPRINT_KEY });
+const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model, voiceprint });
 const asr = createVolcAsr({ apiKey: process.env.VOLC_ASR_API_KEY, resourceId: process.env.VOLC_ASR_RESOURCE_ID,
   url: process.env.VOLC_ASR_URL, streamUrl: process.env.VOLC_ASR_STREAM_URL });
 const tts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process.env.VOLC_ASR_API_KEY,

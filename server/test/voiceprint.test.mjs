@@ -7,50 +7,76 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createApi } from '../src/api.mjs';
 import { createGateway } from '../src/gateway.mjs';
-import { average, consistency, cosine, createVoiceprint, fromBlob, toBlob } from '../src/voiceprint.mjs';
+import { average, consistency, cosine, createVoiceprint, parseKey, voiceprintCipher } from '../src/voiceprint.mjs';
 
 const bootstrapToken = 'bootstrap-token-for-tests-0123456789';
 const tutorToken = 'tutor-token-for-tests-0123456789abcdef';
+const key = Buffer.alloc(32, 7);
 
-test('voiceprint math: cosine, average of unit vectors, consistency, stored bytes', () => {
+test('voiceprint math: cosine, average of unit vectors, consistency', () => {
   assert.equal(cosine([1, 0], [2, 0]), 1);
   assert.equal(cosine([1, 0], [0, 3]), 0);
   assert.deepEqual([...average([[2, 0], [0, 5]])], [0.5, 0.5], 'each vector counts the same, however long');
   assert.ok(consistency([[1, 0], [0.9, 0.1], [1, 0.05]]) > 0.95);
   assert.ok(consistency([[1, 0], [1, 0], [0, 1]]) < 0.5, 'one sentence read by someone else');
-  const vector = Float32Array.from([0.25, -1, 3.5]);
-  assert.deepEqual(fromBlob(toBlob(vector)), vector);
-  assert.equal(fromBlob(new Uint8Array(5)), null);
 });
 
-test('voiceprint: no model file means the feature is off', () => {
-  assert.equal(createVoiceprint({ modelPath: '/nonexistent/model.onnx', quiet: true }), null);
-  assert.equal(createVoiceprint({}), null);
+test('voiceprint storage is encrypted and bound to the key and the child', () => {
+  assert.equal(parseKey('ab'.repeat(32)).length, 32);
+  assert.equal(parseKey(Buffer.alloc(32, 1).toString('base64')).length, 32);
+  assert.equal(parseKey('too-short'), null);
+  assert.equal(parseKey(''), null);
+  const cipher = voiceprintCipher(key), vector = Float32Array.from([0.25, -1, 3.5]);
+  const blob = cipher.seal(vector, 'child-a');
+  assert.ok(!blob.includes(Buffer.from(vector.buffer)), 'the numbers are not readable in the stored bytes');
+  assert.deepEqual(cipher.open(blob, 'child-a'), vector);
+  assert.notDeepEqual(cipher.seal(vector, 'child-a'), blob, 'a fresh IV each time');
+  assert.equal(cipher.open(blob, 'child-b'), null, 'another child cannot use it');
+  assert.equal(voiceprintCipher(Buffer.alloc(32, 8)).open(blob, 'child-a'), null, 'another key cannot open it');
+  const tampered = Buffer.from(blob); tampered[tampered.length - 1] ^= 1;
+  assert.equal(cipher.open(tampered, 'child-a'), null);
+  assert.equal(cipher.open(null, 'child-a'), null);
+  assert.equal(cipher.open(Buffer.from(vector.buffer), 'child-a'), null, 'unencrypted bytes are not accepted');
+});
+
+test('voiceprint: no model file or no key means the feature is off', async () => {
+  assert.equal(await createVoiceprint({ modelPath: '/nonexistent/model.onnx', key, quiet: true }), null);
+  assert.equal(await createVoiceprint({ quiet: true }), null);
+  assert.equal(await createVoiceprint({ modelPath: import.meta.filename, key: null, quiet: true }), null);
 });
 
 // The real model, when it has been fetched (scripts/fetch-speaker-model.sh). Not in git, so usually skipped in CI.
 const realModel = process.env.SPEAKER_MODEL || join(import.meta.dirname, '..', 'data', 'models', 'speaker-campplus.onnx');
-test('voiceprint: the real speaker model gives one 192-number vector per stretch of audio', { skip: !existsSync(realModel) && 'no speaker model' }, () => {
-  const voiceprint = createVoiceprint({ modelPath: realModel });
+test('voiceprint: the real speaker model runs on a worker thread, one 192-number vector per stretch of audio', { skip: !existsSync(realModel) && 'no speaker model' }, async () => {
+  const voiceprint = await createVoiceprint({ modelPath: realModel, key });
   assert.ok(voiceprint);
-  assert.equal(voiceprint.dim, 192);
-  const pcm = Buffer.alloc(32_000 * 2);
-  for (let i = 0; i < pcm.length / 2; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 7) * Math.sin(i / 900) * 8000), i * 2);
-  const vector = voiceprint.embed(pcm);
-  assert.equal(vector.length, 192);
-  assert.ok(cosine(vector, voiceprint.embed([pcm.subarray(0, 32_000), pcm.subarray(32_000)])) > 0.999, 'chunks are joined');
+  try {
+    assert.equal(voiceprint.dim, 192);
+    const pcm = Buffer.alloc(32_000 * 2);
+    for (let i = 0; i < pcm.length / 2; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 7) * Math.sin(i / 900) * 8000), i * 2);
+    // The event loop keeps turning while the model works.
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 1);
+    const [whole, pieces] = await Promise.all([voiceprint.embed(pcm), voiceprint.embed([pcm.subarray(0, 32_000), pcm.subarray(32_000)])]);
+    clearInterval(timer);
+    assert.equal(whole.length, 192);
+    assert.ok(cosine(whole, pieces) > 0.999, 'chunks are joined');
+    assert.ok(ticks > 0, 'the main thread was not blocked');
+    assert.equal(pcm.length, 64_000, 'the caller keeps its audio');
+  } finally { await voiceprint.close(); }
 });
 
 /** A stand-in for the model: audio whose bytes are 1 is the child, 2 is someone else, 3 is a voice in between. */
-const fakeVoiceprint = { dim: 3, threshold: 0.5, embed(chunks) {
+const fakeVoiceprint = { dim: 3, threshold: 0.5, ...voiceprintCipher(key), delayMs: 0, async embed(chunks) {
   const first = Buffer.concat([].concat(chunks))[0];
+  if (this.delayMs) await new Promise(resolve => setTimeout(resolve, this.delayMs));
   return Float32Array.from(first === 1 ? [1, 0, 0] : first === 2 ? [0, 1, 0] : [0.6, 0.8, 0]);
 } };
 const voice = (who, seconds) => new Uint8Array(Math.round(32_000 * seconds)).fill(who);
 
 async function setup(t, { voiceprint = fakeVoiceprint } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-voiceprint-'));
-  const api = createApi({ dataDir, bootstrapToken, voiceprintAvailable: Boolean(voiceprint) });
+  const api = createApi({ dataDir, bootstrapToken, voiceprint });
   const asrLog = { streams: 0, aborted: 0, written: 0 };
   const asr = { stream({ onText }) {
     asrLog.streams++;
@@ -94,7 +120,7 @@ async function setup(t, { voiceprint = fakeVoiceprint } = {}) {
     const settle = () => new Promise(resolve => setTimeout(resolve, 40));
     return { ws, events, until, send, settle };
   }
-  return { connect, call, parent, childId, asrLog };
+  return { connect, call, parent, childId, asrLog, api };
 }
 
 test('voiceprint: the parent turns it on, the child enrolls by reading three sentences', async t => {
@@ -189,15 +215,78 @@ test('voiceprint: another voice is dropped like noise, the child is heard, short
   send({ type: 'input.audio.end', turn: 4 });
   assert.equal((await until(e => e.type === 'input.transcript.final' && e.turn === 4)).text, '妈妈在打电话');
 
-  // The parent turns it off: the next session hears everyone.
+  // The parent turns it off during the conversation: the next sentence is heard, whoever says it.
+  const state = await call('PUT', `/v1/children/${childId}/voiceprint`, parent, { enabled: false });
+  assert.deepEqual([state.enabled, state.enrolled], [false, true], 'off keeps the voiceprint, so turning it on needs no new enrollment');
+  events.length = 0;
+  ws.send(voice(2, 2));
+  assert.equal((await until(e => e.type === 'input.transcript.partial')).text, '妈妈在打电话');
+  send({ type: 'input.audio.end', turn: 5 });
+  await until(e => e.type === 'input.transcript.final' && e.turn === 5);
+  assert.ok(!events.some(e => e.type === 'input.rejected'));
+  // On again, still in the same conversation: filtered again with the kept voiceprint.
+  await call('PUT', `/v1/children/${childId}/voiceprint`, parent, { enabled: true });
+  ws.send(voice(2, 2));
+  await until(e => e.type === 'input.rejected');
+  send({ type: 'input.audio.cancel' });
+
+  // A new session while it is off reports the same as the parent API, and cannot enroll.
   await call('PUT', `/v1/children/${childId}/voiceprint`, parent, { enabled: false });
   const off = await connect();
   off.send({ type: 'session.start', childId });
-  assert.deepEqual((await off.until(e => e.type === 'session.ready')).voiceprint, { enabled: false, enrolled: false });
-  off.ws.send(voice(2, 2));
-  assert.equal((await off.until(e => e.type === 'input.transcript.partial')).text, '妈妈在打电话');
+  assert.deepEqual((await off.until(e => e.type === 'session.ready')).voiceprint, { enabled: false, enrolled: true });
   off.send({ type: 'voiceprint.enroll.start' });
   assert.equal((await off.until(e => e.type === 'error')).code, 'voiceprint_unavailable');
+
+  // Forgetting the voice mid-conversation stops the filtering at once.
+  await call('PUT', `/v1/children/${childId}/voiceprint`, parent, { enabled: true });
+  await call('DELETE', `/v1/children/${childId}/voiceprint`, parent);
+  events.length = 0;
+  ws.send(voice(2, 2));
+  assert.equal((await until(e => e.type === 'input.transcript.partial')).text, '妈妈在打电话');
+});
+
+test('voiceprint: the stored voiceprint is encrypted, and a changed key means enrolling again', async t => {
+  const { connect, call, parent, childId, api } = await setup(t);
+  await call('PUT', `/v1/children/${childId}/voiceprint`, parent, { enabled: true });
+  const { ws, send, until } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+  send({ type: 'voiceprint.enroll.start' });
+  await until(e => e.type === 'voiceprint.enroll.ready');
+  for (let i = 0; i < 3; i++) { ws.send(voice(1, 2)); send({ type: 'input.audio.end' }); }
+  await until(e => e.type === 'voiceprint.enroll.done');
+  const { embedding } = api.db.prepare('SELECT embedding FROM voiceprints').get();
+  assert.equal(embedding[0], 1, 'sealed format');
+  assert.ok(!Buffer.from(embedding).includes(Buffer.from(Float32Array.from([1, 0, 0]).buffer)), 'not the plain vector');
+  assert.equal(api.voiceprintFor(childId).embedding.length, 3);
+  // The same rows read with another key: not enrolled.
+  api.db.prepare('UPDATE voiceprints SET embedding = ?').run(voiceprintCipher(Buffer.alloc(32, 9)).seal([1, 0, 0], childId));
+  assert.equal((await call('GET', `/v1/children/${childId}/voiceprint`, parent)).enrolled, false);
+  const next = await connect();
+  next.send({ type: 'session.start', childId });
+  assert.deepEqual((await next.until(e => e.type === 'session.ready')).voiceprint, { enabled: true, enrolled: false });
+});
+
+test('voiceprint: results that come back after the child skipped enrollment are dropped', async t => {
+  const { connect, call, parent, childId } = await setup(t, { voiceprint: { ...fakeVoiceprint, delayMs: 60 } });
+  await call('PUT', `/v1/children/${childId}/voiceprint`, parent, { enabled: true });
+  const { ws, send, until, events } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+  send({ type: 'voiceprint.enroll.start' });
+  await until(e => e.type === 'voiceprint.enroll.ready');
+  for (let i = 0; i < 3; i++) { ws.send(voice(1, 2)); send({ type: 'input.audio.end' }); }
+  send({ type: 'voiceprint.enroll.cancel' }); // 先跳过, while the three are still being worked on
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.ok(!events.some(e => e.type?.startsWith('voiceprint.enroll.') && e.type !== 'voiceprint.enroll.ready'), JSON.stringify(events.map(e => e.type)));
+  assert.equal((await call('GET', `/v1/children/${childId}/voiceprint`, parent)).enrolled, false);
+
+  // Sentences in order even when the model is slow: counts go 1, 2, 3.
+  send({ type: 'voiceprint.enroll.start' });
+  for (let i = 0; i < 3; i++) { ws.send(voice(1, 2)); send({ type: 'input.audio.end' }); }
+  await until(e => e.type === 'voiceprint.enroll.done');
+  assert.deepEqual(events.filter(e => e.type === 'voiceprint.enroll.sample').map(e => e.count), [1, 2, 3]);
 });
 
 test('voiceprint: without the model the session says so and the parent sees it is not available', async t => {

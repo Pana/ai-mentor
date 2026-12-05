@@ -349,9 +349,11 @@ import SwiftUI
 
     private func captureLost() {
         if phase == .hearing { cancelHearing() }
-        if phase == .enrolling { send(["type": "voiceprint.enroll.cancel"]); finishEnrollment(notice: nil) }
+        let wasEnrolling = phase == .enrolling
+        if wasEnrolling { send(["type": "voiceprint.enroll.cancel"]); finishEnrollment(notice: nil) }
         voiceInput = false
-        notice = "麦克风断开了，可以先打字，或者退出再进来。"
+        let lost = "麦克风断开了，可以先打字，或者退出再进来。"
+        notice = wasEnrolling ? pendingEnrollmentNotice(after: lost) : lost
     }
 
     private func interruptIfNeeded() {
@@ -422,6 +424,8 @@ import SwiftUI
                 finishEnrollment(notice: nil)
             }
         case "voiceprint.enroll.done":
+            // Only for the enrollment on screen: a late one after 先跳过 or a lost mic must not claim filtering is on.
+            guard phase == .enrolling, enrollment != nil else { return }
             finishEnrollment(notice: "小熊记住你的声音啦！现在只听你说话。")
         case "input.rejected":
             // Another person's voice (voiceprint): dropped like noise; the bear carries on.
@@ -543,6 +547,7 @@ import SwiftUI
     }
 
     private func startAudio(outputRate: Double) async {
+        let serverHears = voiceInput
         if voiceInput, !(await AVAudioApplication.requestRecordPermission()) {
             voiceInput = false
             notice = "没有麦克风权限，可以先打字。家长可以在系统设置里打开。"
@@ -559,7 +564,15 @@ import SwiftUI
         }
         audio.muted = muted
         guard phase == .connecting else { return }
-        if wantsEnrollment, voiceInput { beginEnrollment() } else { phase = .listening }
+        if wantsEnrollment, voiceInput { beginEnrollment(); return }
+        if wantsEnrollment, serverHears { notice = pendingEnrollmentNotice(after: notice) }
+        phase = .listening
+    }
+
+    /// The parent turned voiceprint on but the child cannot enroll now (no mic): say so, so it is not silently skipped.
+    private func pendingEnrollmentNotice(after earlier: String?) -> String {
+        let pending = "家长打开了“只听你的声音”，要先录一下声音。麦克风能用了以后，再进来一次就能录。"
+        return [earlier, pending].compactMap { $0 }.joined(separator: "\n")
     }
 
     // MARK: Presentation

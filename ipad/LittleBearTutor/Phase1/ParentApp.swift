@@ -1104,36 +1104,59 @@ struct VoiceprintSection: View {
     let childID: UUID
     let name: String
     @State private var state: VoiceprintState?
+    /// A change being saved: the switch shows it and stays disabled until the server answers, so taps cannot overlap.
+    @State private var saving: Bool?
+    @State private var loadFailed = false
     @State private var confirmingReset = false
 
     var body: some View {
         Section {
             if let state {
-                Toggle("只听\(name)的声音", isOn: Binding(get: { state.enabled }, set: { on in
-                    Task { await perform(store) { self.state = try await store.setVoiceprint(childID, enabled: on) } }
-                }))
-                .disabled(!state.available)
+                Toggle("只听\(name)的声音", isOn: Binding(get: { saving ?? state.enabled }, set: { on in save(on) }))
+                    .disabled(!state.available || saving != nil)
                 if !state.available {
                     Text("服务器还没有安装声纹模型，暂时不能打开。").font(.callout).foregroundStyle(Color.ink2)
                 } else if state.enabled && !state.enrolled {
                     Label("下次打开小熊老师时，请\(name)在平板上读三句话，录下声音。", systemImage: "mic").font(.callout).foregroundStyle(Color.ink2)
                 } else if state.enrolled {
                     LabeledContent("声纹", value: enrolledText(state.enrolledAt))
-                    Button("重新录入", role: .destructive) { confirmingReset = true }
-                        .confirmationDialog("删除现在的声纹？下次打开小熊老师时，\(name)要重新读三句话。", isPresented: $confirmingReset, titleVisibility: .visible) {
-                            Button("删除并重新录入", role: .destructive) {
+                    if !state.enabled {
+                        Text("已关闭，声纹还保存着，再打开不用重新录。").font(.callout).foregroundStyle(Color.ink2)
+                    }
+                    Button(state.enabled ? "重新录入" : "删除声纹", role: .destructive) { confirmingReset = true }
+                        .disabled(saving != nil)
+                        .confirmationDialog(state.enabled ? "删除现在的声纹？下次打开小熊老师时，\(name)要重新读三句话。" : "删除\(name)的声纹？再打开时要重新读三句话。",
+                                            isPresented: $confirmingReset, titleVisibility: .visible) {
+                            Button("删除", role: .destructive) {
                                 Task { await perform(store) { self.state = try await store.clearVoiceprint(childID) } }
                             }
                             Button("取消", role: .cancel) {}
                         }
                 }
+            } else if loadFailed {
+                Button("没有读到声纹设置，点这里再试一次") { Task { await load() } }
             } else {
                 Text("正在读取…").foregroundStyle(Color.ink2)
             }
         } header: { Text("声纹识别") } footer: {
-            Text("打开后，小熊老师只听\(name)说话：旁边有人说话、看电视时不会被打断。很短的回答（“对”“嗯”）不检查。声纹是孩子的生物识别信息，打开即表示你同意在服务器上保存一串声音特征数字（不保存录音）；“重新录入”会删除它。")
+            Text("打开后，小熊老师只听\(name)说话：旁边有人说话、看电视时不会被打断。很短的回答（“对”“嗯”）不检查。声纹是孩子的生物识别信息，打开即表示你同意在服务器上加密保存一串声音特征数字（不保存录音）；“删除声纹”或“重新录入”会删掉它。")
         }
-        .task { state = (try? await store.voiceprint(childID)) ?? state }
+        .task { await load() }
+    }
+
+    private func load() async {
+        loadFailed = false
+        do { state = try await store.voiceprint(childID) } catch { loadFailed = state == nil }
+    }
+
+    /// One change at a time: the switch is disabled until this one is saved, then shows what the server stored.
+    private func save(_ on: Bool) {
+        guard saving == nil else { return }
+        saving = on
+        Task {
+            await perform(store) { self.state = try await store.setVoiceprint(childID, enabled: on) }
+            saving = nil
+        }
     }
 
     private func enrolledText(_ iso: String?) -> String {

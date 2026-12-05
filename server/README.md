@@ -136,7 +136,7 @@ Caddy 默认不限制请求大小，不用改。
 - 外挂能力和错题本（`src/skills/`）：模型提问时可以带 `ask`（如 `{"skill":"times_table","a":3,"b":7}`），孩子下一句回答由程序核对（不靠模型判断），结果作为“（系统核对…）”跟孩子的话一起交给模型，并记进错题本（`practice_records`：知识点、题目、孩子的答案、对错、时间）。最近三次里有错的知识点算薄弱，写进学情摘要；乘法表上背会的格子点亮、薄弱的标红。家长用 `GET /v1/children/:id/practice` 查看（返回里的 `marks` 是各能力白板上的标记，如乘法表哪格背会、哪格薄弱），iPhone 和 Android 家长端“作业”页的“小熊老师”入口就是读它。第一个能力是乘法口诀。
 - 反向代理要转发 WebSocket 升级请求和 `Sec-WebSocket-Protocol` 头（Caddy 默认会）。iPad 上用麦克风需要 HTTPS。
 - 小熊老师的对话安静时没有数据往来。Nginx 默认 60 秒没数据就断开 WebSocket，转发 `/v1/teacher` 时把 `proxy_read_timeout`、`proxy_send_timeout` 调大（如 `3600s`）。
-- 声纹（只听孩子的声音，家长在 iPhone 上按孩子打开）：需要声纹模型，`scripts/fetch-speaker-model.sh $DATA_DIR/models/speaker-campplus.onnx` 下载（约 28 MB，不在 git 里），以及 `npm install` 装上的可选依赖 `sherpa-onnx-node`（自带 Linux/macOS 的 x64、arm64 二进制）。缺任何一个都不影响别的功能，家长端会显示“服务器还没有安装声纹模型”。家长接口 `GET/PUT {enabled}/DELETE /v1/children/:id/voiceprint`；细节见 docs/voice-teacher.md。
+- 声纹（只听孩子的声音，家长在 iPhone 上按孩子打开）：需要声纹模型，`scripts/fetch-speaker-model.sh $DATA_DIR/models/speaker-campplus.onnx` 下载（约 28 MB，不在 git 里），`npm install` 装上的可选依赖 `sherpa-onnx-node`（自带 Linux/macOS 的 x64、arm64 二进制），以及加密声纹用的 `VOICEPRINT_KEY`（32 字节十六进制，放在环境变量里、不要放进 DATA_DIR 和它的备份）。缺任何一个都不影响别的功能，家长端会显示“服务器还没有安装声纹模型”。家长接口 `GET/PUT {enabled}/DELETE /v1/children/:id/voiceprint`；细节见 docs/voice-teacher.md。
 - 只配置了模型、没配语音时：没有 ASR，孩子端只能打字；没有 TTS，每段字幕停留一段时间后再显示下一段。`VOICE_MOCK=true` 且没有模型时，回复固定的竖式演示，便于在模拟器里调界面。
 
 ## 辅导网关
@@ -175,6 +175,7 @@ npm start
 | `TEACHER_VISION_MODEL` | 小熊老师看孩子拍的照片用的模型 ID，默认 `MODEL_VISION_NAME`，再默认 `MODEL_NAME`（`MODEL_SUPPORTS_IMAGES=false` 时不看图，小熊会请孩子把题念出来） |
 | `TEACHER_VISION_API_URL` / `TEACHER_VISION_API_KEY` | 可选。看图模型在另一家供应商时填它的 chat/completions 地址和密钥（兼容 OpenAI 接口）；不填用 `MODEL_API_URL` / `MODEL_API_KEY` |
 | `SPEAKER_MODEL` | 可选。声纹模型文件路径，默认 `$DATA_DIR/models/speaker-campplus.onnx`；文件不存在时声纹功能关闭 |
+| `VOICEPRINT_KEY` | 开声纹必填。加密存储声纹的密钥，32 字节（64 位十六进制或 base64），生成：`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`。换了它，所有孩子要重新录声纹 |
 | `SPEAKER_THRESHOLD` | 声纹相似度阈值 0–1，默认 `0.5`；调低放进来的更多。`TEACHER_LOG=1` 时日志打出每句的分数 |
 | `POEMS_MODEL_NAME` | 讲古诗用的模型 ID，默认 `MODEL_NAME` |
 | `POEMS_DB` | 诗库文件，默认 `DATA_DIR/poems.db` |
