@@ -542,7 +542,7 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
     }
     val desk = rememberDeskCamera()
     fun addDeskPhoto(jpeg: ByteArray, turn: Int) = scope.launch {
-        val photo = withContext(Dispatchers.Default) { Photos.prepare(turn) { jpeg.inputStream() } }
+        val photo = withContext(Dispatchers.Default) { Photos.prepare(turn, Photos.DESK_SIDE, crop = { PageCrop.crop(context, it) }) { jpeg.inputStream() } }
         if (photo == null) store.reportError("这张照片读不出来，再拍一次吧。") else if (pages.size < 6) pages.add(photo)
     }
     Column(Modifier.fillMaxSize()) {
@@ -553,9 +553,9 @@ private fun Filter.matches(item: RemoteHomework) = when (this) {
         }
         val photos = @Composable { modifier: Modifier ->
             Column(modifier.felt(radius = 28.dp).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (desk is DeskCameraAvailability.Ready && pages.size < 6) {
+                if ((desk is DeskCameraAvailability.Ready || desk is DeskCameraAvailability.Usb) && pages.size < 6) {
                     // USB desk camera: live picture right here, one tap per page, the tablet stays on its stand.
-                    DeskCameraPanel(desk.cameraId, if (pages.isEmpty()) "拍第 1 页" else "拍第 ${pages.size + 1} 页",
+                    DeskCameraPanel(desk, if (pages.isEmpty()) "拍第 1 页" else "拍第 ${pages.size + 1} 页",
                         "把写好的这一页放在摄像头下面，点一下画面就能拍", Modifier.weight(1f).fillMaxWidth(), ::addDeskPhoto)
                     if (pages.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         pages.forEachIndexed { i, photo -> PageTile(i, photo, Modifier.width(160.dp).height(120.dp)) { pages.removeAt(i) } }

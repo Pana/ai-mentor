@@ -158,11 +158,24 @@ class PhotosTest {
     @Test fun deskCameraRotationAndSize() {
         assertEquals(listOf(0, 90, 0, 90, 270), listOf(0, 90, 360, 450, -90).map(DeskCameras::normalized))
         val s = { w: Int, h: Int -> android.util.Size(w, h) }
-        // Prefers the largest size both streams share, up to about 1080p.
-        assertEquals(s(1920, 1080), DeskCameras.chooseSize(listOf(s(3840, 2160), s(1920, 1080), s(1280, 720)), listOf(s(3840, 2160), s(1920, 1080), s(640, 480))))
-        assertEquals(s(1280, 720), DeskCameras.chooseSize(listOf(s(1920, 1080), s(1280, 720)), listOf(s(1280, 720))))
-        assertEquals(s(2592, 1944), DeskCameras.chooseSize(listOf(s(2592, 1944)), listOf(s(2592, 1944))))
-        assertEquals(null, DeskCameras.chooseSize(emptyList(), emptyList()))
+        // Photos: the biggest JPEG up to about 12 MP (the Hikvision 4K USB Camera's sizes, plus a 48 MP one).
+        val hikvision = listOf(s(3840, 2160), s(3200, 2160), s(2560, 1440), s(1920, 1080), s(1280, 960), s(640, 480))
+        assertEquals(s(3840, 2160), DeskCameras.photoSize(hikvision + s(8000, 6000)))
+        assertEquals(s(8000, 6000), DeskCameras.photoSize(listOf(s(8000, 6000))))
+        assertEquals(null, DeskCameras.photoSize(emptyList()))
+        // Preview: the biggest up to about 1080p, in the photo's shape when there is one.
+        assertEquals(s(1920, 1080), DeskCameras.previewSize(hikvision, s(3840, 2160)))
+        assertEquals(s(1280, 960), DeskCameras.previewSize(hikvision, s(2592, 1944)))
+        assertEquals(s(1920, 1080), DeskCameras.previewSize(hikvision, s(1000, 999)))
+        assertEquals(s(2592, 1944), DeskCameras.previewSize(listOf(s(2592, 1944)), null))
+        assertEquals(null, DeskCameras.previewSize(emptyList(), null))
+    }
+
+    @Test fun deskPagesKeepMorePixels() {
+        val bitmap = Bitmap.createBitmap(3840, 2160, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.WHITE) }
+        val jpeg = java.io.ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+        assertEquals(2400, bounds(Photos.prepare(0, Photos.DESK_SIDE) { jpeg.inputStream() }!!.data).outWidth)
+        assertEquals(1400, bounds(Photos.prepare(0) { jpeg.inputStream() }!!.data).outWidth)
     }
 
     @Test fun deskCameraPreviewFitsTurnedPicture() {
