@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { openDatabase, transaction } from './db.mjs';
 import { skills } from './skills/index.mjs';
 import { homeworkSubjects, parseBody, validateParseReply } from './parse.mjs';
+import { MAX_POINTS, MAX_SESSIONS, NICKNAME_MAX, ageOn, memoryCard, mergeProfile, profileLists } from './memory.mjs';
 
 /**
  * Phase-1 homework API: families, devices, homework, routines, submissions, reviews, rewards, files and a change feed.
@@ -564,7 +565,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     for (const r of q('SELECT id FROM routines WHERE child_id = ?').all(child.id)) record(familyId, 'routine', r.id, 'DELETE');
     q('DELETE FROM routines WHERE child_id = ?').run(child.id);
     q('DELETE FROM reward_ledger WHERE child_id = ?').run(child.id);
-    q('DELETE FROM teacher_memory WHERE child_id = ?').run(child.id);
+    forgetTeacherMemory(child.id);
     q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
     q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
     q('DELETE FROM voiceprints WHERE child_id = ?').run(child.id);
@@ -573,13 +574,59 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     return { ok: true };
   }));
 
-  // What the voice teacher remembers about a child (see `saveTeacherMemory`). The parent can read it and clear it.
-  route('GET', '/v1/children/:id/teacher-memory', PARENT, ({ familyId, params }) => {
-    const row = q('SELECT * FROM teacher_memory WHERE child_id = ?').get(childIn(familyId, params.id).id);
-    return { card: row?.card ?? '', sessions: row?.sessions ?? 0, updatedAt: row?.updated_at ?? null };
+  // What the voice teacher remembers about a child (see `saveTeacherMemory`, memory.mjs). The parent reads it, corrects
+  // the profile, deletes single points or conversation summaries, or clears all of it. `card` and `sessions` (how many
+  // conversations wrote it) are what parent apps from before the three-part memory show.
+  const memoryReply = (familyId, childId) => {
+    const memory = teacherMemoryOf(familyId, childId), { date } = today(familyId);
+    const profile = { nickname: memory.profile.nickname ?? '', age: ageOn(memory.profile.age, date) };
+    for (const key of Object.keys(profileLists)) profile[key] = memory.profile[key] ?? [];
+    return { card: memoryCard(memory, date), sessions: memory.conversations, updatedAt: memory.updatedAt,
+      profile, locked: memory.locked, points: memory.points, conversations: memory.sessions };
+  };
+  route('GET', '/v1/children/:id/teacher-memory', PARENT, ({ familyId, params }) => memoryReply(familyId, childIn(familyId, params.id).id));
+  route('DELETE', '/v1/children/:id/teacher-memory', PARENT, ({ familyId, params }) => transaction(db, () => {
+    forgetTeacherMemory(childIn(familyId, params.id).id);
+    return { ok: true };
+  }));
+  // The parent corrects the profile. Only the fields sent change. A nickname or age the parent sets (or clears) is theirs:
+  // the teacher no longer changes it. Items the parent takes out of a list are never written back by the teacher.
+  route('PATCH', '/v1/children/:id/teacher-memory/profile', PARENT, ({ familyId, params, body }) => {
+    const child = childIn(familyId, params.id), { date } = today(familyId);
+    const changes = {};
+    if ('nickname' in body) changes.nickname = text(body.nickname, NICKNAME_MAX);
+    if ('age' in body) changes.age = optionalInteger(body.age, 3, 16);
+    for (const [key, [count, max]] of Object.entries(profileLists)) {
+      if (!(key in body)) continue;
+      if (!Array.isArray(body[key]) || body[key].length > count) fail(400, 'invalid_input');
+      changes[key] = [...new Set(body[key].map(item => text(item, max, true)))];
+    }
+    return transaction(db, () => {
+      const memory = teacherMemoryOf(familyId, child.id);
+      const profile = { ...memory.profile }, locked = new Set(memory.locked);
+      let forgotten = memory.forgotten;
+      if ('nickname' in changes) { profile.nickname = changes.nickname; locked.add('nickname'); }
+      if ('age' in changes) { profile.age = changes.age ? { value: changes.age, asOf: date } : null; locked.add('age'); }
+      for (const key of Object.keys(profileLists)) {
+        if (!(key in changes)) continue;
+        const removed = (profile[key] ?? []).filter(item => !changes[key].includes(item));
+        forgotten = [...forgotten.filter(item => !changes[key].includes(item)), ...removed].slice(-50);
+        profile[key] = changes[key];
+      }
+      q(`INSERT INTO child_profiles (child_id, family_id, profile, locked, forgotten, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (child_id) DO UPDATE SET profile = excluded.profile, locked = excluded.locked, forgotten = excluded.forgotten,
+        updated_at = excluded.updated_at`).run(child.id, familyId, json(profile), json([...locked]), json(forgotten), iso());
+      return memoryReply(familyId, child.id);
+    });
   });
-  route('DELETE', '/v1/children/:id/teacher-memory', PARENT, ({ familyId, params }) => {
-    q('DELETE FROM teacher_memory WHERE child_id = ?').run(childIn(familyId, params.id).id);
+  route('DELETE', '/v1/children/:id/teacher-memory/points/:point', PARENT, ({ familyId, params }) => {
+    const child = childIn(familyId, params.id);
+    if (!q('DELETE FROM knowledge_points WHERE id = ? AND child_id = ?').run(uuid(params.point), child.id).changes) fail(404, 'not_found');
+    return { ok: true };
+  });
+  route('DELETE', '/v1/children/:id/teacher-memory/conversations/:conversation', PARENT, ({ familyId, params }) => {
+    const child = childIn(familyId, params.id);
+    if (!q('DELETE FROM teacher_sessions WHERE id = ? AND child_id = ?').run(uuid(params.conversation), child.id).changes) fail(404, 'not_found');
     return { ok: true };
   });
 
@@ -1054,8 +1101,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   }
 
   /**
-   * What the voice teacher knows about a child: profile, recent and upcoming homework with status and the
-   * parent's latest review. Plain facts from the homework tables; mastery and textbook progress come later.
+   * What the voice teacher knows about a child: name and grade, recent and upcoming homework with status and the
+   * parent's latest review, the mistake book's weak points, and the teacher's own memory (`teacherMemoryOf`).
    */
   function learnerContext(familyId, childId) {
     const row = q('SELECT * FROM children WHERE id = ? AND family_id = ?').get(childId, familyId);
@@ -1070,7 +1117,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       return { date: h.date, dueDate: h.due_date, subject: h.subject, content: h.content.slice(0, 300), status: h.status,
         ...(review ? { review: { grade: review.grade, comment: review.comment.slice(0, 200), requireCorrection: !!review.require_correction } } : {}) };
     });
-    const memory = q('SELECT card FROM teacher_memory WHERE child_id = ?').get(row.id)?.card ?? '';
+    const memory = teacherMemoryOf(familyId, row.id);
     const { weak, practised } = practiceSummary(row.id);
     return { child: { id: row.id, name: row.name, grade: row.grade }, today: date, homework, memory,
       practice: { weak: weak.slice(0, 12), practised } };
@@ -1117,15 +1164,62 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   }
 
   /**
-   * Replaces the teacher's notes about a child after a conversation. Only this card is kept: no audio, no transcript.
-   * Returns false when the child is gone (deleted during the conversation).
+   * The voice teacher's memory of a child (memory.mjs): profile, knowledge points (most recently seen first, dates
+   * local), the latest conversation summaries, and the old single card if it has not been folded in yet.
    */
-  function saveTeacherMemory(familyId, childId, card) {
-    if (closed || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return false;
-    q(`INSERT INTO teacher_memory (child_id, family_id, card, sessions, updated_at) VALUES (?, ?, ?, 1, ?)
-      ON CONFLICT (child_id) DO UPDATE SET card = excluded.card, sessions = sessions + 1, updated_at = excluded.updated_at`)
-      .run(childId, familyId, card, iso());
-    return true;
+  function teacherMemoryOf(familyId, childId) {
+    const { timezone } = family(familyId);
+    const row = q('SELECT * FROM child_profiles WHERE child_id = ?').get(childId);
+    const legacy = q('SELECT * FROM teacher_memory WHERE child_id = ?').get(childId);
+    const points = q('SELECT * FROM knowledge_points WHERE child_id = ? ORDER BY last_seen DESC, rowid DESC LIMIT ?').all(childId, MAX_POINTS)
+      .map(p => ({ id: p.id, subject: p.subject, point: p.point, status: p.status, note: p.note, seen: p.seen,
+        firstSeen: p.first_seen, lastSeen: p.last_seen }));
+    const sessions = q('SELECT * FROM teacher_sessions WHERE child_id = ? ORDER BY ended_at DESC, rowid DESC LIMIT ?').all(childId, MAX_SESSIONS)
+      .map(s => ({ id: s.id, date: localParts(Date.parse(s.ended_at), timezone).date, startedAt: s.started_at, endedAt: s.ended_at,
+        turns: s.turns, summary: s.summary, next: s.next_step }));
+    const updated = [row?.updated_at, legacy?.updated_at].filter(Boolean).sort().pop() ?? null;
+    return { profile: JSON.parse(row?.profile ?? '{}'), locked: list(row?.locked), forgotten: list(row?.forgotten), points, sessions,
+      legacyCard: legacy?.card ?? '', conversations: (row?.conversations ?? 0) + (legacy?.sessions ?? 0), updatedAt: updated };
+  }
+
+  function forgetTeacherMemory(childId) {
+    for (const table of ['teacher_memory', 'child_profiles', 'knowledge_points', 'teacher_sessions']) q(`DELETE FROM ${table} WHERE child_id = ?`).run(childId);
+  }
+
+  /**
+   * After a conversation: applies the teacher's memory update (memory.mjs `parseMemory`): the profile merged (fields and
+   * items the parent set stay), each knowledge point it saw upserted, the conversation's summary added. The old card,
+   * which the update was written from, is folded in and deleted. Keeps at most MAX_POINTS points (mastered and
+   * long-unseen go first) and MAX_SESSIONS summaries. Returns false when the child is gone.
+   */
+  function saveTeacherMemory(familyId, childId, update, { startedAt = iso(), turns = 0 } = {}) {
+    if (closed || !update || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return false;
+    const { date } = today(familyId);
+    return transaction(db, () => {
+      const memory = teacherMemoryOf(familyId, childId);
+      const profile = mergeProfile(memory.profile, update.profile, { locked: memory.locked, forgotten: memory.forgotten, today: date });
+      const folded = q('SELECT sessions FROM teacher_memory WHERE child_id = ?').get(childId)?.sessions ?? 0;
+      q(`INSERT INTO child_profiles (child_id, family_id, profile, conversations, updated_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (child_id) DO UPDATE SET profile = excluded.profile, conversations = conversations + excluded.conversations,
+        updated_at = excluded.updated_at`).run(childId, familyId, json(profile), 1 + folded, iso());
+      q('DELETE FROM teacher_memory WHERE child_id = ?').run(childId);
+      for (const p of update.points ?? []) {
+        q(`INSERT INTO knowledge_points (id, family_id, child_id, subject, point, status, note, seen, first_seen, last_seen)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT (child_id, subject, point) DO UPDATE SET status = excluded.status,
+          note = CASE WHEN excluded.note = '' THEN note ELSE excluded.note END, seen = seen + 1, last_seen = excluded.last_seen`)
+          .run(randomUUID(), familyId, childId, p.subject, p.point, p.status, p.note, date, date);
+      }
+      q(`DELETE FROM knowledge_points WHERE id IN (SELECT id FROM knowledge_points WHERE child_id = ?
+        ORDER BY status = 'mastered' DESC, last_seen ASC, rowid ASC LIMIT max(0, (SELECT count(*) FROM knowledge_points WHERE child_id = ?) - ?))`)
+        .run(childId, childId, MAX_POINTS);
+      if (update.session) {
+        q(`INSERT INTO teacher_sessions (id, family_id, child_id, started_at, ended_at, turns, summary, next_step)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), familyId, childId, startedAt, iso(), turns, update.session.summary, update.session.next);
+        q(`DELETE FROM teacher_sessions WHERE child_id = ? AND id NOT IN (SELECT id FROM teacher_sessions WHERE child_id = ?
+          ORDER BY ended_at DESC, rowid DESC LIMIT ?)`).run(childId, childId, MAX_SESSIONS);
+      }
+      return true;
+    });
   }
 
   const unreadAlerts = familyId => q(`SELECT a.*, c.name AS child_name FROM teacher_alerts a JOIN children c ON c.id = a.child_id
