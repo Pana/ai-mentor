@@ -319,8 +319,14 @@ export class TeacherSession {
       case 'voiceprint.enroll.ready':
         if (phase !== 'enrolling') break;
         this.#awaitEnrollment(false);
-        this.#enroll({ sentences: Array.isArray(event.sentences) ? event.sentences.filter(text => typeof text === 'string') : [],
-          needed: Number.isInteger(event.needed) ? Math.min(Math.max(event.needed, 1), 10) : 3 });
+        const sentences = Array.isArray(event.sentences) ? event.sentences.filter(text => typeof text === 'string' && text) : [];
+        // Nothing to read means nothing can be enrolled: talk now rather than wait on a sentence that never comes.
+        if (!sentences.length) {
+          this.#send({ type: 'voiceprint.enroll.cancel' });
+          this.#finishEnrollment('这次没录好声音，先直接聊吧。下次进来再录。');
+          break;
+        }
+        this.#enroll({ sentences, needed: Number.isInteger(event.needed) ? Math.min(Math.max(event.needed, 1), 10) : 3 });
         break;
       case 'voiceprint.enroll.sample': {
         if (phase !== 'enrolling') break;

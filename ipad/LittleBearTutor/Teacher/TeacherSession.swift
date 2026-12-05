@@ -402,10 +402,17 @@ import SwiftUI
             voiceInput = audioInfo?["input"] is [String: Any]
             let voiceprint = event["voiceprint"] as? [String: Any]
             wantsEnrollment = voiceprint?["enabled"] as? Bool == true && voiceprint?["enrolled"] as? Bool != true
-            Task { await startAudio(outputRate: (output?["sample_rate"] as? NSNumber)?.doubleValue ?? 24_000) }
+            let rate = (output?["sample_rate"] as? NSNumber)?.doubleValue ?? 24_000
+            if let connection = socket { Task { await startAudio(outputRate: rate, for: connection) } }
         case "voiceprint.enroll.ready":
             guard phase == .enrolling else { return }
             enrollment?.sentences = event["sentences"] as? [String] ?? []
+            // Nothing to read means nothing can be enrolled: talk now rather than wait on a sentence that never comes.
+            if enrollment?.sentences.isEmpty != false {
+                send(["type": "voiceprint.enroll.cancel"])
+                finishEnrollment(notice: "这次没录好声音，先直接聊吧。下次进来再录。")
+                return
+            }
             enrollment?.needed = min(max((event["needed"] as? NSNumber)?.intValue ?? 3, 1), 10)
         case "voiceprint.enroll.sample":
             guard phase == .enrolling else { return }
@@ -549,13 +556,16 @@ import SwiftUI
         phase = .listening
     }
 
-    private func startAudio(outputRate: Double) async {
+    /// Starts the mic and speaker for the conversation on `connection`; does nothing once that conversation is over.
+    private func startAudio(outputRate: Double, for connection: URLSessionWebSocketTask) async {
         let serverHears = voiceInput
-        if voiceInput, !(await AVAudioApplication.requestRecordPermission()) {
+        let allowed = voiceInput ? await AVAudioApplication.requestRecordPermission() : true
+        // The page was closed, or a new conversation started, while the permission prompt was up.
+        guard socket === connection else { return }
+        if !allowed {
             voiceInput = false
             notice = "没有麦克风权限，可以先打字。家长可以在系统设置里打开。"
         }
-        guard socket != nil else { return } // the page was closed while the permission prompt was up
         do {
             try audio.start(capture: voiceInput, outputRate: outputRate)
         } catch {

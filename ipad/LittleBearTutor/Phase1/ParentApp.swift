@@ -1109,6 +1109,8 @@ struct VoiceprintSection: View {
     /// A save or delete is waiting for the server: everything stays disabled, so requests cannot overlap and an
     /// older answer cannot overwrite a newer one.
     @State private var busy = false
+    /// The request in flight, cancelled when the editor closes so a late answer changes nothing.
+    @State private var request: Task<Void, Never>?
     @State private var loadFailed = false
     @State private var confirmingReset = false
 
@@ -1131,7 +1133,7 @@ struct VoiceprintSection: View {
                         .confirmationDialog(state.enabled ? "删除现在的声纹？下次打开小熊老师时，\(name)要重新读三句话。" : "删除\(name)的声纹？再打开时要重新读三句话。",
                                             isPresented: $confirmingReset, titleVisibility: .visible) {
                             Button("删除", role: .destructive) {
-                                run { self.state = try await store.clearVoiceprint(childID) }
+                                run { try await store.clearVoiceprint(childID) }
                             }
                             Button("取消", role: .cancel) {}
                         }
@@ -1145,6 +1147,8 @@ struct VoiceprintSection: View {
             Text("打开后，小熊老师只听\(name)说话：旁边有人说话、看电视时不会被打断。很短的回答（“对”“嗯”）不检查。声纹是孩子的生物识别信息，打开即表示你同意在服务器上加密保存一串声音特征数字（不保存录音）；“删除声纹”或“重新录入”会删掉它。")
         }
         .task { await load() }
+        // Also when a list scrolls the section away: `.task` reads the setting again when it comes back.
+        .onDisappear { request?.cancel(); request = nil; saving = nil; busy = false }
     }
 
     private func load() async {
@@ -1156,17 +1160,24 @@ struct VoiceprintSection: View {
     private func save(_ on: Bool) {
         guard !busy else { return }
         saving = on
-        run { self.state = try await store.setVoiceprint(childID, enabled: on) }
+        run { try await store.setVoiceprint(childID, enabled: on) }
     }
 
     /// One request at a time, failed or not: `busy` is cleared only once it is answered.
-    private func run(_ request: @escaping () async throws -> Void) {
+    /// The server's answer is applied only while the editor is open; closing it cancels the request.
+    private func run(_ call: @escaping () async throws -> VoiceprintState) {
         guard !busy else { saving = nil; return }
         busy = true
-        Task {
-            await perform(store, request)
+        request = Task {
+            await perform(store) {
+                let answer = try await call()
+                try Task.checkCancellation()
+                state = answer
+            }
+            guard !Task.isCancelled else { return }
             saving = nil
             busy = false
+            request = nil
         }
     }
 
