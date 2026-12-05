@@ -6,6 +6,8 @@ import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mj
 import { checkAnswer, skillById, skillsPrompt, verdictText } from './skills/index.mjs';
 import { wrongClaims } from './verify.mjs';
 import { writeCard } from './memory.mjs';
+import { average, CHECK_AFTER_SECONDS, consistency, cosine, ENROLL_MAX_SECONDS, ENROLL_MIN_SECONDS, ENROLL_SAMPLES,
+  ENROLL_SENTENCES, fromBlob, MIN_CHECK_SECONDS, PCM_BYTES_PER_SECOND, toBlob } from './voiceprint.mjs';
 
 export const TEACHER_PATH = '/v1/teacher';
 const PROTOCOL = 'littlebear.teacher.v1';
@@ -48,9 +50,20 @@ const maxHistory = 16;
  * program, recorded in the mistake book, and the verdict is told to the model with the child's words.
  * When the connection closes, the teacher's notes about the child are rewritten from what was said (memory.mjs);
  * the conversation itself is never stored.
+ *
+ * Voiceprint (声纹, voiceprint.mjs), when the server has the speaker model: `session.ready.voiceprint` is
+ * `{enabled, enrolled}` (null without the model). `enabled` is the parent's switch. Enabled but not enrolled: the client
+ * sends `voiceprint.enroll.start`, gets `voiceprint.enroll.ready {sentences, needed}`, and the child reads each sentence;
+ * each is sent like speech (binary, then `input.audio.end`, or `input.audio.cancel`) and answered with
+ * `voiceprint.enroll.sample {ok, count, needed, reason?}` (`short`). After the last one, `voiceprint.enroll.done`, or
+ * `voiceprint.enroll.failed {reason}` (`inconsistent`: not one voice, start again; `off`: a parent turned it off).
+ * `voiceprint.enroll.cancel` leaves enrollment. Enabled and enrolled: once a sentence has 1.5 s of audio its voice is
+ * compared with the child's; partial transcripts wait for that. Another voice gets `input.rejected {reason: "speaker"}`
+ * (the client drops the sentence with `input.audio.cancel`, as for noise) and the rest of it is ignored; a sentence
+ * that ends first is checked at `input.audio.end` and answered `input.transcript.empty`. Under 0.8 s is not checked.
  */
 export function attachTeacher(server, { api, model = {}, vision = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
-  idleMs = 600_000, log = false } = {}) {
+  idleMs = 600_000, log = false, voiceprint = null } = {}) {
   /** Development trace (`TEACHER_LOG=1`): what was heard, said and drawn. Off by default: it prints the child's words. */
   const trace = log ? (...parts) => console.log('[teacher]', ...parts) : () => {};
   const modelReady = Boolean(model.apiUrl && model.apiKey && model.model);
@@ -73,6 +86,9 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     const sessionID = randomUUID(), board = new Board({ decorate }), history = [];
     let learner = null, closed = false, generation = 0, controller = null, utterance = null, inputTimes = [], idleTimer;
     let connection = null, canPhoto = false;
+    // Voiceprint: whether a parent turned it on, the child's voice once enrolled, and enrollment in progress
+    // (`{embeddings, chunks, bytes}`: the sentences read so far, and the audio of the one being read).
+    let voiceprintOn = false, speaker = null, enrolling = null;
     // The question the last reply waits on (`ask` of a segment the child heard): {ask, response, index}.
     let pending = null;
     const touch = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => connection?.close(true, 1000, 'idle'), idleMs); };
@@ -94,6 +110,53 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       if (record === latest) board.elements = structuredClone(record.played ? record.boards[record.played - 1] : record.before);
     }
     const dropUtterance = () => { utterance?.stream?.abort(); utterance = null; };
+
+    /**
+     * Whether the sentence being heard is the child's voice (`current.chunks`, the audio so far). Another voice is
+     * dropped like noise: recognition stops and, mid-sentence, the client is told (`input.rejected`). Fails open: if the
+     * model errs, the sentence is heard.
+     */
+    function checkSpeaker(current, { atEnd = false } = {}) {
+      const chunks = current.chunks;
+      current.checking = false; current.chunks = null;
+      let score = 1;
+      try { score = cosine(voiceprint.embed(chunks), speaker); } catch (error) { console.error('teacher voiceprint error', error?.message); }
+      const ok = score >= voiceprint.threshold;
+      trace(`声纹 ${score.toFixed(2)}（${(current.bytes / PCM_BYTES_PER_SECOND).toFixed(1)} 秒）${ok ? '是孩子' : '不是孩子的声音，不听'}`);
+      if (ok) {
+        if (current.held) send({ type: 'input.transcript.partial', text: current.held });
+        current.held = null;
+        return true;
+      }
+      current.rejected = true;
+      current.stream.abort();
+      if (!atEnd) send({ type: 'input.rejected', reason: 'speaker' });
+      return false;
+    }
+
+    /** One enrollment sentence has been read (`input.audio.end` while enrolling). */
+    function enrollSentence() {
+      const { chunks, bytes } = enrolling;
+      enrolling.chunks = []; enrolling.bytes = 0;
+      const sample = (ok, reason) => send({ type: 'voiceprint.enroll.sample', ok, count: enrolling.embeddings.length,
+        needed: ENROLL_SAMPLES, ...(reason ? { reason } : {}) });
+      if (bytes < ENROLL_MIN_SECONDS * PCM_BYTES_PER_SECOND) return sample(false, 'short');
+      try { enrolling.embeddings.push(voiceprint.embed(chunks)); }
+      catch (error) { console.error('teacher voiceprint error', error?.message); return sample(false, 'error'); }
+      sample(true);
+      if (enrolling.embeddings.length < ENROLL_SAMPLES) return undefined;
+      const embeddings = enrolling.embeddings, agree = consistency(embeddings);
+      trace(`声纹录入：三句一致度 ${agree.toFixed(2)}`);
+      if (agree < voiceprint.threshold) { enrolling.embeddings = []; return send({ type: 'voiceprint.enroll.failed', reason: 'inconsistent' }); }
+      enrolling = null;
+      const mean = average(embeddings);
+      if (!api.saveVoiceprint(ctx.familyId, learner.child.id, toBlob(mean))) {
+        voiceprintOn = false;
+        return send({ type: 'voiceprint.enroll.failed', reason: 'off' });
+      }
+      speaker = mean;
+      return send({ type: 'voiceprint.enroll.done' });
+    }
 
     // What was said this session, as the child heard it; kept in memory only, for the note written when it ends.
     const turns = [];
@@ -255,20 +318,33 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       touch();
       if (binary) {
         if (!learner) return;
+        if (enrolling) {
+          if (enrolling.bytes < ENROLL_MAX_SECONDS * PCM_BYTES_PER_SECOND) { enrolling.chunks.push(Buffer.from(message)); enrolling.bytes += message.length; }
+          return;
+        }
+        if (utterance?.rejected) return; // another person's voice: ignored until the client ends or cancels the sentence
         if (!asr) {
           if (!utterance) { utterance = { unsupported: true }; send({ type: 'error', code: 'asr_not_configured' }); }
           return;
         }
         if (!utterance) {
           const stream = asr.stream({
-            onText: text => { if (utterance?.stream === stream) send({ type: 'input.transcript.partial', text }); },
+            onText: text => {
+              if (utterance?.stream !== stream) return;
+              if (utterance.checking) utterance.held = text; // shown once the voice is known to be the child's
+              else send({ type: 'input.transcript.partial', text });
+            },
             // The recognizer heard the sentence end: the client ends the turn as if its own detector had.
             onEndpoint: () => { if (utterance?.stream === stream) { trace('识别服务判定说完'); send({ type: 'input.speech_end' }); } }
           });
-          utterance = { stream, started: Date.now(), bytes: 0 };
+          utterance = { stream, started: Date.now(), bytes: 0, ...(speaker ? { checking: true, chunks: [], held: null } : {}) };
         }
         utterance.stream.write(message);
         if (utterance.bytes !== undefined) utterance.bytes += message.length;
+        if (utterance.checking) {
+          utterance.chunks.push(Buffer.from(message));
+          if (utterance.bytes >= CHECK_AFTER_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(utterance);
+        }
         return;
       }
       let event; try { event = JSON.parse(message); } catch { return send({ type: 'error', code: 'invalid_json' }); }
@@ -277,8 +353,15 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         learner = typeof event.childId === 'string' ? api.learnerContext(ctx.familyId, event.childId.toLowerCase()) : null;
         if (!learner) return send({ type: 'error', code: 'child_not_found' });
         canPhoto = Array.isArray(event.capabilities) && event.capabilities.includes('photo');
-        trace(`会话开始：${learner.child.name}${canPhoto ? '（能拍照）' : ''}`);
+        if (voiceprint && api?.voiceprintFor) {
+          const saved = api.voiceprintFor(learner.child.id);
+          voiceprintOn = saved.enabled;
+          speaker = voiceprintOn ? fromBlob(saved.embedding) : null;
+          if (speaker && speaker.length !== voiceprint.dim) speaker = null; // another model: the child enrolls again
+        }
+        trace(`会话开始：${learner.child.name}${canPhoto ? '（能拍照）' : ''}${speaker ? '（只听孩子的声音）' : voiceprintOn ? '（要先录声纹）' : ''}`);
         return send({ type: 'session.ready', session_id: sessionID, child: { name: learner.child.name, grade: learner.child.grade },
+          voiceprint: voiceprint ? { enabled: voiceprintOn, enrolled: Boolean(speaker) } : null,
           audio: { input: asr ? { format: 'pcm_s16le', sample_rate: 16_000, channels: 1 } : null,
             output: tts ? { format: 'pcm_s16le', sample_rate: tts.sampleRate, channels: 1 } : null } });
       }
@@ -293,11 +376,24 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
             if (pending?.response === event.response && event.played <= pending.index) pending = null;
           }
           return send({ type: 'response.cancelled' });
-        case 'input.audio.cancel': return dropUtterance();
+        case 'voiceprint.enroll.start':
+          if (!voiceprint || !voiceprintOn || !api?.saveVoiceprint) return send({ type: 'error', code: 'voiceprint_unavailable' });
+          dropUtterance();
+          enrolling = { embeddings: [], chunks: [], bytes: 0 };
+          return send({ type: 'voiceprint.enroll.ready', sentences: ENROLL_SENTENCES, needed: ENROLL_SAMPLES });
+        case 'voiceprint.enroll.cancel': enrolling = null; return undefined;
+        case 'input.audio.cancel':
+          if (enrolling) { enrolling.chunks = []; enrolling.bytes = 0; return undefined; }
+          return dropUtterance();
         case 'input.audio.end': {
+          if (enrolling) return enrollSentence();
           const current = utterance, turn = turnOf(event); utterance = null;
           if (current?.started) trace(`录音 ${(current.bytes / 32_000).toFixed(1)} 秒，开口后 ${((Date.now() - current.started) / 1000).toFixed(1)} 秒才收到“说完了”`);
-          if (!current || current.unsupported) return send({ type: 'input.transcript.empty', turn });
+          if (!current || current.unsupported || current.rejected) return send({ type: 'input.transcript.empty', turn });
+          if (current.checking) {
+            if (current.bytes < MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) trace('太短，不查声纹');
+            else if (!checkSpeaker(current, { atEnd: true })) return send({ type: 'input.transcript.empty', turn });
+          }
           let text = '';
           try { text = (await current.stream.end()).text.trim().slice(0, maxText); }
           catch (error) { if (!closed) { console.error('teacher asr error', error?.message); send({ type: 'error', code: 'asr_unavailable', turn }); } return; }

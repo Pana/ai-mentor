@@ -90,6 +90,9 @@ struct TeacherView: View {
         if teacher.phase == .camera {
             TeacherCameraPanel(onPhoto: { teacher.sendPhoto($0, preview: $1) }, onCancel: { teacher.cancelPhoto() })
                 .transition(.opacity)
+        } else if teacher.phase == .enrolling, let enrollment = teacher.enrollment {
+            VoiceprintEnrollPanel(enrollment: enrollment, name: child.name, onSkip: { teacher.skipEnrollment() })
+                .transition(.opacity)
         } else {
             WhiteboardView(elements: teacher.elements, focus: teacher.focus, placeholder: AnyView(emptyBoard))
         }
@@ -202,13 +205,58 @@ struct TeacherView: View {
         case .speaking: "点我可以打断"
         case .ended: "下次见"
         case .camera: "放好就会自动拍"
+        case .enrolling:
+            if teacher.muted { "麦克风关着，打开才能录" }
+            else if teacher.enrollment?.reading == true { "听着呢…" }
+            else if teacher.enrollment?.checking == true { "小熊在听…" }
+            else { "大声读出这句话" }
         case .failed(let message): message
         }
     }
 
     private var statusColor: Color {
         if case .failed = teacher.phase { return .redPen }
-        return teacher.phase == .hearing ? .pine : .ink2
+        return teacher.phase == .hearing || teacher.enrollment?.reading == true ? .pine : .ink2
+    }
+}
+
+/// 让小熊记住你的声音: the child reads three sentences, one at a time, so the bear learns their voice (voiceprint).
+/// Each sentence ends by itself when the child stops talking.
+struct VoiceprintEnrollPanel: View {
+    let enrollment: TeacherSession.Enrollment
+    let name: String
+    let onSkip: () -> Void
+
+    var body: some View {
+        VStack(spacing: 26) {
+            Spacer(minLength: 0)
+            Text("让小熊记住\(name)的声音").font(.system(size: 30, weight: .heavy, design: .rounded)).foregroundStyle(Color.ink)
+            Text("记住以后，旁边有人说话，小熊也只听你的。").font(.system(size: 19)).foregroundStyle(Color.ink2)
+            HStack(spacing: 12) {
+                ForEach(0..<enrollment.needed, id: \.self) { index in
+                    Circle().fill(index < enrollment.count ? Color.pine : Color.line).frame(width: 16, height: 16)
+                }
+            }
+            .accessibilityElement().accessibilityLabel("读完 \(enrollment.count) 句，一共 \(enrollment.needed) 句")
+            if enrollment.sentences.isEmpty {
+                ProgressView()
+            } else {
+                VStack(spacing: 10) {
+                    Text("第 \(min(enrollment.count + 1, enrollment.needed)) 句，大声读：").font(.system(size: 18, weight: .semibold)).foregroundStyle(Color.ink3)
+                    Text(enrollment.sentence).font(.system(size: 38, weight: .bold, design: .rounded)).foregroundStyle(Color.ink)
+                        .multilineTextAlignment(.center).minimumScaleFactor(0.6)
+                        .padding(.horizontal, 28).padding(.vertical, 24).frame(maxWidth: 720).felt(radius: 24)
+                        .overlay(RoundedRectangle(cornerRadius: 24).stroke(enrollment.reading ? Color.pine : .clear, lineWidth: 4))
+                        .animation(.easeInOut(duration: 0.2), value: enrollment.reading)
+                }
+            }
+            Text(enrollment.hint ?? " ").font(.system(size: 19, weight: .semibold)).foregroundStyle(Color.honeyInk)
+            Spacer(minLength: 0)
+            Button("先跳过", action: onSkip).buttonStyle(SecondaryButtonStyle())
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .felt(radius: 24)
     }
 }
 
@@ -242,7 +290,7 @@ struct BearOrb: View {
 
     private var scale: CGFloat {
         switch phase {
-        case .hearing: 0.9 + CGFloat(level.value) * 0.35
+        case .hearing, .enrolling: 0.9 + CGFloat(level.value) * 0.35
         case .listening: pulse ? 0.95 : 0.9
         case .speaking: pulse ? 1.05 : 0.95
         default: 0.9
@@ -251,7 +299,7 @@ struct BearOrb: View {
 
     private var ringColor: Color {
         switch phase {
-        case .hearing: .pine
+        case .hearing, .enrolling: .pine
         case .speaking: .honey
         case .failed: .redPen
         default: .ink3

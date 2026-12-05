@@ -13,13 +13,19 @@ import { TeacherAudio } from './audio.mjs';
  * Talking over the bear pauses it rather than cancelling: the reply is held while the child's words are recognized.
  * Once there are words the reply is cancelled; if nothing was said (a cough, a door, echo) the bear says the
  * interrupted segment again from its start and carries on.
+ *
+ * Voiceprint (声纹): when a parent turned on 只听孩子的声音 and the child has not enrolled yet, the conversation starts
+ * with the child reading three sentences (phase `enrolling`, `state.enrollment`). After that the server drops sentences
+ * in another voice (`input.rejected`) the way noise is dropped.
  */
 /** No recognized words this long after the mic heard “speech”: it was noise, so stop listening to it. */
 const NO_WORDS_MS = 4000;
 
 export class TeacherSession {
-  /** phase: idle | connecting | listening | hearing | thinking | speaking | ended | failed */
-  state = { phase: 'idle', failure: '', caption: '', heard: '', awaiting: false, voiceInput: false, notice: '', muted: false };
+  /** phase: idle | connecting | enrolling | listening | hearing | thinking | speaking | ended | failed */
+  state = { phase: 'idle', failure: '', caption: '', heard: '', awaiting: false, voiceInput: false, notice: '', muted: false,
+    /** While `enrolling`: {sentences, needed, count, reading, checking, hint}. */
+    enrollment: null };
   /** Called after every state change. */
   onChange = null;
   /** Called with a segment's whiteboard ops when that segment starts. */
@@ -43,19 +49,24 @@ export class TeacherSession {
   #candidatePhase = null;
   /** A reply paused because the child may be talking over it: `{turn}` of the reply, until words are heard. */
   #held = null;
+  /** The parent turned on voiceprint and the child has not enrolled: enroll once the mic is up. */
+  #wantsEnrollment = false;
 
   constructor() {
     this.audio.onSpeechStart = () => this.#speechStarted();
-    this.audio.onAudio = bytes => { if (this.state.voiceInput && this.state.phase === 'hearing') this.#ws?.send(bytes); };
+    this.audio.onAudio = bytes => {
+      if (this.state.voiceInput && (this.state.phase === 'hearing' || (this.state.phase === 'enrolling' && this.state.enrollment?.reading))) this.#ws?.send(bytes);
+    };
     this.audio.onSpeechEnd = () => this.#speechEnded();
     this.audio.onLevel = level => this.onLevel?.(level);
     this.audio.onCaptureLost = () => {
       if (this.state.phase === 'hearing') this.#cancelHearing();
+      if (this.state.phase === 'enrolling') { this.#send({ type: 'voiceprint.enroll.cancel' }); this.#finishEnrollment(''); }
       this.#set({ voiceInput: false, notice: '麦克风断开了，可以先打字，或者刷新页面再试。' });
     };
   }
 
-  get canTalk() { return Boolean(this.#ws) && !['idle', 'connecting', 'ended', 'failed'].includes(this.state.phase); }
+  get canTalk() { return Boolean(this.#ws) && !['idle', 'connecting', 'enrolling', 'ended', 'failed'].includes(this.state.phase); }
 
   #set(patch) { Object.assign(this.state, patch); this.onChange?.(this.state); }
 
@@ -65,7 +76,8 @@ export class TeacherSession {
   start({ token, childId }) {
     this.stop();
     this.audio.unlock();
-    this.#set({ phase: 'connecting', failure: '', caption: '', heard: '', notice: '', awaiting: false });
+    this.#wantsEnrollment = false;
+    this.#set({ phase: 'connecting', failure: '', caption: '', heard: '', notice: '', awaiting: false, enrollment: null });
     const url = new URL('/v1/teacher', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws;
@@ -119,12 +131,40 @@ export class TeacherSession {
   setMuted(muted) {
     this.audio.muted = muted;
     if (muted && this.state.phase === 'hearing') this.#cancelHearing();
+    if (muted && this.state.enrollment?.reading) { this.#send({ type: 'input.audio.cancel' }); this.#enroll({ reading: false }); }
     this.#set({ muted });
+  }
+
+  // ---------- voiceprint enrollment ----------
+
+  #enroll(patch) { if (this.state.enrollment) this.#set({ enrollment: { ...this.state.enrollment, ...patch } }); }
+
+  #beginEnrollment() {
+    this.#set({ phase: 'enrolling', enrollment: { sentences: [], needed: 3, count: 0, reading: false, checking: false, hint: '' } });
+    this.#send({ type: 'voiceprint.enroll.start' });
+  }
+
+  /** The child would rather not read now: this conversation hears everyone; the tablet asks again next time. */
+  skipEnrollment() {
+    if (this.state.phase !== 'enrolling') return;
+    this.#send({ type: 'voiceprint.enroll.cancel' });
+    this.#finishEnrollment('这次先不录。旁边有人说话，小熊也会听到。');
+  }
+
+  #finishEnrollment(notice) {
+    this.#wantsEnrollment = false;
+    this.audio.resetDetection();
+    this.#set({ enrollment: null, notice, ...(this.state.phase === 'enrolling' ? { phase: 'listening' } : {}) });
   }
 
   // ---------- mic events ----------
 
   #speechStarted() {
+    if (this.state.phase === 'enrolling') {
+      const enrollment = this.state.enrollment;
+      if (enrollment && !enrollment.checking && enrollment.sentences.length) this.#enroll({ reading: true, hint: '' });
+      return;
+    }
     if (!this.state.voiceInput || !this.canTalk) return;
     const phase = this.state.phase;
     // VAD alone is not enough: coughs, doors and other speakers can cross its level threshold.
@@ -173,6 +213,12 @@ export class TeacherSession {
   }
 
   #speechEnded() {
+    if (this.state.phase === 'enrolling') {
+      if (!this.state.enrollment?.reading) return;
+      this.#enroll({ reading: false, checking: true });
+      this.#send({ type: 'input.audio.end' });
+      return;
+    }
     if (!this.state.voiceInput || this.state.phase !== 'hearing') return;
     clearTimeout(this.#wordsTimer);
     this.#turn += 1;
@@ -207,7 +253,32 @@ export class TeacherSession {
       || (this.#held !== null && event.turn === this.#held.turn); // the reply on hold keeps arriving
     switch (event.type) {
       case 'session.ready':
+        this.#wantsEnrollment = event.voiceprint?.enabled === true && event.voiceprint?.enrolled !== true;
         this.#startAudio(Boolean(event.audio?.input), event.audio?.output?.sample_rate ?? 24000);
+        break;
+      case 'voiceprint.enroll.ready':
+        if (phase === 'enrolling') this.#enroll({ sentences: Array.isArray(event.sentences) ? event.sentences : [], needed: event.needed ?? 3 });
+        break;
+      case 'voiceprint.enroll.sample': {
+        if (phase !== 'enrolling') break;
+        const count = Number.isInteger(event.count) ? event.count : this.state.enrollment?.count ?? 0;
+        const needed = this.state.enrollment?.needed ?? 3;
+        const hint = event.ok ? (count < needed ? '很好！读下一句。' : '读完啦，小熊在记…')
+          : event.reason === 'short' ? '没听完整，再读一遍这句吧。' : '没听清，再读一遍吧。';
+        this.#enroll({ checking: false, count, hint });
+        break;
+      }
+      case 'voiceprint.enroll.failed':
+        if (phase !== 'enrolling') break;
+        if (event.reason === 'inconsistent') this.#enroll({ checking: false, count: 0, hint: '要你自己读哦，旁边别人别说话。我们从第一句再来一遍。' });
+        else this.#finishEnrollment('');
+        break;
+      case 'voiceprint.enroll.done':
+        this.#finishEnrollment('小熊记住你的声音啦！现在只听你说话。');
+        break;
+      case 'input.rejected':
+        // Another person's voice (voiceprint): dropped like noise; the bear carries on.
+        if (phase === 'hearing') this.#cancelHearing();
         break;
       case 'input.transcript.partial':
         if (phase === 'hearing' && typeof event.text === 'string') {
@@ -299,6 +370,7 @@ export class TeacherSession {
         this.#set({ voiceInput: false, notice: '服务器还没有配置语音识别，可以先打字和小熊说话。', phase: 'listening' }); break;
       case 'rate_limited': this.#recoverable('说得太快啦，休息一下再问。'); break;
       case 'asr_unavailable': this.#recoverable('刚才没听清，再说一遍好吗？'); break;
+      case 'voiceprint_unavailable': this.#finishEnrollment(''); break;
       default: this.#recoverable('小熊刚才走神了，再说一遍吧。');
     }
   }
@@ -334,7 +406,9 @@ export class TeacherSession {
     }
     if (this.#ws !== ws || !ws) return; // closed while the permission prompt was up
     this.audio.muted = this.state.muted;
-    this.#set({ voiceInput, notice, phase: this.state.phase === 'connecting' ? 'listening' : this.state.phase });
+    const connecting = this.state.phase === 'connecting';
+    this.#set({ voiceInput, notice, phase: connecting ? 'listening' : this.state.phase });
+    if (connecting && voiceInput && this.#wantsEnrollment) this.#beginEnrollment();
   }
 
   // ---------- presentation ----------

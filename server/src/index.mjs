@@ -4,10 +4,16 @@ import { createHanzi } from './hanzi.mjs';
 import { createPoems } from './poems.mjs';
 import { createVolcAsr } from './volc-asr.mjs';
 import { createVolcTts } from './volc-tts.mjs';
+import { createVoiceprint, DEFAULT_THRESHOLD } from './voiceprint.mjs';
+import { join } from 'node:path';
 
 const model = { apiUrl: process.env.MODEL_API_URL, apiKey: process.env.MODEL_API_KEY, model: process.env.MODEL_NAME,
   jsonMode: process.env.MODEL_JSON_MODE !== 'false' };
-const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model });
+// 小熊老师 voiceprint (只听孩子的声音): off unless the speaker model is installed (scripts/fetch-speaker-model.sh).
+const voiceprint = createVoiceprint({ modelPath: process.env.SPEAKER_MODEL || join(process.env.DATA_DIR || './data', 'models', 'speaker-campplus.onnx'),
+  threshold: Number(process.env.SPEAKER_THRESHOLD || DEFAULT_THRESHOLD), quiet: !process.env.SPEAKER_MODEL });
+const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model,
+  voiceprintAvailable: Boolean(voiceprint) });
 const asr = createVolcAsr({ apiKey: process.env.VOLC_ASR_API_KEY, resourceId: process.env.VOLC_ASR_RESOURCE_ID,
   url: process.env.VOLC_ASR_URL, streamUrl: process.env.VOLC_ASR_STREAM_URL });
 const tts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process.env.VOLC_ASR_API_KEY,
@@ -38,7 +44,7 @@ const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (pro
   visionModel: process.env.MODEL_VISION_NAME || '', imagesSupported: process.env.MODEL_SUPPORTS_IMAGES !== 'false',
   voice: { token: process.env.TUTOR_DEVICE_TOKEN, mock: process.env.VOICE_MOCK === 'true' }, api, hanzi, poems,
   teacher: { asr, tts, model: { apiUrl: model.apiUrl, apiKey: model.apiKey, model: process.env.TEACHER_MODEL_NAME || model.model,
-    thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(), log: process.env.TEACHER_LOG === '1' } });
+    thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(), log: process.env.TEACHER_LOG === '1', voiceprint } });
 // Uploads nothing refers to (pictures of a save that failed half way) are removed after FILE_SWEEP_GRACE_HOURS, checked
 // a minute after start and then every 6 hours. At least an hour, so a slow save is never cut short.
 const graceHours = Number(process.env.FILE_SWEEP_GRACE_HOURS);

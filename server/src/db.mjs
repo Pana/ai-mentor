@@ -96,6 +96,13 @@ const migrations = [`
 `, `
   -- Why a parent added or took away reward time by hand (reason ADJUST or USED); empty for the automatic entries.
   ALTER TABLE reward_ledger ADD COLUMN note TEXT NOT NULL DEFAULT '';
+`, `
+  -- Voiceprint (声纹): the voice teacher only listens to this child. A parent turns it on (\`enabled\`); the child then
+  -- reads three sentences on the tablet and \`embedding\` is their voice as a vector (Float32, voiceprint.mjs).
+  -- The recordings are never kept. Clearing \`embedding\` makes the child enroll again next time.
+  CREATE TABLE voiceprints (
+    child_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, embedding BLOB,
+    enrolled_at TEXT, updated_at TEXT NOT NULL);
 `];
 
 export function openDatabase(path) {

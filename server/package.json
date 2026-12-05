@@ -13,5 +13,8 @@
   },
   "dependencies": {
     "ws": "^8.22.2"
+  },
+  "optionalDependencies": {
+    "sherpa-onnx-node": "^2.0.3"
   }
 }

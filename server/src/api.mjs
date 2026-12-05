@@ -118,7 +118,7 @@ async function readBody(req, max) {
   return Buffer.concat(chunks);
 }
 
-export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now }) {
+export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now, voiceprintAvailable = false }) {
   if (bootstrapToken && (bootstrapToken.length < 24 || /\s/.test(bootstrapToken))) throw new Error('PARENT_BOOTSTRAP_TOKEN must contain at least 24 non-space characters');
   mkdirSync(join(dataDir, 'files'), { recursive: true });
   const db = openDatabase(join(dataDir, 'littlebear.db'));
@@ -552,6 +552,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(child.id);
     q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
     q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
+    q('DELETE FROM voiceprints WHERE child_id = ?').run(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
@@ -565,6 +566,26 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   route('DELETE', '/v1/children/:id/teacher-memory', PARENT, ({ familyId, params }) => {
     q('DELETE FROM teacher_memory WHERE child_id = ?').run(childIn(familyId, params.id).id);
     return { ok: true };
+  });
+
+  // Voiceprint (声纹): the voice teacher listens only to this child's voice. The parent turns it on or off; the child
+  // enrolls on the tablet the next time they talk to the teacher (teacher.mjs). DELETE forgets the voice, so the child
+  // enrolls again. `available` is false when the server has no speaker model installed.
+  const voiceprintState = childId => {
+    const row = q('SELECT enabled, embedding, enrolled_at FROM voiceprints WHERE child_id = ?').get(childId);
+    return { available: voiceprintAvailable, enabled: !!row?.enabled, enrolled: !!row?.embedding, enrolledAt: row?.enrolled_at ?? null };
+  };
+  route('GET', '/v1/children/:id/voiceprint', PARENT, ({ familyId, params }) => voiceprintState(childIn(familyId, params.id).id));
+  route('PUT', '/v1/children/:id/voiceprint', PARENT, ({ familyId, params, body }) => {
+    const child = childIn(familyId, params.id), enabled = bool(body.enabled);
+    q(`INSERT INTO voiceprints (child_id, family_id, enabled, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (child_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`).run(child.id, familyId, enabled ? 1 : 0, iso());
+    return voiceprintState(child.id);
+  });
+  route('DELETE', '/v1/children/:id/voiceprint', PARENT, ({ familyId, params }) => {
+    const child = childIn(familyId, params.id);
+    q('UPDATE voiceprints SET embedding = NULL, enrolled_at = NULL, updated_at = ? WHERE child_id = ?').run(iso(), child.id);
+    return voiceprintState(child.id);
   });
 
   // The mistake book: what the child practised with the voice teacher, weak points first.
@@ -1111,5 +1132,18 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     db.close();
   }
 
-  return { handle, db, deviceFor, learnerContext, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
+  /** The child's voiceprint setting for the voice teacher: `{enabled, embedding}` (stored bytes, or null before enrolling). */
+  function voiceprintFor(childId) {
+    const row = q('SELECT enabled, embedding FROM voiceprints WHERE child_id = ?').get(childId);
+    return { enabled: !!row?.enabled, embedding: row?.embedding ?? null };
+  }
+
+  /** The child finished enrolling. False when the child is gone or a parent turned voiceprint off meanwhile. */
+  function saveVoiceprint(familyId, childId, embedding) {
+    if (closed || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return false;
+    return q('UPDATE voiceprints SET embedding = ?, enrolled_at = ?, updated_at = ? WHERE child_id = ? AND family_id = ? AND enabled = 1')
+      .run(embedding, iso(), iso(), childId, familyId).changes > 0;
+  }
+
+  return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
 }

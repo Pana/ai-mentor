@@ -1089,6 +1089,65 @@ struct TeacherMemory: Decodable, Sendable {
     var updatedAt: String?
 }
 
+/// Voiceprint for the voice teacher (`GET /v1/children/:id/voiceprint`): `available` is false when the server has no
+/// speaker model; `enrolled` once the child has read the three sentences on the tablet.
+struct VoiceprintState: Decodable, Sendable {
+    var available: Bool
+    var enabled: Bool
+    var enrolled: Bool
+    var enrolledAt: String?
+}
+
+/// 只听孩子的声音: a parent turns it on; the child enrolls on the tablet the next time they open 小熊老师.
+struct VoiceprintSection: View {
+    @EnvironmentObject private var store: HomeworkStore
+    let childID: UUID
+    let name: String
+    @State private var state: VoiceprintState?
+    @State private var confirmingReset = false
+
+    var body: some View {
+        Section {
+            if let state {
+                Toggle("只听\(name)的声音", isOn: Binding(get: { state.enabled }, set: { on in
+                    Task { await perform(store) { self.state = try await store.setVoiceprint(childID, enabled: on) } }
+                }))
+                .disabled(!state.available)
+                if !state.available {
+                    Text("服务器还没有安装声纹模型，暂时不能打开。").font(.callout).foregroundStyle(Color.ink2)
+                } else if state.enabled && !state.enrolled {
+                    Label("下次打开小熊老师时，请\(name)在平板上读三句话，录下声音。", systemImage: "mic").font(.callout).foregroundStyle(Color.ink2)
+                } else if state.enrolled {
+                    LabeledContent("声纹", value: enrolledText(state.enrolledAt))
+                    Button("重新录入", role: .destructive) { confirmingReset = true }
+                        .confirmationDialog("删除现在的声纹？下次打开小熊老师时，\(name)要重新读三句话。", isPresented: $confirmingReset, titleVisibility: .visible) {
+                            Button("删除并重新录入", role: .destructive) {
+                                Task { await perform(store) { self.state = try await store.clearVoiceprint(childID) } }
+                            }
+                            Button("取消", role: .cancel) {}
+                        }
+                }
+            } else {
+                Text("正在读取…").foregroundStyle(Color.ink2)
+            }
+        } header: { Text("声纹识别") } footer: {
+            Text("打开后，小熊老师只听\(name)说话：旁边有人说话、看电视时不会被打断。很短的回答（“对”“嗯”）不检查。声纹是孩子的生物识别信息，打开即表示你同意在服务器上保存一串声音特征数字（不保存录音）；“重新录入”会删除它。")
+        }
+        .task { state = (try? await store.voiceprint(childID)) ?? state }
+    }
+
+    private func enrolledText(_ iso: String?) -> String {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let iso, let date = parser.date(from: iso) else { return "已录入" }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "zh_CN")
+        format.timeZone = store.timeZone
+        format.dateFormat = "M月d日录入"
+        return format.string(from: date)
+    }
+}
+
 struct ChildEditor: View {
     @EnvironmentObject private var store: HomeworkStore
     @Environment(\.dismiss) private var dismiss
@@ -1117,6 +1176,7 @@ struct ChildEditor: View {
                     } header: { Text("小熊老师的记忆") } footer: {
                         Text("每次语音对话结束后，小熊老师会把学了什么、哪里卡住记成几行小结，下次接着教。录音和对话原文不会保存。")
                     }
+                    VoiceprintSection(childID: draft.id, name: draft.name)
                 }
             }
             .task { if !draft.isNew { memory = (try? await store.teacherMemory(draft.id)) ?? TeacherMemory(card: "", sessions: 0, updatedAt: nil) } }
