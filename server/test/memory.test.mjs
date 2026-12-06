@@ -39,6 +39,10 @@ test('a memory reply is one JSON object, every field checked and bounded', () =>
     { profile: { nickname: '', age: null }, points: [], session: null });
   assert.equal(parseMemory('{"session":{"summary":"他家电话是13812345678"}}').session, null);
   assert.ok(sensitive('人民路5号') && sensitive('阳光小学二班') && !sensitive('喜欢学校的科学课') && !sensitive('乘法口诀7×8'));
+  for (const text of ['妈妈电话138 1234 5678', '138-1234-5678', '１３８１２３４５６７８', '座机010-1234 5678', '在阳光学校上二年级', '实验学校'])
+    assert.ok(sensitive(text), text);
+  for (const text of ['在学校吃了午饭', '我们学校有足球队', '不想去学校', '12-05 讲38+27', '2026-12-05 背了静夜思', '0.5+0.25=0.75'])
+    assert.ok(!sensitive(text), text);
   assert.equal(transcriptText([{ child: '八加七\n等于几', teacher: '十五。' }]), '孩子：八加七 等于几\n小熊：十五。');
 });
 
@@ -194,7 +198,9 @@ test('after a conversation the memory is updated, the next one starts with it, a
   assert.equal(patched.status, 200);
   assert.deepEqual([patched.body.profile.nickname, patched.body.profile.interests, patched.body.locked], ['林林', ['恐龙'], ['nickname']]);
   assert.equal((await call('PATCH', `${memoryPath}/profile`, parent, { age: 30 })).status, 400);
-  assert.equal((await call('PATCH', `${memoryPath}/profile`, parent, { interests: Array(9).fill('跑步') })).status, 400);
+  assert.equal((await call('PATCH', `${memoryPath}/profile`, parent, { interests: [...'一二三四五六七八九'] })).status, 400);
+  const repeated = await call('PATCH', `${memoryPath}/profile`, parent, { interests: Array(9).fill('恐龙') });
+  assert.deepEqual([repeated.status, repeated.body.profile.interests], [200, ['恐龙']], 'the limit counts the list as kept');
   update = { profile: { nickname: '宝宝', age: 8, interests: ['恐龙', '画画', '足球'] }, points: [], session: null };
   await talk(['我还喜欢足球', '嗯']);
   const third = await settled(m => m.sessions === 3);

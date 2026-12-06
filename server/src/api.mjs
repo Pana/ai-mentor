@@ -598,8 +598,10 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     if ('age' in body) changes.age = optionalInteger(body.age, 3, 16);
     for (const [key, [count, max]] of Object.entries(profileLists)) {
       if (!(key in body)) continue;
-      if (!Array.isArray(body[key]) || body[key].length > count) fail(400, 'invalid_input');
+      // The limit applies to the list as kept, after duplicates are dropped; the raw list is only bounded loosely.
+      if (!Array.isArray(body[key]) || body[key].length > count * 4) fail(400, 'invalid_input');
       changes[key] = [...new Set(body[key].map(item => text(item, max, true)))];
+      if (changes[key].length > count) fail(400, 'invalid_input');
     }
     return transaction(db, () => {
       const memory = teacherMemoryOf(familyId, child.id);
