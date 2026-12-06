@@ -104,6 +104,28 @@ const migrations = [`
   CREATE TABLE voiceprints (
     child_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, embedding BLOB,
     enrolled_at TEXT, updated_at TEXT NOT NULL);
+`, `
+  -- The voice teacher's long-term memory of a child, in three parts, written after each conversation (memory.mjs).
+  -- It replaces the single \`teacher_memory\` card, which is folded into these the next time the child talks and then deleted.
+  -- Audio and transcripts are still never stored.
+  -- Who the child is: nickname, age, interests, what teaching works. JSON (memory.mjs: nickname, age and \`profileLists\`). \`locked\`: the
+  -- fields a parent set, which the teacher no longer changes; \`forgotten\`: items a parent removed, never written again.
+  -- \`conversations\`: how many conversations wrote this memory.
+  CREATE TABLE child_profiles (
+    child_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, profile TEXT NOT NULL DEFAULT '{}', locked TEXT NOT NULL DEFAULT '[]',
+    forgotten TEXT NOT NULL DEFAULT '[]', conversations INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+  -- What the teacher saw of each knowledge point in conversation (talking a problem through, a photo of homework):
+  -- learning / shaky / stuck / mastered, and how the child got it wrong. Skill-checked answers stay in practice_records.
+  CREATE TABLE knowledge_points (
+    id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, subject TEXT NOT NULL, point TEXT NOT NULL,
+    status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 1, first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL, UNIQUE (child_id, subject, point));
+  -- One short summary per conversation in the teacher's own words (not the child's): what was done, where it stopped,
+  -- what comes next. The latest ten per child are kept.
+  CREATE TABLE teacher_sessions (
+    id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT NOT NULL,
+    turns INTEGER NOT NULL, summary TEXT NOT NULL, next_step TEXT NOT NULL DEFAULT '');
+  CREATE INDEX teacher_sessions_child ON teacher_sessions (child_id, ended_at);
 `];
 
 export function openDatabase(path) {
