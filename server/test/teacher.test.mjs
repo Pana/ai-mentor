@@ -124,11 +124,11 @@ test('Volc ASR stream queues audio until open, reports interim text and resolves
   assert.equal(frames.length, 4, 'full request, two audio packets, last packet');
 });
 
-async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withModel = true, vision } = {}) {
+async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withModel = true, vision, roundScale } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-teacher-'));
   const api = createApi({ dataDir, bootstrapToken });
   const server = createGateway({ token: tutorToken, api, voice: { mock },
-    teacher: { asr, tts, model: withModel ? model : {}, ...(vision ? { vision } : {}) } }, { fetchImpl });
+    teacher: { asr, tts, model: withModel ? model : {}, ...(vision ? { vision } : {}), ...(roundScale ? { roundScale } : {}) } }, { fetchImpl });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `127.0.0.1:${server.address().port}`;
@@ -475,4 +475,99 @@ test('teacher session: a skill question is checked by the program, recorded in t
   assert.deepEqual(practice.points.map(p => [p.point, p.attempts, p.wrong, p.weak, p.lastWrong]), [['乘法口诀 3×7', 2, 1, true, '24']]);
   assert.deepEqual(practice.weak.map(p => p.point), ['乘法口诀 3×7']);
   assert.deepEqual(practice.marks, { times_table: { '3x7': 'weak' } }, 'the parent page draws the same table');
+});
+
+test('teacher session: 口算 answers are checked, counted for a summary, and single-digit products light the times table', async t => {
+  const replies = [
+    ['{"speech":"我们来练口算，三十八加二十七等于几？","board":[{"op":"add","el":{"id":"q1","type":"text","text":"38 + 27 = ?","style":"title"}}],"await":true,"ask":{"skill":"mental_math","q":"38+27"}}\n'],
+    ['{"speech":"对啦！六乘七等于几？","board":[{"op":"update","id":"q1","set":{"text":"6 × 7 = ?"}}],"await":true,"ask":{"skill":"mental_math","q":"6×7"}}\n'],
+    ['{"speech":"十七除以五等于几余几？","board":[],"await":true,"ask":{"skill":"mental_math","q":"17÷5"}}\n'],
+    ['{"speech":"再想想。","board":[]}\n']];
+  const requests = [];
+  let calls = 0;
+  const fetchImpl = async (_url, init) => { requests.push(JSON.parse(init.body)); return new Response(sse(replies[calls++] ?? [])); };
+  const { connect, childId, parent, base } = await setup(t, { fetchImpl });
+  const { send, until, events } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+  const turn = async (text, n) => {
+    const start = events.length;
+    send({ type: 'input.text', text, turn: n });
+    await until(e => e.type === 'response.done' && events.indexOf(e) > start);
+  };
+  await turn('考考我口算', 1);
+  await turn('六十五', 2);
+  assert.match(requests[1].messages.at(-1).content, /38\+27，孩子答 65，答对了。这次口算答了 1 题，对了 1 题。/);
+  await turn('四十八', 3);
+  assert.match(requests[2].messages.at(-1).content, /6×7，孩子答 48，不对，正确得数是 42。.*答了 2 题，对了 1 题/);
+  await turn('三余二', 4);
+  assert.match(requests[3].messages.at(-1).content, /17÷5，孩子答 3余2，答对了/);
+
+  const practice = await (await fetch(`http://${base}/v1/children/${childId}/practice`, { headers: { Authorization: `Bearer ${parent}` } })).json();
+  assert.deepEqual(practice.points.map(p => [p.point, p.skill, p.weak]).sort(), [
+    ['乘法口诀 6×7', 'mental_math', true], ['口算 100以内加法（进位）', 'mental_math', false], ['口算 有余数的除法', 'mental_math', false]]);
+  assert.deepEqual(practice.marks, { times_table: { '6x7': 'weak' } }, 'a product asked in 口算 shows on the times table');
+});
+
+test('teacher session: a timed 口算 round starts when its first question is heard, reminds once, and ends with a summary', async t => {
+  const replies = [
+    ['{"speech":"限时一分钟，开始！六乘七？","board":[],"await":true,"ask":{"skill":"mental_math","q":"6×7","limit":60}}\n'],
+    ['{"speech":"对！三十八加二十七？","board":[],"await":true,"ask":{"skill":"mental_math","q":"38+27"}}\n'],
+    ['{"speech":"时间到啦，你答对了一题！","board":[]}\n']];
+  const requests = [];
+  let calls = 0;
+  const fetchImpl = async (_url, init) => { requests.push(JSON.parse(init.body)); return new Response(sse(replies[calls++] ?? [])); };
+  // One minute runs as three seconds: the reminder (20 s left) comes after two, the end after three.
+  const { connect, childId } = await setup(t, { fetchImpl, roundScale: 0.05 });
+  const { send, until, events } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+
+  send({ type: 'input.text', text: '限时一分钟考考我', turn: 3 });
+  await until(e => e.type === 'response.done');
+  const heard = Date.now() + 1500; // no audio: heard once it has been up long enough to read
+  send({ type: 'input.text', text: '四十二', turn: 4 });
+  await until(e => e.type === 'response.done' && events.filter(x => x.type === 'response.done').length === 2);
+  assert.match(requests[1].messages.at(-1).content, /6×7，孩子答 42，答对了。.*（限时还剩 .+，这一组已经答了 1 题，对了 1 题。）/);
+
+  // The child thinks about 38+27 and says nothing: the bear reminds them by itself, on the child's latest turn.
+  const reminder = await until(e => e.type === 'segment' && e.speech.startsWith('还有'), 5000);
+  assert.equal(reminder.speech, '还有二十秒，加油！');
+  assert.equal(reminder.await, true);
+  assert.equal(events.filter(e => e.type === 'response.start').at(-1).turn, 4);
+  assert.equal(calls, 2, 'the reminder needs no model');
+
+  const over = await until(e => e.type === 'segment' && e.speech === '时间到啦，你答对了一题！', 5000);
+  await until(e => e.type === 'response.done' && e.response === over.response);
+  assert.ok(Date.now() >= heard + 3000 - 300, 'not before the time is up');
+  const last = requests[2].messages.at(-1).content;
+  assert.match(last, /（限时到了）\n（系统提示，不是孩子说的：限时一分钟到了，这一组结束。这一组答了 1 题，对了 1 题，最后一题没来得及答，不算错。不要再出题/);
+  assert.doesNotMatch(last, /孩子说：/);
+  assert.match(requests[2].messages.at(-2).content, /系统替你提醒了孩子：还有二十秒/, 'the bear knows the child was reminded');
+
+  // The round is over: answers are checked as usual, with no clock.
+  send({ type: 'input.text', text: '六十五', turn: 5 });
+  await until(() => requests.length === 4);
+  assert.doesNotMatch(requests[3].messages.at(-1).content, /系统|限时/, 'the unanswered question was closed with the round');
+});
+
+test('teacher session: with speech, a round’s clock starts when the first question’s audio has played', async t => {
+  const replies = [['{"speech":"开始！六乘七？","board":[],"await":true,"ask":{"skill":"mental_math","q":"6×7","limit":30}}\n'],
+    ['{"speech":"时间到啦。","board":[]}\n']];
+  let calls = 0;
+  const fetchImpl = async () => new Response(sse(replies[calls++] ?? []));
+  // Two seconds of 16 kHz audio for every segment, sent at once: the tablet is still playing it long after.
+  const tts = { sampleRate: 16_000, async *synthesize() { yield Buffer.alloc(64_000); } };
+  const { connect, childId } = await setup(t, { fetchImpl, tts, roundScale: 0.1 });
+  const { send, until, events } = await connect();
+  send({ type: 'session.start', childId });
+  await until(e => e.type === 'session.ready');
+  const asked = Date.now();
+  send({ type: 'input.text', text: '限时考考我', turn: 1 });
+  await until(e => e.type === 'response.done');
+  // 30 s at a tenth is 3 s, after the 2 s question; the reminder (10 s left, then 2 s more of its own audio) comes first.
+  await until(e => e.type === 'segment' && e.speech === '时间到啦。', 8000);
+  const waited = Date.now() - asked;
+  assert.ok(waited >= 2000 + 3000 - 100, `the round ended after ${waited} ms`);
+  assert.ok(events.some(e => e.type === 'segment' && e.speech === '还有十秒，加油！'));
 });

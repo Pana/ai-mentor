@@ -104,6 +104,9 @@ const migrations = [`
   CREATE TABLE voiceprints (
     child_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, embedding BLOB,
     enrolled_at TEXT, updated_at TEXT NOT NULL);
+`, `
+  -- How long the child took to start answering after hearing the question (milliseconds, estimated); NULL when unknown.
+  ALTER TABLE practice_records ADD COLUMN answer_ms INTEGER;
 `];
 
 export function openDatabase(path) {

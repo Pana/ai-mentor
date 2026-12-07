@@ -5,13 +5,15 @@
  * - `check(ask, text)`: the child's reply, checked by the program, not by the model, so a wrong answer is never
  *   praised and a right one never corrected. The result goes into the mistake book (`practice_records`) and is
  *   told to the bear before it answers;
- * - `marks(records)` (optional): what the board shows of the child's record (the times table's lit cells).
+ * - `marks(byPoint)` (optional): what the board shows of the child's record (the times table's lit cells). It is given
+ *   every skill's records and picks the points it draws: 口算 files single-digit products as the times table's points.
  * Board elements a skill draws are validated in board.mjs like every other element.
  */
+import mentalMath from './mental-math.mjs';
 import timesTable from './times-table.mjs';
 
 /** Every skill, in the order their prompts appear. */
-export const skills = [timesTable];
+export const skills = [timesTable, mentalMath];
 /** The skill with this id ("times_table"); also the board element type it draws, if any. Returns null when there is none. */
 export const skillById = id => skills.find(skill => skill.id === id) ?? null;
 
@@ -34,11 +36,15 @@ export function checkAnswer(ask, text) {
   return result ? { ...result, skill: skill.id, subject: skill.subject } : null;
 }
 
-/** What the bear is told about the check, before it answers. It must not give the right answer away. */
-export function verdictText(result) {
+/**
+ * What the bear is told about the check, before it answers. It must not give the right answer away. `tally`
+ * (optional) is this conversation's count for the skill, `{asked, right}` including this answer, for a summary.
+ */
+export function verdictText(result, tally) {
   if (!result.answered) return '';
-  if (result.correct) return `（系统核对，不是孩子说的：${result.question}，孩子答 ${result.given}，答对了。）`;
-  return `（系统核对，不是孩子说的：${result.question}，孩子${result.given ? `答 ${result.given}` : '说不会'}，不对，正确得数是 ${result.expected}。不要说出得数，给提示让孩子再答一次。）`;
+  const count = tally ? `这次${skillById(result.skill)?.title ?? ''}答了 ${tally.asked} 题，对了 ${tally.right} 题。` : '';
+  if (result.correct) return `（系统核对，不是孩子说的：${result.question}，孩子答 ${result.given}，答对了。${count}）`;
+  return `（系统核对，不是孩子说的：${result.question}，孩子${result.given ? `答 ${result.given}` : '说不会'}，不对，正确得数是 ${result.expected}。不要说出得数，给提示让孩子再答一次。${count}）`;
 }
 
 /**

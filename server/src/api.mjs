@@ -1089,8 +1089,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       lastWrong: records.find(r => !r.correct)?.given ?? null }));
     points.sort((a, b) => (a.lastAt < b.lastAt ? 1 : a.lastAt > b.lastAt ? -1 : 0));
     // What each skill's board shows of the record, e.g. the times table's lit and weak cells: {times_table: {"3x7": "weak"}}.
-    const marks = Object.fromEntries(skills.filter(skill => skill.marks).map(skill =>
-      [skill.id, skill.marks(new Map([...byPoint].filter(([, records]) => records[0].skill === skill.id)))]));
+    // A skill picks its own points from every skill's records (口算's single-digit products light the times table too).
+    const marks = Object.fromEntries(skills.filter(skill => skill.marks).map(skill => [skill.id, skill.marks(byPoint)]));
     return { weak: points.filter(p => p.weak), practised: points.length, points, marks };
   }
 
@@ -1102,7 +1102,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     for (const r of rows) {
       if (!byPoint.has(r.point)) byPoint.set(r.point, []);
       byPoint.get(r.point).push({ subject: r.subject, skill: r.skill, question: r.question, given: r.given,
-        correct: !!r.correct, createdAt: r.created_at });
+        correct: !!r.correct, createdAt: r.created_at, answerMs: r.answer_ms });
     }
     return byPoint;
   }
@@ -1110,9 +1110,11 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   /** One answer the voice teacher's skill checked (skills/index.mjs `checkAnswer`), into the mistake book. */
   function recordPractice(familyId, childId, result) {
     if (closed || !result?.answered || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return false;
-    q(`INSERT INTO practice_records (id, family_id, child_id, subject, skill, point, question, given, correct, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), familyId, childId, result.subject, result.skill,
-      result.point.slice(0, 60), result.question.slice(0, 60), String(result.given ?? '').slice(0, 20), result.correct ? 1 : 0, iso());
+    const ms = value => (Number.isFinite(value) ? Math.round(value) : null);
+    q(`INSERT INTO practice_records (id, family_id, child_id, subject, skill, point, question, given, correct, created_at,
+      answer_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), familyId, childId, result.subject, result.skill,
+      result.point.slice(0, 60), result.question.slice(0, 60), String(result.given ?? '').slice(0, 20), result.correct ? 1 : 0, iso(),
+      ms(result.ms));
     return true;
   }
 

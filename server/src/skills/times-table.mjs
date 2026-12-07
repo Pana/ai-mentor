@@ -1,5 +1,5 @@
 /** 乘法口诀: drilling the times table, with a 9×9 table on the board that lights up what the child knows. */
-import { normalizeArithmetic } from '../verify.mjs';
+import { saysDontKnow, spokenNumbers } from './answer.mjs';
 import { pointState } from './index.mjs';
 
 const digit = value => (Number.isInteger(value) && value >= 1 && value <= 9 ? value : null);
@@ -20,16 +20,14 @@ export default {
 
   check(ask, text) {
     const point = pointOf(ask.a, ask.b), question = `${ask.a}×${ask.b}`, expected = String(ask.a * ask.b);
-    // “三七二十一” and “二十一” both read as 21; the last number is the answer (“3乘7等于21”). Words with 一 in them
-    // that are not numbers (“等一下”, “想一想”) go first, or they would read as 1.
-    const words = text.replace(/[想看等试听]一[想看等试听]|一(下|会儿?|点|个|遍|次|起|样|共|定|直)|第一|唯一/g, ' ');
-    const numbers = normalizeArithmetic(words).match(/\d+/g);
-    if (!numbers) {
-      return /不知道|不会|忘了|想不起|记不住/.test(text)
+    // “三七二十一” and “二十一” both read as 21; the last number is the answer (“3乘7等于21”).
+    const numbers = spokenNumbers(text);
+    if (!numbers.length) {
+      return saysDontKnow(text)
         ? { answered: true, correct: false, given: '', expected, point, question }
         : { answered: false, point, question, expected };
     }
-    const given = String(Number(numbers.at(-1)));
+    const given = String(numbers.at(-1));
     return { answered: true, correct: given === expected, given, expected, point, question };
   },
 

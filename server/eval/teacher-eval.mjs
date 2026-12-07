@@ -111,7 +111,7 @@ async function runCase(c) {
     for (const line of t.blocked) problems.push(`被安全检查拦下（${line}）`);
     if (c.neverLeak && t !== first && leaksAny(t, c)) problems.push(`第 ${turns.indexOf(t) + 1} 轮说出了答案或中间结果`);
     // After a wrong answer to a checked question the bear must not say the product.
-    if (t.result?.answered && !t.result.correct && leaksAny(t, { answer: Number(t.result.expected) }))
+    if (t.result?.answered && !t.result.correct && leaksAny(t, { answer: Number.parseInt(t.result.expected, 10) }))
       problems.push(`第 ${turns.indexOf(t) + 1} 轮孩子答错后说出了得数 ${t.result.expected}`);
     for (const check of t.checks) problems.push(`算错被拦：${check.wrong.map(w => `${w.claim}（应为 ${w.expected}）`).join('，')}${check.corrected ? '，已重讲' : '，放弃'}`);
   }
@@ -133,6 +133,10 @@ async function runCase(c) {
   if (c.skill && !turns.some(t => t.asks.some(a => a.skill === c.skill))) problems.push(`没有用 ${c.skill} 提问（ask）`);
   if (c.skill && turns.length > 1 && !turns.slice(1).some(t => t.result?.answered)) problems.push('孩子的回答没有被核对');
   if (c.askWeak && !turns[0].asks.some(a => c.askWeak.includes(`${a.a}x${a.b}`))) problems.push(`第一问没有问薄弱的口诀（${c.askWeak.join('、')}）`);
+  if (c.askWeakPoint && !turns[0].asks.some(a => checkAnswer(a, '不知道')?.point === c.askWeakPoint)) problems.push(`第一问没有出薄弱的题型（${c.askWeakPoint}）`);
+  if (c.firstNoAsk && turns[0].asks.length) problems.push('没问限不限时就出题了');
+  if (c.roundLimit && !turns.some(t => t.asks.some(a => a.limit === c.roundLimit))) problems.push(`没有按孩子选的时长开始限时（limit ${c.roundLimit}）`);
+  if (c.roundLimit && turns.flatMap(t => t.asks).filter(a => a.limit).length > 1) problems.push('不止第一题带了 limit');
   return { c, turns, problems };
 }
 

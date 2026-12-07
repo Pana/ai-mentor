@@ -4,6 +4,7 @@ import { Board, describeLearner, noPhotoPrompt, normalizeSegment, photoPrompt, s
 import { isPhoto, lookAt } from './look.mjs';
 import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
 import { checkAnswer, skillById, skillsPrompt, verdictText } from './skills/index.mjs';
+import { reminderSpeech, reminderLeft, roundLeftText, roundOverText } from './skills/round.mjs';
 import { wrongClaims } from './verify.mjs';
 import { writeCard } from './memory.mjs';
 import { average, CHECK_AFTER_SECONDS, consistency, cosine, ENROLL_MAX_SECONDS, ENROLL_MIN_SECONDS, ENROLL_SAMPLES,
@@ -27,6 +28,15 @@ function credentials(req) {
 const turnOf = event => (Number.isSafeInteger(event?.turn) ? event.turn : undefined);
 const maxText = 1_000;
 const maxHistory = 16;
+/**
+ * When the child has heard something is estimated by playing the audio sent in the server's head (the client plays
+ * segments back to back as they arrive): a timed round starts when its first question has been heard, and an
+ * answer's time is counted from there. The estimate is late by the network, the client's buffer and its voice
+ * detector, so this much is allowed for.
+ */
+const timingAllowanceMs = 800;
+/** A segment without audio stays up as long as the client shows it for reading (web/teacher/session.mjs). */
+const readingMs = speech => Math.max(1500, speech.length * 220);
 
 /**
  * Voice teacher session (`littlebear.teacher.v1`), authenticated with a phase-1 device credential.
@@ -78,7 +88,7 @@ const maxHistory = 16;
  * @returns {void} sessions are handled on the server's `upgrade` events
  */
 export function attachTeacher(server, { api, model = {}, vision = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
-  idleMs = 600_000, log = false, voiceprint = null } = {}) {
+  idleMs = 600_000, log = false, voiceprint = null, roundScale = 1 } = {}) {
   /** Development trace (`TEACHER_LOG=1`): what was heard, said and drawn. Off by default: it prints the child's words. */
   const trace = log ? (...parts) => console.log('[teacher]', ...parts) : () => {};
   const modelReady = Boolean(model.apiUrl && model.apiKey && model.model);
@@ -95,7 +105,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     const decorate = el => {
       const skill = skillById(el.type);
       if (!skill?.marks || !learner || !api?.practiceByPoint) return el;
-      marks ??= skill.marks(api.practiceByPoint(learner.child.id, skill.id));
+      marks ??= skill.marks(api.practiceByPoint(learner.child.id));
       return { ...el, marks };
     };
     const sessionID = randomUUID(), board = new Board({ decorate }), history = [];
@@ -105,8 +115,14 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     // and enrollment in progress (`{embeddings, chunks, bytes, queue, waiting}`: the sentences read so far, the audio of
     // the one being read, the sentences still being turned into embeddings and how many of those there are).
     let voiceprintOn = false, enrolled = null, speaker = null, enrolling = null;
-    // The question the last reply waits on (`ask` of a segment the child heard): {ask, response, index}.
-    let pending = null;
+    // The question the last reply waits on (`ask` of a segment the child heard): {ask, response, index, heardAt}.
+    // `heardAt`: when the child will have heard it (estimated). `playhead`: when the child's playback will end.
+    // `lastTurn`: the client's latest turn, which a reply the server starts itself carries, so the client plays it.
+    let pending = null, lastTurn, playhead = 0;
+    // A timed round (skills/round.mjs): {skill, limit, endAt, remindAt, reminded, ended, asked, right, response, index}.
+    let round = null, roundTimer = null;
+    // This conversation's checked answers per skill ({asked, right}), told to the bear so it can sum up a round.
+    const tallies = new Map();
     const touch = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => connection?.close(true, 1000, 'idle'), idleMs); };
     const send = value => { if (!closed) connection?.sendJSON(value); };
 
@@ -249,8 +265,93 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       catch (error) { console.error('teacher alert error', error?.message); }
     }
 
-    /** A reply to what the child said (`text`), or to the photo they took (`image`). */
-    async function respond(text, turn, { image } = {}) {
+    /**
+     * Says `speech` as segment `index` of reply `response`: the audio frames, moving the playhead on. Returns whether
+     * there was audio, or null when the reply went stale meanwhile.
+     */
+    async function speak(speech, response, index, signal, stale) {
+      let audio = false;
+      if (tts && speech) {
+        try {
+          let odd = null; // a sample split across two chunks: frames always carry whole 16-bit samples
+          for await (const chunk of tts.synthesize(speech, { signal })) {
+            if (stale()) return null;
+            let pcm = odd ? Buffer.concat([odd, chunk]) : chunk;
+            odd = pcm.length % 2 ? pcm.subarray(pcm.length - 1) : null;
+            if (odd) pcm = pcm.subarray(0, pcm.length - 1);
+            if (!pcm.length) continue;
+            const header = Buffer.alloc(4);
+            header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(index & 0xffff, 2);
+            connection.sendBinary(Buffer.concat([header, pcm]));
+            playhead = Math.max(playhead, Date.now()) + (pcm.length / 2 / tts.sampleRate) * 1000;
+            audio = true;
+          }
+        } catch (error) {
+          if (stale()) return null;
+          console.error('teacher tts error', error?.message);
+        }
+      }
+      if (!audio) playhead = Math.max(playhead, Date.now()) + readingMs(speech);
+      return audio;
+    }
+
+    /**
+     * A short reply the server says itself, without the model (the round's reminder): it must come on time, and
+     * the question the child is answering stays open.
+     */
+    async function announce(speech) {
+      cancelResponse();
+      const response = generation, abort = new AbortController(), signal = abort.signal;
+      controller = abort;
+      const stale = () => closed || signal.aborted || response !== generation;
+      send({ type: 'response.start', response, turn: lastTurn });
+      playhead = Date.now();
+      send({ type: 'segment', response, index: 0, speech, board: [], await: true });
+      try {
+        const audio = await speak(speech, response, 0, signal, stale);
+        if (audio === null) return;
+        send({ type: 'segment.audio.done', response, index: 0, audio });
+        send({ type: 'response.done', response });
+        if (latest?.entry) latest.entry.content += `\n（系统替你提醒了孩子：${speech}）`;
+      } finally { if (response === generation) controller = null; }
+    }
+
+    /** The round's clock: once the reminder is due, once the time is up. */
+    function scheduleRound() {
+      clearTimeout(roundTimer);
+      if (!round || round.ended) return;
+      roundTimer = setTimeout(roundTick, Math.max(0, (round.reminded ? round.endAt : round.remindAt) - Date.now()));
+    }
+    /** Neither cuts the child or the bear off: both wait while the child talks or the bear is still answering or speaking. */
+    function roundTick() {
+      if (closed || !round || round.ended) return;
+      const now = Date.now(), busy = Boolean(utterance?.stream) || Boolean(controller) || now < playhead;
+      if (busy) { roundTimer = setTimeout(roundTick, 300); return; }
+      if (now >= round.endAt - 500) {
+        trace(`  限时 ${round.limit} 秒到了`);
+        respond(null, lastTurn, { roundOver: true });
+        return;
+      }
+      round.reminded = true;
+      const left = Math.round((round.endAt - now) / roundScale / 5000) * 5;
+      if (left >= 5) { trace(`  提醒：还剩 ${left} 秒`); announce(reminderSpeech(left)); }
+      scheduleRound();
+    }
+    /** The first question of a timed round has been heard (at `heardAt`): the clock starts. */
+    function startRound(ask, heardAt, response, index) {
+      // `roundScale` (tests only) shortens a round's clock: a round is at least 30 s.
+      const endAt = heardAt + ask.limit * 1000 * roundScale;
+      round = { skill: ask.skill, limit: ask.limit, endAt, remindAt: endAt - reminderLeft(ask.limit) * 1000 * roundScale, reminded: false,
+        ended: false, asked: 0, right: 0, unanswered: false, response, index };
+      trace(`  限时开始：${ask.limit} 秒`);
+      scheduleRound();
+    }
+
+    /**
+     * A reply to what the child said (`text`), or to the photo they took (`image`), or to the end of a timed round
+     * (`roundOver`). `startedAt`: when the child started saying it (the first audio), for the timing.
+     */
+    async function respond(text, turn, { image, roundOver = false, startedAt = Date.now() } = {}) {
       inputTimes = inputTimes.filter(time => Date.now() - time < 60_000);
       if (inputTimes.length >= 20) return send({ type: 'error', code: 'rate_limited', turn });
       inputTimes.push(Date.now());
@@ -264,15 +365,26 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       for (const id of records.keys()) if (records.size > 4) records.delete(id);
       latest = record;
       let index = 0;
+      playhead = Date.now(); // the client drops what it was playing
       // The answer to the question the bear asked, checked by its skill before the model hears it.
-      const asked = pending?.ask; pending = null;
+      const waited = pending; pending = null;
+      const asked = roundOver ? null : waited?.ask;
       let verdict = '', refresh = [];
       if (image) text = '（孩子拍了照片）';
       else {
-        const risk = riskInChild(text); if (risk) alertParent(risk, text);
-        const result = asked ? checkAnswer(asked, text) : null;
+        if (roundOver) text = '（限时到了）';
+        else { const risk = riskInChild(text); if (risk) alertParent(risk, text); }
+        let result = asked ? checkAnswer(asked, text) : null;
         if (result?.answered) {
-          verdict = verdictText(result);
+          if (waited.heardAt != null) result = { ...result, ms: Math.max(0, startedAt - waited.heardAt - timingAllowanceMs) };
+          const tally = tallies.get(result.skill) ?? { asked: 0, right: 0 };
+          tally.asked += 1; if (result.correct) tally.right += 1;
+          tallies.set(result.skill, tally);
+          // An answer started after the time was up still goes into the mistake book, but not into the round's count.
+          if (round && !round.ended && round.skill === result.skill && startedAt <= round.endAt + timingAllowanceMs) {
+            round.asked += 1; if (result.correct) round.right += 1;
+          }
+          verdict = verdictText(result, tally);
           trace(`  核对：${verdict}`);
           try {
             if (api?.recordPractice?.(ctx.familyId, learner.child.id, result)) {
@@ -281,13 +393,20 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
             }
           } catch (error) { console.error('teacher practice error', error?.message); }
         }
+        if (round && !round.ended) {
+          if (roundOver || Date.now() >= round.endAt) {
+            round.unanswered = Boolean(waited?.ask) && !result?.answered;
+            round.ended = true; clearTimeout(roundTimer);
+            verdict += roundOverText(round);
+          } else if (result?.answered && round.skill === result.skill) verdict += roundLeftText(round, Date.now());
+        }
       }
       try {
         if (image && (modelReady || mock)) {
           text = await photoMessage(image, signal);
           if (stale()) return;
         }
-        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image), verdict }) : mock ? mockSegments(text) : null;
+        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image) || roundOver, verdict }) : mock ? mockSegments(text) : null;
         if (!source) return send({ type: 'error', code: 'teacher_model_not_configured' });
         for await (const item of source) {
           if (stale()) return;
@@ -306,30 +425,16 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (!segment) continue;
           // New practice marks show with the first thing the bear says about the answer.
           if (refresh.length) { segment.board.unshift(...refresh); refresh = []; }
-          if (segment.ask) pending = { ask: segment.ask, response, index };
+          if (segment.ask) pending = { ask: segment.ask, response, index, heardAt: null };
           send({ type: 'segment', response, index, ...segment });
           record.spoken.push(segment.speech);
           record.lines.push(segmentLine(segment));
           record.boards.push(structuredClone(board.elements));
-          let audio = false;
-          if (tts && segment.speech) {
-            try {
-              let odd = null; // a sample split across two chunks: frames always carry whole 16-bit samples
-              for await (const chunk of tts.synthesize(segment.speech, { signal })) {
-                if (stale()) return;
-                let pcm = odd ? Buffer.concat([odd, chunk]) : chunk;
-                odd = pcm.length % 2 ? pcm.subarray(pcm.length - 1) : null;
-                if (odd) pcm = pcm.subarray(0, pcm.length - 1);
-                if (!pcm.length) continue;
-                const header = Buffer.alloc(4);
-                header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(index & 0xffff, 2);
-                connection.sendBinary(Buffer.concat([header, pcm]));
-                audio = true;
-              }
-            } catch (error) {
-              if (stale()) return;
-              console.error('teacher tts error', error?.message);
-            }
+          const audio = await speak(segment.speech, response, index, signal, stale);
+          if (audio === null) return;
+          if (pending?.response === response && pending.index === index) {
+            pending.heardAt = playhead;
+            if (pending.ask.limit && !(round && !round.ended)) startRound(pending.ask, playhead, response, index);
           }
           send({ type: 'segment.audio.done', response, index, audio });
           index += 1;
@@ -419,6 +524,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
             cutBack(records.get(event.response), event.played);
             // The question was never heard: what the child says next is not its answer.
             if (pending?.response === event.response && event.played <= pending.index) pending = null;
+            // Nor did the round's clock start: its first question was cut off.
+            if (round && !round.ended && round.response === event.response && event.played <= round.index) { round = null; clearTimeout(roundTimer); }
           }
           return send({ type: 'response.cancelled' });
         case 'voiceprint.enroll.start':
@@ -433,7 +540,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           return dropUtterance();
         case 'input.audio.end': {
           if (enrolling) return enrollSentence();
-          const current = utterance, turn = turnOf(event); utterance = null;
+          const current = utterance, turn = turnOf(event); utterance = null; lastTurn = turn;
           if (current?.started) trace(`录音 ${(current.bytes / 32_000).toFixed(1)} 秒，开口后 ${((Date.now() - current.started) / 1000).toFixed(1)} 秒才收到“说完了”`);
           if (current) current.ended = true;
           if (!current || current.unsupported || current.rejected) return send({ type: 'input.transcript.empty', turn });
@@ -451,19 +558,19 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (!text) return send({ type: 'input.transcript.empty', turn });
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
-          return respond(text, turn);
+          return respond(text, turn, { startedAt: current.started });
         }
         case 'input.text': {
           const text = typeof event.text === 'string' ? event.text.trim().slice(0, maxText) : '';
           if (!text) return send({ type: 'error', code: 'empty_input' });
           dropUtterance(); // typing replaces a sentence that was still being heard
-          const turn = turnOf(event);
+          const turn = turnOf(event); lastTurn = turn;
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
           return respond(text, turn);
         }
         case 'input.image': {
-          const turn = turnOf(event);
+          const turn = turnOf(event); lastTurn = turn;
           if (!canPhoto || !isPhoto(event.image)) return send({ type: 'error', code: 'invalid_image', turn });
           dropUtterance();
           trace(`孩子拍了照片：${Math.round(event.image.length * 0.75 / 1024)} KB`);
@@ -471,7 +578,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         }
         default: return undefined;
       }
-    }, () => { closed = true; enrolling = null; clearTimeout(idleTimer); cancelResponse(); dropUtterance(); remember(); }, { protocol: selected });
+    }, () => { closed = true; enrolling = null; clearTimeout(idleTimer); clearTimeout(roundTimer); cancelResponse(); dropUtterance(); remember(); }, { protocol: selected });
     if (!connection) return;
     touch();
     connection.sendJSON({ type: 'hello', protocol: PROTOCOL });
