@@ -1084,9 +1084,26 @@ struct ChildDraft: Identifiable {
 
 /// The voice teacher's notes about a child, as the server returns them.
 struct TeacherMemory: Decodable, Sendable {
+    /// One conversation with the voice teacher, as the teacher summed it up in its own words (never the child's own
+    /// words: audio and transcripts are not stored). The server keeps the latest 10.
+    struct Conversation: Decodable, Sendable, Identifiable {
+        var id: UUID
+        /// The day it ended, in the family's time zone (`yyyy-MM-dd`).
+        var date: String
+        var endedAt: String
+        var turns: Int
+        var summary: String
+        /// What the teacher and the child left for next time; empty when nothing was.
+        var next: String
+    }
     var card: String
     var sessions: Int
     var updatedAt: String?
+    /// Nil from a server older than the three-part memory, which keeps no summaries.
+    var conversations: [Conversation]?
+    init(card: String, sessions: Int, updatedAt: String?, conversations: [Conversation]? = nil) {
+        self.card = card; self.sessions = sessions; self.updatedAt = updatedAt; self.conversations = conversations
+    }
 }
 
 /// Voiceprint for the voice teacher (`GET /v1/children/:id/voiceprint`): `available` is false when the server has no

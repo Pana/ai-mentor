@@ -542,6 +542,10 @@ private struct Cache: Codable {
         let _: OK = try await call("POST", "v1/teacher-alerts/\(id.uuidString.lowercased())/read")
         alerts.removeAll { $0.id == id }
     }
+    /// Deletes one conversation summary; the voice teacher no longer sees it either.
+    func deleteTeacherConversation(_ child: UUID, _ conversation: UUID) async throws {
+        let _: OK = try await call("DELETE", "v1/children/\(child.uuidString.lowercased())/teacher-memory/conversations/\(conversation.uuidString.lowercased())")
+    }
     func clearTeacherMemory(_ child: UUID) async throws { let _: OK = try await call("DELETE", "v1/children/\(child.uuidString.lowercased())/teacher-memory") }
     /// Voiceprint (只听孩子的声音): whether it is on for this child and whether the child has enrolled on the tablet.
     func voiceprint(_ child: UUID) async throws -> VoiceprintState { try await call("GET", "v1/children/\(child.uuidString.lowercased())/voiceprint") }

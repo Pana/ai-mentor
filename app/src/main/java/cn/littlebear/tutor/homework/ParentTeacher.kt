@@ -7,7 +7,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,12 +30,24 @@ import kotlinx.serialization.Serializable
 @Serializable data class PracticePoint(val point: String, val subject: String = "", val skill: String = "", val attempts: Int = 0,
     val wrong: Int = 0, val weak: Boolean = false, val lastAt: String = "", val lastWrong: String? = null)
 
-/** The voice teacher's notes about a child. */
-@Serializable data class TeacherMemory(val card: String = "", val sessions: Int = 0, val updatedAt: String? = null)
+/**
+ * The voice teacher's notes about a child. `conversations` is null from a server older than the three-part memory,
+ * which keeps no summaries.
+ */
+@Serializable data class TeacherMemory(val card: String = "", val sessions: Int = 0, val updatedAt: String? = null,
+    val conversations: List<TeacherConversation>? = null)
+
+/**
+ * One conversation with the voice teacher, as the teacher summed it up in its own words (never the child's own words:
+ * audio and transcripts are not stored). `date` is the day it ended in the family's time zone; `next` is what was left
+ * for next time, empty when nothing was. The server keeps the latest 10.
+ */
+@Serializable data class TeacherConversation(val id: String, val date: String = "", val endedAt: String = "", val turns: Int = 0,
+    val summary: String = "", val next: String = "")
 
 /**
  * 小熊老师 for parents: what the child got wrong with the voice teacher (the mistake book), the times table they
- * know, and the teacher's own notes. Opened from the 作业 page for the selected child.
+ * know, what recent conversations were about, and the teacher's own notes. Opened from the 作业 page for the selected child.
  */
 @Composable fun ParentTeacherReport(child: RemoteChild, onBack: () -> Unit) {
     val store = LocalStore.current
@@ -42,6 +56,7 @@ import kotlinx.serialization.Serializable
     var memory by remember { mutableStateOf<TeacherMemory?>(null) }
     var failed by remember { mutableStateOf(false) }
     var showMastered by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf<TeacherConversation?>(null) }
     LaunchedEffect(child.id) {
         val loaded = runCatching { store.practice(child.id) }.getOrNull()
         report = loaded; failed = loaded == null
@@ -84,12 +99,45 @@ import kotlinx.serialization.Serializable
                 }
             }
         }
+        memory?.conversations?.let { conversations ->
+            FormSection("最近的对话", "每次聊完，小熊老师用自己的话记一句聊了什么、下次接着做什么，只留最近 10 次。录音和孩子的原话不会保存。") {
+                if (conversations.isEmpty()) Text("还没有对话记录。${child.name}和小熊老师聊完一次，这里会记下聊了什么。", color = Palette.ink2)
+                conversations.forEach { c ->
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(conversationTime(c, state.timeZone), Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Palette.ink2)
+                            Text("删除", fontSize = 14.sp, color = Palette.redPen, modifier = Modifier.clickable { deleting = c }.padding(start = 12.dp, top = 4.dp, bottom = 4.dp))
+                        }
+                        Text(c.summary, fontSize = 15.sp, color = Palette.ink)
+                        if (c.next.isNotBlank()) Text("下次：${c.next}", fontSize = 13.sp, color = Palette.pine)
+                    }
+                }
+            }
+        }
         FormSection("小熊老师的记忆", "每次语音对话结束后，小熊老师记下学了什么、哪里卡住，下次接着教。录音和对话原文不会保存。") {
             val card = memory?.card.orEmpty()
             Text(if (card.isNotBlank()) card else if (memory == null) "正在读取…" else "还没有记录。",
                 color = if (card.isNotBlank()) Palette.ink else Palette.ink2, fontSize = 15.sp)
         }
     }
+    deleting?.let { c ->
+        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("删除这次对话的记录？") },
+            text = { Text("小熊老师以后也不会再看到这条记录。") },
+            confirmButton = { TextButton({
+                deleting = null
+                store.launch {
+                    deleteTeacherConversation(child.id, c.id)
+                    memory = memory?.let { m -> m.copy(conversations = m.conversations?.filterNot { it.id == c.id }) }
+                }
+            }) { Text("删除", color = Palette.redPen) } },
+            dismissButton = { TextButton({ deleting = null }) { Text("取消") } })
+    }
+}
+
+/** 12月8日 19:40 · 聊了 14 句 */
+private fun conversationTime(c: TeacherConversation, zone: String): String {
+    val day = runCatching { DateTimeFormatter.ofPattern("M月d日 HH:mm").withZone(ZoneId.of(zone)).format(Instant.parse(c.endedAt)) }.getOrDefault(c.date)
+    return if (c.turns > 0) "$day · 聊了 ${c.turns} 句" else day
 }
 
 /** 乘法口诀表 for a phone: the 45 cells in the usual staircase, coloured by what the child knows; no products. */

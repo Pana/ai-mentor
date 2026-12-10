@@ -527,6 +527,10 @@ class HomeworkStore(
     suspend fun practice(child: String): PracticeReport = api().get("v1/children/${child.lowercase()}/practice")
     /** What the voice teacher remembers about a child: a short card of notes written after each conversation. */
     suspend fun teacherMemory(child: String): TeacherMemory = api().get("v1/children/${child.lowercase()}/teacher-memory")
+    /** Deletes one conversation summary; the voice teacher no longer sees it either. */
+    suspend fun deleteTeacherConversation(child: String, conversation: String) {
+        api().send("DELETE", "v1/children/${child.lowercase()}/teacher-memory/conversations/${conversation.lowercase()}", Ok.serializer())
+    }
     /** A parent saw the voice teacher's alert: it leaves every parent's list. */
     suspend fun dismissAlert(id: String) {
         api().call<Empty, Ok>("POST", "v1/teacher-alerts/${id.lowercase()}/read", Empty())

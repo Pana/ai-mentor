@@ -21,7 +21,7 @@ struct PracticeReport: Decodable, Sendable {
 }
 
 /// 小熊老师 for parents: what the child got wrong with the voice teacher (the mistake book), the times table they
-/// know, and the teacher's own notes. Opened from the 作业 page for the selected child.
+/// know, what recent conversations were about, and the teacher's own notes. Opened from the 作业 page for the selected child.
 struct ParentTeacherReport: View {
     @EnvironmentObject private var store: HomeworkStore
     @Environment(\.dismiss) private var dismiss
@@ -46,6 +46,7 @@ struct ParentTeacherReport: View {
                 } else {
                     Section { Text(failed ? "没有读到练习记录，下拉再试一次。" : "正在读取…").foregroundStyle(Color.ink2) }
                 }
+                if let conversations = memory?.conversations { conversationsSection(conversations) }
                 memorySection
             }
             .feltList()
@@ -100,6 +101,43 @@ struct ParentTeacherReport: View {
         }
     }
 
+    /// 最近的对话: what each conversation was about, in the teacher's words. Swipe to delete one.
+    private func conversationsSection(_ conversations: [TeacherMemory.Conversation]) -> some View {
+        Section {
+            if conversations.isEmpty {
+                Text("还没有对话记录。\(child.name)和小熊老师聊完一次，这里会记下聊了什么。").foregroundStyle(Color.ink2)
+            }
+            ForEach(conversations) { conversation in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(when(conversation)).font(.subheadline.weight(.semibold)).foregroundStyle(Color.ink2)
+                    Text(conversation.summary).font(.callout).foregroundStyle(Color.ink).textSelection(.enabled)
+                    if !conversation.next.isEmpty {
+                        Label("下次：\(conversation.next)", systemImage: "arrow.turn.down.right")
+                            .font(.footnote).foregroundStyle(Color.pine)
+                    }
+                }
+                .padding(.vertical, 2)
+                .swipeActions {
+                    Button("删除", role: .destructive) {
+                        Task { await perform(store) {
+                            try await store.deleteTeacherConversation(child.id, conversation.id)
+                            memory?.conversations?.removeAll { $0.id == conversation.id }
+                        } }
+                    }
+                }
+            }
+        } header: { Text("最近的对话") } footer: {
+            Text("每次聊完，小熊老师用自己的话记一句聊了什么、下次接着做什么，只留最近 10 次。录音和孩子的原话不会保存。左滑可以删除。")
+        }
+    }
+
+    /// 12月8日 19:40 · 聊了 14 句
+    private func when(_ conversation: TeacherMemory.Conversation) -> String {
+        var parts = [day(conversation.endedAt, format: "M月d日 HH:mm") ?? conversation.date]
+        if conversation.turns > 0 { parts.append("聊了 \(conversation.turns) 句") }
+        return parts.joined(separator: " · ")
+    }
+
     private var memorySection: some View {
         Section {
             if let notes = memory?.card, !notes.isEmpty {
@@ -127,14 +165,14 @@ struct ParentTeacherReport: View {
         return parts.joined(separator: " · ")
     }
 
-    private func day(_ iso: String) -> String? {
+    private func day(_ iso: String, format pattern: String = "M月d日") -> String? {
         let parser = ISO8601DateFormatter()
         parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         guard let date = parser.date(from: iso) else { return nil }
         let format = DateFormatter()
         format.locale = Locale(identifier: "zh_CN")
         format.timeZone = store.timeZone
-        format.dateFormat = "M月d日"
+        format.dateFormat = pattern
         return format.string(from: date)
     }
 
