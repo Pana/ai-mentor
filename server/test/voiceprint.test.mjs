@@ -75,6 +75,7 @@ const fakeVoiceprint = { dim: 3, threshold: 0.5, ...voiceprintCipher(key), delay
 const voice = (who, seconds) => new Uint8Array(Math.round(32_000 * seconds)).fill(who);
 
 async function setup(t, { voiceprint = fakeVoiceprint } = {}) {
+  const timings = [];
   const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-voiceprint-'));
   const api = createApi({ dataDir, bootstrapToken, voiceprint });
   const asrLog = { streams: 0, aborted: 0, written: 0 };
@@ -87,7 +88,8 @@ async function setup(t, { voiceprint = fakeVoiceprint } = {}) {
   const fetchImpl = async (url, init) => (JSON.parse(init.body).stream ? new Response('data: [DONE]\n\n')
     : Response.json({ choices: [{ message: { content: '' } }] }));
   const server = createGateway({ token: tutorToken, api, voice: {},
-    teacher: { asr, model: { apiUrl: 'https://model.test/v1/chat/completions', apiKey: 'k', model: 'm' }, voiceprint } }, { fetchImpl });
+    teacher: { asr, model: { apiUrl: 'https://model.test/v1/chat/completions', apiKey: 'k', model: 'm' }, voiceprint,
+      timing: record => timings.push(record) } }, { fetchImpl });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `127.0.0.1:${server.address().port}`;
@@ -120,7 +122,7 @@ async function setup(t, { voiceprint = fakeVoiceprint } = {}) {
     const settle = () => new Promise(resolve => setTimeout(resolve, 40));
     return { ws, events, until, send, settle };
   }
-  return { connect, call, parent, childId, asrLog, api };
+  return { connect, call, parent, childId, asrLog, api, timings };
 }
 
 test('voiceprint: the parent turns it on, the child enrolls by reading three sentences', async t => {
@@ -162,7 +164,7 @@ test('voiceprint: the parent turns it on, the child enrolls by reading three sen
 });
 
 test('voiceprint: another voice is dropped like noise, the child is heard, short words pass', async t => {
-  const { connect, call, parent, childId, asrLog } = await setup(t);
+  const { connect, call, parent, childId, asrLog, timings } = await setup(t);
   await call('PUT', `/v1/children/${childId}/voiceprint`, parent, { enabled: true });
   const enroll = await connect();
   enroll.send({ type: 'session.start', childId });
@@ -211,6 +213,11 @@ test('voiceprint: another voice is dropped like noise, the child is heard, short
   send({ type: 'input.audio.end', turn: 3 });
   await until(e => e.type === 'input.transcript.empty' && e.turn === 3);
   assert.equal(events.filter(e => e.type === 'input.rejected').length, 2, 'no rejection message once the sentence has ended');
+  // The timing log says the sentence waited for the voice check and was not the child's.
+  const dropped = timings.find(record => record.result === 'other_voice');
+  assert.ok(Number.isFinite(dropped?.voiceprint), 'the wait for the voice check is timed');
+  assert.equal(dropped.asr, undefined, 'it never went to recognition');
+  assert.equal(timings.find(record => record.asr !== undefined)?.kind, 'voice', "the child's sentence is timed through recognition");
 
   // Too short to tell (对、嗯): let through unchecked.
   ws.send(voice(2, 0.5));

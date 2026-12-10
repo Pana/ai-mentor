@@ -10,7 +10,7 @@ import { createGateway } from '../src/gateway.mjs';
 import { createApi } from '../src/api.mjs';
 import { Board, describeLearner, normalizeElement, normalizeSegment, segmentLine } from '../src/board.mjs';
 import { isPhoto, lookRequestBody } from '../src/look.mjs';
-import { segmentsFromStream } from '../src/teacher.mjs';
+import { segmentsFromStream, timingLine } from '../src/teacher.mjs';
 import { createVolcTts } from '../src/volc-tts.mjs';
 import { createVolcAsr } from '../src/volc-asr.mjs';
 
@@ -71,6 +71,14 @@ test('segments: one JSON line per segment across SSE chunks, with fallbacks', as
     { speech: '你好呀！', board: [] }, { speech: '我们开始吧。', board: [] }]);
 });
 
+test('timing: one readable log line per turn', () => {
+  assert.equal(timingLine({ kind: 'voice', speech: 3200, endpoint: 'asr', asr: 310, model: 2400, tts: 520, first: 3310, total: 12_345,
+    segments: 4, retries: 1, ttsErrors: 0, prompt: 12_340, history: 6, result: 'done' }),
+  '[teacher timing] 语音 | 说话 3.20s（识别服务判定说完） | 识别 0.31s | 模型首段 2.40s | 合成首段 0.52s | 开口 3.31s | 全部 12.3s | 4段 | 核对重试 1 | 提示 12.3k字 历史 6条 | done');
+  assert.equal(timingLine({ kind: 'voice', speech: 900, endpoint: 'mic', asr: 200, total: 200, segments: 0, retries: 0, ttsErrors: 0, result: 'heard_nothing' }),
+    '[teacher timing] 语音 | 说话 0.90s（麦克风判定说完） | 识别 0.20s | 全部 0.20s | 0段 | heard_nothing');
+});
+
 test('Volc TTS streams base64 PCM lines until the finish code', async () => {
   let request;
   const pcm = Buffer.from([1, 2, 3, 4]);
@@ -124,11 +132,11 @@ test('Volc ASR stream queues audio until open, reports interim text and resolves
   assert.equal(frames.length, 4, 'full request, two audio packets, last packet');
 });
 
-async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withModel = true, vision } = {}) {
+async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withModel = true, vision, timings = [] } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-teacher-'));
   const api = createApi({ dataDir, bootstrapToken });
   const server = createGateway({ token: tutorToken, api, voice: { mock },
-    teacher: { asr, tts, model: withModel ? model : {}, ...(vision ? { vision } : {}) } }, { fetchImpl });
+    teacher: { asr, tts, model: withModel ? model : {}, ...(vision ? { vision } : {}), timing: record => timings.push(record) } }, { fetchImpl });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `127.0.0.1:${server.address().port}`;
@@ -176,7 +184,8 @@ test('teacher session: learner context reaches the model, segments arrive with b
   };
   // Chunks that split a 16-bit sample: 3 + 1 bytes must arrive as two whole samples.
   const tts = { sampleRate: 24000, async *synthesize(text) { yield Buffer.from([text.length, 0, 1]); yield Buffer.from([0]); } };
-  const { connect, childId } = await setup(t, { fetchImpl, tts });
+  const timings = [];
+  const { connect, childId } = await setup(t, { fetchImpl, tts, timings });
   const { send, until, events } = await connect();
   assert.equal((await until(e => e.type === 'hello')).protocol, 'littlebear.teacher.v1');
   send({ type: 'session.start', childId: childId.toUpperCase() });
@@ -194,6 +203,18 @@ test('teacher session: learner context reaches the model, segments arrive with b
   assert.match(modelRequest.messages[1].content, /林林，2年级/);
   assert.match(modelRequest.messages[1].content, /口算本第 12 页（还没做）/);
   assert.match(modelRequest.messages.at(-1).content, /孩子说：三十八加二十七怎么算/);
+  // One timing record per turn, numbers only: never what the child said.
+  assert.equal(timings.length, 1);
+  const [timing] = timings;
+  assert.equal(timing.kind, 'text');
+  assert.equal(timing.result, 'done');
+  assert.equal(timing.segments, 2);
+  assert.equal(timing.retries, 0);
+  assert.equal(timing.history, 0);
+  assert.ok(timing.prompt > 100);
+  for (const key of ['model', 'tts', 'first', 'total']) assert.ok(Number.isFinite(timing[key]) && timing[key] >= 0, key);
+  assert.ok(timing.first <= timing.total);
+  assert.doesNotMatch(JSON.stringify(timing), /三十八/);
 
   const kinds = events.slice(events.findIndex(e => e.type === 'response.start')).map(e => e.type ?? 'binary');
   assert.deepEqual(kinds, ['response.start', 'segment', 'binary', 'binary', 'segment.audio.done', 'segment', 'binary', 'binary', 'segment.audio.done', 'response.done']);
@@ -230,7 +251,8 @@ test('teacher session: speech goes through streaming ASR, and a barge-in cancels
   const asr = { stream({ onText }) {
     return { write(pcm) { received.push(pcm.length); onText(received.length === 1 ? '八加' : '八加七'); }, end: async () => ({ text: '八加七' }), abort() { aborted++; } };
   } };
-  const { connect, childId } = await setup(t, { fetchImpl, asr });
+  const timings = [];
+  const { connect, childId } = await setup(t, { fetchImpl, asr, timings });
   const { ws, send, until, events } = await connect();
   send({ type: 'session.start', childId });
   const ready = await until(e => e.type === 'session.ready');
@@ -255,6 +277,14 @@ test('teacher session: speech goes through streaming ASR, and a barge-in cancels
   assert.equal(events.filter(e => e.type === 'segment').length, 1, 'nothing after the barge-in');
   assert.ok(!events.some(e => e.type === 'response.done'));
   assert.deepEqual(received, [3200, 3200]);
+  assert.equal(timings.length, 1);
+  assert.equal(timings[0].kind, 'voice');
+  assert.equal(timings[0].result, 'cancelled');
+  assert.equal(timings[0].speech, 200, '6400 bytes of 16 kHz PCM16');
+  assert.equal(timings[0].endpoint, 'mic');
+  assert.equal(timings[0].segments, 1);
+  assert.equal(timings[0].tts, undefined, 'no TTS configured');
+  assert.ok(Number.isFinite(timings[0].asr) && Number.isFinite(timings[0].first));
 
   // Typing while a sentence is being heard drops that sentence instead of leaving its recognition open.
   ws.send(new Uint8Array(3200));
