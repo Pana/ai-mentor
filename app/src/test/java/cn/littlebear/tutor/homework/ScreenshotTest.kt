@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.geometry.Offset
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -57,7 +58,7 @@ class ScreenshotTest {
         return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
     }
 
-    private fun seed(role: String, pickChild: Boolean = true): HomeworkStore {
+    private fun seed(role: String, pickChild: Boolean = true, transport: HttpTransport = noNetwork): HomeworkStore {
         val dir = Files.createTempDirectory("shots-$role").toFile()
         val files = File(dir, "files").apply { mkdirs() }
         fun file(id: String, data: ByteArray) = File(files, id).writeBytes(data)
@@ -119,7 +120,7 @@ class ScreenshotTest {
         File(dir, "cache.json").writeText(wireJson.encodeToString(Cache.serializer(), cache))
         context.getSharedPreferences("phase1.child", Context.MODE_PRIVATE).edit().apply { if (pickChild) putString("current", ming.id) else remove("current") }.commit()
         val session = DeviceSession("https://hw.example.cn", "dev", role, "fam", "t".repeat(64))
-        return HomeworkStore(dir, MemorySessionStorage(session), transport = noNetwork, debug = false)
+        return HomeworkStore(dir, MemorySessionStorage(session), transport = transport, debug = false)
     }
 
     // ---------- capture ----------
@@ -169,6 +170,30 @@ class ScreenshotTest {
         show(seed("parent"))
         tap("英语课文表演"); shot("phone-parent-8-video-detail")
         tap("开始批改"); shot("phone-parent-9-video-grade")
+    }
+
+    /** 小熊老师 for parents: the mistake book, then 最近的对话 (conversation summaries) and the teacher's notes. */
+    @Test @Config(qualifiers = "w411dp-h891dp-port-xhdpi")
+    fun phoneParentTeacher() {
+        val practice = """{"weak":[{"point":"3×7","subject":"MATH","skill":"times_table","attempts":4,"wrong":2,"weak":true,"lastAt":"2026-12-08T11:38:00.000Z","lastWrong":"24"}],
+            "practised":12,"points":[],"marks":{"times_table":{"3x7":"weak","2x2":"ok","2x3":"ok"}}}"""
+        val memory = """{"card":"小明 8岁，喜欢恐龙","sessions":3,"updatedAt":"2026-12-08T11:40:00.000Z","conversations":[
+            {"id":"6f1c2a52-1d0b-4b7e-9a51-0f3a8d2e7c11","date":"2026-12-08","endedAt":"2026-12-08T11:40:00.000Z","turns":14,
+             "summary":"讲了 38+27 的竖式进位，个位会了，十位加进上来的 1 还容易忘，孩子很投入","next":"接着讲十位进位"},
+            {"id":"0b9e4c1d-2f3a-4d5e-8a6b-7c8d9e0f1a2b","date":"2026-12-07","endedAt":"2026-12-07T10:05:00.000Z","turns":4,
+             "summary":"背了三的乘法口诀，三七二十一说成了二十四","next":""}]}"""
+        val store = seed("parent", transport = { request ->
+            val path = request.url.encodedPath
+            when {
+                path.endsWith("/practice") -> 200 to practice.toByteArray()
+                path.endsWith("/teacher-memory") -> 200 to memory.toByteArray()
+                else -> throw java.io.IOException("offline in screenshots")
+            }
+        })
+        ShadowLog.stream = null
+        compose.setContent { CompositionLocalProvider(LocalStore provides store) { ParentTeacherReport(ming) {} } }
+        compose.onNodeWithText("最近的对话").performScrollTo()
+        shot("phone-parent-10-teacher")
     }
 
     @Test @Config(qualifiers = "w411dp-h891dp-port-xhdpi")

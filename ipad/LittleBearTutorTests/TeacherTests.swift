@@ -113,4 +113,23 @@ final class TeacherTests: XCTestCase {
         for _ in 0..<20 where !started { started = vad.process(level: -42, ms: 20, strict: false) == .start }
         XCTAssertTrue(started)
     }
+    /// The parent page reads conversation summaries from `GET /v1/children/:id/teacher-memory` (server/src/api.mjs `memoryReply`).
+    func testTeacherMemoryDecodesConversationSummaries() throws {
+        let reply = Data(#"""
+        {"card":"林林 8岁","sessions":3,"updatedAt":"2026-12-08T11:40:00.000Z","profile":{"nickname":"林林","age":8},"locked":[],"points":[],
+         "conversations":[{"id":"6f1c2a52-1d0b-4b7e-9a51-0f3a8d2e7c11","date":"2026-12-08","startedAt":"2026-12-08T11:25:00.000Z",
+           "endedAt":"2026-12-08T11:40:00.000Z","turns":14,"summary":"讲了 38+27 的进位，个位会了，十位还要练","next":"接着讲十位进位"},
+          {"id":"0b9e4c1d-2f3a-4d5e-8a6b-7c8d9e0f1a2b","date":"2026-12-07","startedAt":"2026-12-07T10:00:00.000Z",
+           "endedAt":"2026-12-07T10:05:00.000Z","turns":4,"summary":"背了三的乘法口诀","next":""}]}
+        """#.utf8)
+        let memory = try JSONDecoder().decode(TeacherMemory.self, from: reply)
+        XCTAssertEqual(memory.conversations?.count, 2)
+        XCTAssertEqual(memory.conversations?.first?.turns, 14)
+        XCTAssertEqual(memory.conversations?.first?.next, "接着讲十位进位")
+        XCTAssertEqual(memory.conversations?.last?.next, "")
+
+        // A server from before the three-part memory has no summaries: the page leaves the section out.
+        let old = try JSONDecoder().decode(TeacherMemory.self, from: Data(#"{"card":"","sessions":0,"updatedAt":null}"#.utf8))
+        XCTAssertNil(old.conversations)
+    }
 }
