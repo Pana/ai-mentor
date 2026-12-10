@@ -34,11 +34,47 @@ export function checkAnswer(ask, text) {
   return result ? { ...result, skill: skill.id, subject: skill.subject } : null;
 }
 
-/** What the bear is told about the check, before it answers. It must not give the right answer away. */
-export function verdictText(result) {
+/** Practice may be told its answer after this many misses in a row (2026-12-08); homework never is. */
+export const REVEAL_AFTER = 3;
+
+/**
+ * Counts the child's misses in a row in one skill's practice for one conversation (`misses`: skill → count) and returns
+ * this answer's count: 0 when right. A miss on a hint question (二六 on the way to 二七) counts too: the child is stuck
+ * either way. Reaching REVEAL_AFTER starts the count again.
+ */
+export function tally(misses, result) {
+  if (!result?.answered) return 0;
+  const key = result.skill ?? result.point;
+  if (result.correct) { misses.delete(key); return 0; }
+  const count = (misses.get(key) ?? 0) + 1;
+  if (count >= REVEAL_AFTER) misses.delete(key); else misses.set(key, count);
+  return count;
+}
+
+/**
+ * The numbers the bear may say once it is to tell the answer: the answer, and what a skill explains it with
+ * (the times table: the lines before it, “五七三十五，再加一个七”).
+ */
+export function toldNumbers(result) {
+  const skill = skillById(result?.skill);
+  return [result.expected, ...(skill?.explains?.(result) ?? [])].map(String);
+}
+
+/**
+ * What the bear is told about the check, before it answers: right, or wrong without the right answer being said, or,
+ * after REVEAL_AFTER misses in a row (`misses`), wrong and to be told. No brackets inside: the guard (answers.mjs)
+ * cuts the verdict out of the history by its brackets.
+ */
+export function verdictText(result, misses = 1) {
   if (!result.answered) return '';
-  if (result.correct) return `（系统核对，不是孩子说的：${result.question}，孩子答 ${result.given}，答对了。）`;
-  return `（系统核对，不是孩子说的：${result.question}，孩子${result.given ? `答 ${result.given}` : '说不会'}，不对，正确得数是 ${result.expected}。不要说出得数，给提示让孩子再答一次。）`;
+  const head = `（系统核对，不是孩子说的：${result.question}，孩子`;
+  if (result.correct) return `${head}答 ${result.given}，答对了。）`;
+  const wrong = `${head}${result.given ? `答 ${result.given}` : '说不会'}，不对，正确得数是 ${result.expected}。`;
+  if (misses >= REVEAL_AFTER) {
+    const how = skillById(result.skill)?.explanation?.(result) ?? '从前一句加上去';
+    return `${wrong}这是练习，孩子已经连着答错 ${misses} 次：这次告诉孩子正确得数，讲清楚怎么来的：${how}。再接着问别的，过两三句再问这一句，还带 ask。）`;
+  }
+  return `${wrong}这是第 ${misses} 次答错，不要说出得数，给提示让孩子再答一次。）`;
 }
 
 /**

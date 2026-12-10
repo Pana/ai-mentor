@@ -32,9 +32,19 @@ const operators = [
   [/等于|得|＝|=/g, '=']
 ];
 
-/** Rewrites numerals as digits and spoken operators as symbols: 三十五减十八等于十七 → 35-18=17. */
+// A times-table line (乘法口诀): 三七二十一, 一七得七. Read as one numeral it would be 21 with the factors lost.
+const rhyme = /(?<![零〇一二两三四五六七八九十百千万])([一二三四五六七八九])([一二三四五六七八九])(得)?([一二三四五六七八九十]+)(?![零〇一二两三四五六七八九十百千万])/gu;
+
+/**
+ * Rewrites numerals as digits and spoken operators as symbols: 三十五减十八等于十七 → 35-18=17. A correct times-table
+ * line becomes its product: 三七二十一 → 3×7=21 (a wrong one is left as a plain number, as before).
+ */
 export function normalizeArithmetic(text) {
-  let out = text.replace(new RegExp(numeral, 'gu'), match => {
+  let out = text.replace(rhyme, (match, a, b, _de, product) => {
+    const x = digits[a], y = digits[b];
+    return x <= y && x * y === chineseNumber(product) ? `${x}×${y}=${x * y}` : match;
+  });
+  out = out.replace(new RegExp(numeral, 'gu'), match => {
     const value = chineseNumber(match);
     return value === null ? match : String(value);
   });
@@ -42,8 +52,8 @@ export function normalizeArithmetic(text) {
   return out.replace(/\s+/g, '');
 }
 
-function evaluate(expression) {
-  // Left to right with × and ÷ first; integers only. Returns null for anything that is not exact.
+/** An expression of whole numbers ("38+27", "3+4×2") worked out, × and ÷ first (a division may leave a fraction); null if it is not one. */
+export function evaluate(expression) {
   const tokens = expression.match(/\d+|[+\-×÷]/g);
   if (!tokens || tokens.join('') !== expression) return null;
   const values = [Number(tokens[0])], ops = [];
@@ -74,7 +84,8 @@ export function findClaims(text) {
   for (const sentence of text.split(/(?<=[。！？!?；;\n])/u)) {
     if (hedges.test(sentence)) continue;
     const plain = normalizeArithmetic(sentence);
-    const pattern = /(\d+(?:[+\-×÷]\d+)+)=(\d+)(?:余(\d+))?/g;
+    // Not “等于四个二十” (4 twenties): a count of a number is not a result.
+    const pattern = /(\d+(?:[+\-×÷]\d+)+)=(\d+)(?![个组]\d)(?:余(\d+))?/g;
     let match;
     while ((match = pattern.exec(plain))) {
       const [claim, expression, statedText, remainderText] = match;
