@@ -6,7 +6,7 @@ import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mj
 import { answerGuard } from './answers.mjs';
 import { checkAnswer, REVEAL_AFTER, skillById, skillsPrompt, tally, toldNumbers, verdictText } from './skills/index.mjs';
 import { wrongClaims } from './verify.mjs';
-import { writeCard } from './memory.mjs';
+import { writeMemory } from './memory.mjs';
 import { average, CHECK_AFTER_SECONDS, consistency, cosine, ENROLL_MAX_SECONDS, ENROLL_MIN_SECONDS, ENROLL_SAMPLES,
   ENROLL_SENTENCES, MIN_CHECK_SECONDS, PCM_BYTES_PER_SECOND } from './voiceprint.mjs';
 
@@ -49,8 +49,8 @@ const maxHistory = 16;
  * When the child may be at risk (the model's `alert`, or the child's own words) the parent is alerted.
  * A segment may ask a question a skill can check (`ask`, skills/index.mjs): the child's next answer is checked by the
  * program, recorded in the mistake book, and the verdict is told to the model with the child's words.
- * When the connection closes, the teacher's notes about the child are rewritten from what was said (memory.mjs);
- * the conversation itself is never stored.
+ * When the connection closes, the teacher's memory of the child (profile, knowledge points, a summary of this
+ * conversation) is updated from what was said (memory.mjs); the conversation itself is never stored.
  *
  * Voiceprint (声纹, voiceprint.mjs), when the server has the speaker model: `session.ready.voiceprint` is
  * `{enabled, enrolled}` (null without the model). `enabled` is the parent's switch. Enabled but not enrolled: the client
@@ -212,17 +212,19 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       });
     }
 
-    // What was said this session, as the child heard it; kept in memory only, for the note written when it ends.
+    // What was said this session, as the child heard it; kept in memory only, for the memory written when it ends.
     const turns = [];
-    /** After the conversation: rewrite the teacher's notes about this child. The conversation itself is not stored. */
+    let startedAt = null;
+    /** After the conversation: update the teacher's memory of this child (memory.mjs). The conversation itself is not stored. */
     async function remember() {
       if (!learner || !modelReady || !api?.saveTeacherMemory || turns.length < 2) return;
       const heard = turns.map(({ child, record }) => ({ child,
         teacher: (record.played === null ? record.spoken : record.spoken.slice(0, record.played)).join('') }));
       try {
-        const card = await writeCard({ model, fetchImpl, learner, turns: heard });
-        if (card && card !== learner.memory) api.saveTeacherMemory(ctx.familyId, learner.child.id, card);
-        trace(card ? `记下了：\n${card}` : '这次没有要记的');
+        const update = await writeMemory({ model, fetchImpl, learner, turns: heard });
+        const worth = update && (update.profile || update.points.length || update.session);
+        if (worth) api.saveTeacherMemory(ctx.familyId, learner.child.id, update, { startedAt, turns: heard.length });
+        trace(worth ? `记下了：${JSON.stringify(update)}` : '这次没有要记的');
       } catch (error) { console.error('teacher memory error', error?.message); }
     }
 
@@ -408,6 +410,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         if (learner) return send({ type: 'error', code: 'session_already_started' });
         learner = typeof event.childId === 'string' ? api.learnerContext(ctx.familyId, event.childId.toLowerCase()) : null;
         if (!learner) return send({ type: 'error', code: 'child_not_found' });
+        startedAt = new Date().toISOString();
         canPhoto = Array.isArray(event.capabilities) && event.capabilities.includes('photo');
         refreshVoiceprint();
         trace(`会话开始：${learner.child.name}${canPhoto ? '（能拍照）' : ''}${speaker ? '（只听孩子的声音）' : voiceprintOn ? '（要先录声纹）' : ''}`);
