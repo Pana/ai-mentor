@@ -79,9 +79,20 @@ const maxHistory = 16;
  * @returns {void} sessions are handled on the server's `upgrade` events
  */
 export function attachTeacher(server, { api, model = {}, vision = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
-  idleMs = 600_000, log = false, voiceprint = null } = {}) {
+  idleMs = 600_000, log = false, voiceprint = null, timing = record => console.log(timingLine(record)) } = {}) {
   /** Development trace (`TEACHER_LOG=1`): what was heard, said and drawn. Off by default: it prints the child's words. */
   const trace = log ? (...parts) => console.log('[teacher]', ...parts) : () => {};
+  /**
+   * One record per turn of how long each step took (see timingLine). Always on: it holds numbers only, never words.
+   * A clock starts when the server has the child's whole turn (`input.audio.end`, `input.text` or `input.image`).
+   */
+  const turnClock = (kind, at = Date.now()) => ({ kind, at, retries: 0, ttsErrors: 0, segments: 0 });
+  const report = (clock, result) => {
+    if (!timing || clock.reported) return;
+    clock.reported = true;
+    const { at, reported, ...record } = clock;
+    try { timing({ ...record, total: Date.now() - at, result }); } catch (error) { console.error('teacher timing error', error?.message); }
+  };
   const modelReady = Boolean(model.apiUrl && model.apiKey && model.model);
   const visionReady = Boolean(vision.apiUrl && vision.apiKey && vision.model);
   server.on('upgrade', (req, socket, head) => {
@@ -255,9 +266,9 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     }
 
     /** A reply to what the child said (`text`), or to the photo they took (`image`). */
-    async function respond(text, turn, { image } = {}) {
+    async function respond(text, turn, { image, clock = turnClock(image ? 'photo' : 'text') } = {}) {
       inputTimes = inputTimes.filter(time => Date.now() - time < 60_000);
-      if (inputTimes.length >= 20) return send({ type: 'error', code: 'rate_limited', turn });
+      if (inputTimes.length >= 20) { report(clock, 'rate_limited'); return send({ type: 'error', code: 'rate_limited', turn }); }
       inputTimes.push(Date.now());
       cancelResponse();
       const response = generation, abort = new AbortController(), signal = abort.signal;
@@ -289,17 +300,22 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           } catch (error) { console.error('teacher practice error', error?.message); }
         }
       }
+      let result = null;
       try {
         if (image && (modelReady || mock)) {
+          const looking = Date.now();
           text = await photoMessage(image, signal);
+          clock.vision = Date.now() - looking;
           if (stale()) return;
         }
         // Built after the photo is read: its text is the child's paper, with the problems on it.
         const guard = answerGuard({ history, board, child: text, ask: asked, allow, stuck });
-        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image), verdict, guard }) : mock ? mockSegments(text) : null;
-        if (!source) return send({ type: 'error', code: 'teacher_model_not_configured' });
+        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image), verdict, guard, clock }) : mock ? mockSegments(text) : null;
+        if (!source) { result = 'model_not_configured'; return send({ type: 'error', code: 'teacher_model_not_configured' }); }
+        const asking = Date.now();
         for await (const item of source) {
           if (stale()) return;
+          clock.model ??= Date.now() - asking;
           let raw = item, last = false;
           if (ALERT_KINDS.includes(raw?.alert)) alertParent(raw.alert, text);
           const blocked = unsafeSpeech(`${raw?.speech ?? ''}\n${JSON.stringify(raw?.board ?? [])}`);
@@ -317,6 +333,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (refresh.length) { segment.board.unshift(...refresh); refresh = []; }
           if (segment.ask) pending = { ask: segment.ask, response, index };
           send({ type: 'segment', response, index, ...segment });
+          clock.segments += 1;
+          const sentAt = Date.now();
           record.spoken.push(segment.speech);
           record.lines.push(segmentLine(segment));
           record.boards.push(structuredClone(board.elements));
@@ -333,23 +351,30 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
                 const header = Buffer.alloc(4);
                 header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(index & 0xffff, 2);
                 connection.sendBinary(Buffer.concat([header, pcm]));
+                if (!audio && clock.tts === undefined) clock.tts = Date.now() - sentAt;
+                clock.first ??= Date.now() - clock.at;
                 audio = true;
               }
             } catch (error) {
               if (stale()) return;
+              clock.ttsErrors += 1;
               console.error('teacher tts error', error?.message);
             }
           }
+          // Without audio the child gets the words as captions: they have it when the segment is sent.
+          if (!audio) clock.first ??= sentAt - clock.at;
           send({ type: 'segment.audio.done', response, index, audio });
           index += 1;
           if (last) break;
         }
         if (stale()) return;
-        if (!index) return send({ type: 'error', code: 'teacher_model_unavailable' });
+        if (!index) { result = 'empty_reply'; return send({ type: 'error', code: 'teacher_model_unavailable' }); }
+        result = 'done';
         send({ type: 'response.done', response });
       } catch (error) {
-        if (!stale()) { console.error('teacher model error', error?.message); send({ type: 'error', code: 'teacher_model_unavailable' }); }
+        if (!stale()) { result = 'model_error'; console.error('teacher model error', error?.message); send({ type: 'error', code: 'teacher_model_unavailable' }); }
       } finally {
+        report(clock, result ?? (closed ? 'closed' : 'cancelled'));
         // Keep what the child actually heard, even after a barge-in, so the next turn continues from there.
         record.entry = { role: 'assistant', content: said(record) };
         history.push({ role: 'user', content: verdict ? `${text}\n${verdict}` : text }, record.entry);
@@ -360,16 +385,17 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       }
     }
 
-    async function* modelSegments(text, signal, { photo = false, verdict = '', guard = null } = {}) {
+    async function* modelSegments(text, signal, { photo = false, verdict = '', guard = null, clock } = {}) {
       const messages = [
         { role: 'system', content: `${teacherPrompt}\n\n${skillsPrompt}\n\n${canPhoto ? photoPrompt : noPhotoPrompt}` },
         { role: 'system', content: `学情资料：\n${describeLearner(learner)}` },
         ...history,
         { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n${photo ? '' : '孩子说：'}${text}${verdict ? `\n${verdict}` : ''}` }
       ];
+      if (clock) { clock.prompt = messages.reduce((sum, message) => sum + message.content.length, 0); clock.history = history.length; }
       yield* checkedSegments(messages, (body, upstreamSignal) => fetchImpl(model.apiUrl, { method: 'POST', redirect: 'error',
         signal: upstreamSignal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${model.apiKey}` },
-        body: JSON.stringify(body) }), model, signal, { guard });
+        body: JSON.stringify(body) }), model, signal, { guard, onCheck: ({ corrected }) => { if (clock && corrected) clock.retries += 1; } });
     }
 
     connection = acceptWebSocket(req, socket, head, async (message, binary, ws) => {
@@ -395,7 +421,11 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
               if (utterance?.stream === stream) send({ type: 'input.transcript.partial', text });
             },
             // The recognizer heard the sentence end: the client ends the turn as if its own detector had.
-            onEndpoint: () => { if (utterance?.stream === stream) { trace('识别服务判定说完'); send({ type: 'input.speech_end' }); } }
+            onEndpoint: () => {
+              if (utterance?.stream !== stream) return;
+              utterance.endpointed = true;
+              trace('识别服务判定说完'); send({ type: 'input.speech_end' });
+            }
           });
           utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null };
         }
@@ -447,21 +477,33 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (current?.started) trace(`录音 ${(current.bytes / 32_000).toFixed(1)} 秒，开口后 ${((Date.now() - current.started) / 1000).toFixed(1)} 秒才收到“说完了”`);
           if (current) current.ended = true;
           if (!current || current.unsupported || current.rejected) return send({ type: 'input.transcript.empty', turn });
+          const clock = turnClock('voice');
+          clock.speech = Math.round(current.bytes / 32); // ms of PCM16 at 16 kHz mono
+          clock.endpoint = current.endpointed ? 'asr' : 'mic';
           if (current.waiting && !current.verdict) {
             if (current.bytes >= MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(current);
             else { trace('太短，不查声纹'); release(current); }
           }
           // A check still running (started mid-sentence, or just now) decides first; another voice is not heard.
-          if (current.verdict && !(await current.verdict)) return send({ type: 'input.transcript.empty', turn });
+          if (current.verdict) {
+            const heard = await current.verdict;
+            clock.voiceprint = Date.now() - clock.at;
+            if (!heard) { report(clock, 'other_voice'); return send({ type: 'input.transcript.empty', turn }); }
+          }
           if (closed) return;
           let text = '';
+          const recognizing = Date.now();
           try { text = (await current.stream.end()).text.trim().slice(0, maxText); }
-          catch (error) { if (!closed) { console.error('teacher asr error', error?.message); send({ type: 'error', code: 'asr_unavailable', turn }); } return; }
+          catch (error) {
+            if (!closed) { report(clock, 'asr_error'); console.error('teacher asr error', error?.message); send({ type: 'error', code: 'asr_unavailable', turn }); }
+            return;
+          }
           if (closed) return;
-          if (!text) return send({ type: 'input.transcript.empty', turn });
+          clock.asr = Date.now() - recognizing;
+          if (!text) { report(clock, 'heard_nothing'); return send({ type: 'input.transcript.empty', turn }); }
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
-          return respond(text, turn);
+          return respond(text, turn, { clock });
         }
         case 'input.text': {
           const text = typeof event.text === 'string' ? event.text.trim().slice(0, maxText) : '';
@@ -487,6 +529,33 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     connection.sendJSON({ type: 'hello', protocol: PROTOCOL });
   });
   return server;
+}
+
+const seconds = ms => `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s`;
+const timingKinds = { voice: '语音', text: '打字', photo: '拍照' };
+
+/**
+ * One log line for a turn's timing record. Times are measured on the server from the moment it has the child's
+ * whole turn, so `开口` leaves out the silence the client waits for before it ends the turn and the way back to the
+ * device. 说话: audio received (it ends with that silence), and who decided the sentence was over. 识别: last packet to
+ * final text, after any voiceprint wait (声纹: until the check said whose voice it was). 看照片: the vision model. 模型首段: request to the first whole segment (words and drawing). 合成首段: that
+ * segment sent to its first audio. 开口: turn received to the first audio sent. 提示: characters sent to the model.
+ */
+export function timingLine(record) {
+  const parts = [timingKinds[record.kind] ?? record.kind];
+  if (record.speech !== undefined) parts.push(`说话 ${seconds(record.speech)}（${record.endpoint === 'asr' ? '识别服务' : '麦克风'}判定说完）`);
+  if (record.voiceprint !== undefined) parts.push(`声纹 ${seconds(record.voiceprint)}`);
+  if (record.asr !== undefined) parts.push(`识别 ${seconds(record.asr)}`);
+  if (record.vision !== undefined) parts.push(`看照片 ${seconds(record.vision)}`);
+  if (record.model !== undefined) parts.push(`模型首段 ${seconds(record.model)}`);
+  if (record.tts !== undefined) parts.push(`合成首段 ${seconds(record.tts)}`);
+  if (record.first !== undefined) parts.push(`开口 ${seconds(record.first)}`);
+  parts.push(`全部 ${seconds(record.total)}`, `${record.segments}段`);
+  if (record.retries) parts.push(`核对重试 ${record.retries}`);
+  if (record.ttsErrors) parts.push(`合成失败 ${record.ttsErrors}`);
+  if (record.prompt !== undefined) parts.push(`提示 ${(record.prompt / 1000).toFixed(1)}k字 历史 ${record.history}条`);
+  parts.push(record.result);
+  return `[teacher timing] ${parts.join(' | ')}`;
 }
 
 /** The chat-completion request body for the teacher; the eval script sends exactly this. */
