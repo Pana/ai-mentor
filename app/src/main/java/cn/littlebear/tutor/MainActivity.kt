@@ -255,7 +255,7 @@ enum class Page { ENTRY, HOME, TASKS, PRACTICE, KNOWLEDGE, STUDY, PARENT }
         Text("一点一点，学会更多", color = Muted, fontSize = 12.sp)
         Spacer(Modifier.height(22.dp))
         Text("🌱  ${child.name}", fontSize = 23.sp, fontWeight = FontWeight.Bold)
-        Text("石家庄 · ${child.grade} 年级", color = Muted, fontSize = 13.sp)
+        Text("${child.grade} 年级", color = Muted, fontSize = 13.sp)
         Spacer(Modifier.height(18.dp))
         NavItem("学习首页", Icons.Default.Home, page == Page.HOME) { onPage(Page.HOME) }
         NavItem("我的作业", Icons.AutoMirrored.Filled.List, page == Page.TASKS) { onPage(Page.TASKS) }
@@ -403,7 +403,7 @@ enum class Page { ENTRY, HOME, TASKS, PRACTICE, KNOWLEDGE, STUDY, PARENT }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("${child.name}的学习安排", fontWeight = FontWeight.Bold, fontSize = 24.sp)
-                        Text("石家庄 · ${child.grade} 年级 · ${child.textbook}", color = Muted)
+                        Text("${child.grade} 年级 · ${child.textbook}", color = Muted)
                     }
                     Button(onClick = onAddTask) { Text("＋ 添加作业") }
                 }
