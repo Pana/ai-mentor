@@ -27,6 +27,7 @@ test('quoted, questioned or open sums are not claims', () => {
   assert.deepEqual(findClaims('八加七等于多少呢？'), []);
   assert.deepEqual(findClaims('38 + 27 = ?'), []);
   assert.deepEqual(findClaims('现在是三点三十分。'), []);
+  assert.deepEqual(findClaims('二十乘四等于四个二十。'), [], 'four twenties is not a result');
 });
 
 test('wrong claims are found in speech and in board text', () => {

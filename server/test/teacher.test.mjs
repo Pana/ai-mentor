@@ -277,7 +277,8 @@ test('teacher session: an interrupted reply keeps only what was heard and puts t
   const { send, until, events } = await connect();
   send({ type: 'session.start', childId });
   await until(e => e.type === 'session.ready');
-  send({ type: 'input.text', text: '三十八加二十七', turn: 1 });
+  // The child says the ones column, so the bear may write it (answers.mjs holds back digits the child has not said).
+  send({ type: 'input.text', text: '三十八加二十七，个位我算出来是十五', turn: 1 });
   const done = await until(e => e.type === 'response.done'); // generated in full, long before it would be spoken
   // The child speaks up while the second segment is playing.
   send({ type: 'response.cancel', response: done.response, played: 2 });
