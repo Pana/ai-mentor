@@ -3,7 +3,8 @@ import { acceptWebSocket } from './websocket.mjs';
 import { Board, describeLearner, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
 import { isPhoto, lookAt } from './look.mjs';
 import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
-import { checkAnswer, skillById, skillsPrompt, verdictText } from './skills/index.mjs';
+import { answerGuard } from './answers.mjs';
+import { checkAnswer, REVEAL_AFTER, skillById, skillsPrompt, tally, toldNumbers, verdictText } from './skills/index.mjs';
 import { wrongClaims } from './verify.mjs';
 import { writeCard } from './memory.mjs';
 import { average, CHECK_AFTER_SECONDS, consistency, cosine, ENROLL_MAX_SECONDS, ENROLL_MIN_SECONDS, ENROLL_SAMPLES,
@@ -107,6 +108,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     let voiceprintOn = false, enrolled = null, speaker = null, enrolling = null;
     // The question the last reply waits on (`ask` of a segment the child heard): {ask, response, index}.
     let pending = null;
+    // Misses in a row in each skill's practice (skills/index.mjs `tally`): the answer is told after REVEAL_AFTER.
+    const misses = new Map();
     const touch = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => connection?.close(true, 1000, 'idle'), idleMs); };
     const send = value => { if (!closed) connection?.sendJSON(value); };
 
@@ -266,13 +269,15 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       let index = 0;
       // The answer to the question the bear asked, checked by its skill before the model hears it.
       const asked = pending?.ask; pending = null;
-      let verdict = '', refresh = [];
+      let verdict = '', refresh = [], allow = [], stuck = false;
       if (image) text = '（孩子拍了照片）';
       else {
         const risk = riskInChild(text); if (risk) alertParent(risk, text);
         const result = asked ? checkAnswer(asked, text) : null;
         if (result?.answered) {
-          verdict = verdictText(result);
+          const count = tally(misses, result);
+          verdict = verdictText(result, count);
+          if (count >= REVEAL_AFTER) allow = toldNumbers(result); else stuck = !result.correct;
           trace(`  核对：${verdict}`);
           try {
             if (api?.recordPractice?.(ctx.familyId, learner.child.id, result)) {
@@ -287,7 +292,9 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           text = await photoMessage(image, signal);
           if (stale()) return;
         }
-        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image), verdict }) : mock ? mockSegments(text) : null;
+        // Built after the photo is read: its text is the child's paper, with the problems on it.
+        const guard = answerGuard({ history, board, child: text, ask: asked, allow, stuck });
+        const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image), verdict, guard }) : mock ? mockSegments(text) : null;
         if (!source) return send({ type: 'error', code: 'teacher_model_not_configured' });
         for await (const item of source) {
           if (stale()) return;
@@ -351,7 +358,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       }
     }
 
-    async function* modelSegments(text, signal, { photo = false, verdict = '' } = {}) {
+    async function* modelSegments(text, signal, { photo = false, verdict = '', guard = null } = {}) {
       const messages = [
         { role: 'system', content: `${teacherPrompt}\n\n${skillsPrompt}\n\n${canPhoto ? photoPrompt : noPhotoPrompt}` },
         { role: 'system', content: `学情资料：\n${describeLearner(learner)}` },
@@ -360,7 +367,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       ];
       yield* checkedSegments(messages, (body, upstreamSignal) => fetchImpl(model.apiUrl, { method: 'POST', redirect: 'error',
         signal: upstreamSignal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${model.apiKey}` },
-        body: JSON.stringify(body) }), model, signal);
+        body: JSON.stringify(body) }), model, signal, { guard });
     }
 
     connection = acceptWebSocket(req, socket, head, async (message, binary, ws) => {
@@ -486,30 +493,36 @@ export function teacherRequestBody(model, messages) {
     ...(['disabled', 'enabled'].includes(model.thinking) ? { thinking: { type: model.thinking } } : {}) };
 }
 
-const correctionLimit = 1;
+// Retries after a wrong sum, and after a given-away answer: the model often reaches for the answer again on the first
+// retry when the child is stuck, and the fallback question helps less than a real hint.
+const correctionLimit = 1, leakLimit = 2;
 const checkFallback = { speech: '这一步小熊想再算一遍，我们一起慢慢算，好吗？', board: [], await: true };
+const leakFallback = { speech: '没关系，我们一小步一小步来。这一步你先试试，说说你是怎么想的？', board: [], await: true };
 
 /**
- * Model segments with their spoken and written arithmetic checked (see verify.mjs). A segment with a wrong result
- * is never sent: the reply stops there and the model is asked once to go on from what was already said, told the
- * right result. If it is wrong again the reply ends with a question instead, so the child never hears a wrong sum.
+ * Model segments with their spoken and written arithmetic checked (see verify.mjs), and, with a `guard`
+ * (answers.mjs), with nothing given away that the child has not said yet. A segment with a wrong result or a given-away
+ * answer is never sent: the reply stops there and the model is asked to go on from what was already said, told the
+ * right result (once) or what not to say (up to twice). If it still fails the reply ends with a question, so the child
+ * never hears a wrong sum or an answer. The guard also holds back drawing that would show an answer (`guard.board`).
  * The reply also ends at the first segment that waits for the child (`await`), even if the model went on.
  * `post(body, signal)` sends the request; `onCheck` (optional) sees each correction, for logs and the eval.
  */
-export async function* checkedSegments(messages, post, model, signal, { onCheck } = {}) {
+export async function* checkedSegments(messages, post, model, signal, { onCheck, guard } = {}) {
   const said = [];
   let request = messages;
   for (let attempt = 0; ; attempt++) {
     const upstream = new AbortController();
     const stop = () => upstream.abort();
     signal?.addEventListener('abort', stop, { once: true });
-    let wrong = null;
+    let wrong = null, leaked = [];
     try {
       const response = await post(teacherRequestBody(model, request), upstream.signal);
       if (!response.ok) throw new Error(`model_http_${response.status}`);
-      for await (const raw of segmentsFromStream(response.body)) {
-        const claims = wrongClaims(raw);
-        if (claims.length) { wrong = claims; break; }
+      for await (const item of segmentsFromStream(response.body)) {
+        const raw = guard ? guard.board(item) : item;
+        const claims = wrongClaims(raw), given = guard ? guard.leaks(raw) : [];
+        if (claims.length || given.length) { wrong = claims; leaked = given; break; }
         said.push(raw);
         yield raw;
         // A question waits for the child: anything after it would answer the question for them.
@@ -521,14 +534,19 @@ export async function* checkedSegments(messages, post, model, signal, { onCheck 
       signal?.removeEventListener('abort', stop);
     }
     if (!wrong) return;
-    const correcting = attempt < correctionLimit;
-    onCheck?.({ wrong, corrected: correcting });
-    console.warn('teacher check', JSON.stringify(wrong.map(({ claim, expected }) => ({ claim, expected }))), correcting ? 'retry' : 'gave up');
-    if (!correcting) { yield checkFallback; return; }
-    const fix = wrong.map(({ claim, expected }) => `${claim} 算错了，正确结果是 ${expected}`).join('；');
+    // A wrong sum whose right result is the child's to find: the model is not told it either.
+    const secret = wrong.filter(({ expected }) => guard?.hidden(expected));
+    const correcting = attempt < (leaked.length || secret.length ? leakLimit : correctionLimit);
+    onCheck?.({ wrong, leaked, corrected: correcting });
+    console.warn('teacher check', JSON.stringify({ wrong: wrong.map(({ claim, expected }) => ({ claim, expected })), leaked }), correcting ? 'retry' : 'gave up');
+    if (!correcting) { yield leaked.length || secret.length ? leakFallback : checkFallback; return; }
+    const fix = [...wrong.map(({ claim, expected }) => (secret.some(w => w.claim === claim)
+        ? `${claim} 算错了，这个结果要留给孩子自己算，不要说出来` : `${claim} 算错了，正确结果是 ${expected}`)),
+      ...leaked.map(n => `${n} 孩子还没有自己说出来，你不能说出、写出或替孩子数到它`)].join('；');
+    const next = leaked.length || secret.length ? '换成更小的一步提示，结果留给孩子自己说。' : '';
     request = [...messages,
       ...(said.length ? [{ role: 'assistant', content: said.map(segment => JSON.stringify(segment)).join('\n') }] : []),
-      { role: 'user', content: `（系统核对，不是孩子说的）你接下来要说的内容里 ${fix}。请从已经说过的地方接着讲，不要重复已经说过的话，不要提到核对或算错，格式不变。` }];
+      { role: 'user', content: `（系统核对，不是孩子说的）你接下来要说的内容里 ${fix}。${next}请从已经说过的地方接着讲，不要重复已经说过的话，不要提到核对、算错或不能说，格式不变。` }];
   }
 }
 
