@@ -5,6 +5,7 @@ import { createPoems } from './poems.mjs';
 import { createVolcAsr } from './volc-asr.mjs';
 import { createVolcTts } from './volc-tts.mjs';
 import { createVoiceprint, DEFAULT_THRESHOLD, parseKey } from './voiceprint.mjs';
+import { createRecordings } from './recordings.mjs';
 import { join } from 'node:path';
 
 const model = { apiUrl: process.env.MODEL_API_URL, apiKey: process.env.MODEL_API_KEY, model: process.env.MODEL_NAME,
@@ -14,7 +15,11 @@ const model = { apiUrl: process.env.MODEL_API_URL, apiKey: process.env.MODEL_API
 const voiceprint = await createVoiceprint({ modelPath: process.env.SPEAKER_MODEL || join(process.env.DATA_DIR || './data', 'models', 'speaker-campplus.onnx'),
   key: parseKey(process.env.VOICEPRINT_KEY), threshold: Number(process.env.SPEAKER_THRESHOLD || DEFAULT_THRESHOLD),
   quiet: !process.env.SPEAKER_MODEL && !process.env.VOICEPRINT_KEY });
-const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model, voiceprint });
+// Saved conversation audio (保存对话录音) for testing: off unless TEACHER_RECORDINGS_DAYS is set, and then only for a
+// child whose parent turns it on. Kept that many days in DATA_DIR/recordings.
+const recordings = createRecordings({ dir: join(process.env.DATA_DIR || './data', 'recordings'), days: Number(process.env.TEACHER_RECORDINGS_DAYS || 0) });
+if (recordings.enabled) console.log(`Teacher recordings: allowed per child, kept ${recordings.days} days`);
+const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model, voiceprint, recordings });
 const asr = createVolcAsr({ apiKey: process.env.VOLC_ASR_API_KEY, resourceId: process.env.VOLC_ASR_RESOURCE_ID,
   url: process.env.VOLC_ASR_URL, streamUrl: process.env.VOLC_ASR_STREAM_URL });
 const tts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process.env.VOLC_ASR_API_KEY,
@@ -55,6 +60,10 @@ const sweepFiles = () => {
     const { files, bytes } = api.sweepFiles({ graceMs: fileGraceMs });
     if (files) console.log(`Removed ${files} unused uploads (${Math.round(bytes / 1024)} KB)`);
   } catch (error) { console.error('Unused upload cleanup failed:', error.message); }
+  try {
+    const { files, bytes } = recordings.sweep();
+    if (files) console.log(`Removed ${files} old teacher recording files (${Math.round(bytes / 1024)} KB)`);
+  } catch (error) { console.error('Teacher recording cleanup failed:', error.message); }
 };
 setTimeout(sweepFiles, 60_000).unref();
 setInterval(sweepFiles, 6 * 3600_000).unref();

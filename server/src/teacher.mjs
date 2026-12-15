@@ -139,7 +139,22 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       if (record.entry) record.entry.content = said(record);
       if (record === latest) board.elements = structuredClone(record.played ? record.boards[record.played - 1] : record.before);
     }
-    const dropUtterance = () => { if (utterance) { utterance.dropped = true; utterance.stream?.abort(); } utterance = null; };
+    /**
+     * Saved conversation audio (recordings.mjs): when a parent turned it on, each sentence is kept with what became of
+     * it (`result`: heard, heard_nothing, other_voice, cancelled, dropped, asr_error). Never in the way of the conversation.
+     */
+    let recorded = 0;
+    const keep = (current, result, extra = {}) => {
+      if (!current?.capture) return;
+      const { capture } = current; current.capture = null;
+      capture.finish({ result, endpoint: current.endpointed ? 'asr' : 'mic', replying: current.replying,
+        ...(current.score !== undefined ? { voiceprint: Number(current.score.toFixed(3)) } : {}),
+        ...(current.partial ? { partial: current.partial } : {}), ...extra });
+    };
+    const dropUtterance = (reason = 'dropped') => {
+      if (utterance) { keep(utterance, utterance.rejected ? 'other_voice' : reason); utterance.dropped = true; utterance.stream?.abort(); }
+      utterance = null;
+    };
 
     /**
      * The parent's voiceprint setting as it is now: read again before each sentence and each enrollment, so turning it
@@ -174,6 +189,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       current.verdict = (async () => {
         let score = 1;
         try { score = cosine(await voiceprint.embed(chunks), reference); } catch (error) { console.error('teacher voiceprint error', error?.message); }
+        current.score = score;
         const ok = score >= voiceprint.threshold;
         trace(`声纹 ${score.toFixed(2)}（${seconds.toFixed(1)} 秒）${ok ? '是孩子' : '不是孩子的声音，不听'}`);
         if (closed || current.dropped) return ok;
@@ -408,7 +424,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (enrolling.bytes < ENROLL_MAX_SECONDS * PCM_BYTES_PER_SECOND) { enrolling.chunks.push(Buffer.from(message)); enrolling.bytes += message.length; }
           return;
         }
-        if (utterance?.rejected) return; // another person's voice: ignored until the client ends or cancels the sentence
+        if (utterance?.rejected) { utterance.capture?.push(message); return; } // another person's voice: ignored until the client ends or cancels the sentence
         if (!asr) {
           if (!utterance) { utterance = { unsupported: true }; send({ type: 'error', code: 'asr_not_configured' }); }
           return;
@@ -418,7 +434,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           const stream = asr.stream({
             onText: text => {
               // Only audio of the child's voice reaches the recognizer (see `release`), so its words can be shown.
-              if (utterance?.stream === stream) send({ type: 'input.transcript.partial', text });
+              if (utterance?.stream === stream) { utterance.partial = text; send({ type: 'input.transcript.partial', text }); }
             },
             // The recognizer heard the sentence end: the client ends the turn as if its own detector had.
             onEndpoint: () => {
@@ -427,9 +443,11 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
               trace('识别服务判定说完'); send({ type: 'input.speech_end' });
             }
           });
-          utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null };
+          utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null, replying: controller !== null,
+            capture: api?.recordingFor?.(learner.child.id) ? api.recordings.start(learner.child.id, { session: sessionID, n: ++recorded }) : null };
         }
         utterance.bytes += message.length;
+        utterance.capture?.push(message);
         if (!utterance.waiting) return utterance.stream.write(message);
         utterance.waiting.push(Buffer.from(message));
         if (utterance.bytes >= CHECK_AFTER_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(utterance);
@@ -470,12 +488,13 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         case 'voiceprint.enroll.cancel': enrolling = null; return undefined;
         case 'input.audio.cancel':
           if (enrolling) { enrolling.chunks = []; enrolling.bytes = 0; return undefined; }
-          return dropUtterance();
+          return dropUtterance('cancelled');
         case 'input.audio.end': {
           if (enrolling) return enrollSentence();
           const current = utterance, turn = turnOf(event); utterance = null;
           if (current?.started) trace(`录音 ${(current.bytes / 32_000).toFixed(1)} 秒，开口后 ${((Date.now() - current.started) / 1000).toFixed(1)} 秒才收到“说完了”`);
           if (current) current.ended = true;
+          if (current?.rejected) keep(current, 'other_voice', { turn });
           if (!current || current.unsupported || current.rejected) return send({ type: 'input.transcript.empty', turn });
           const clock = turnClock('voice');
           clock.speech = Math.round(current.bytes / 32); // ms of PCM16 at 16 kHz mono
@@ -488,19 +507,21 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (current.verdict) {
             const heard = await current.verdict;
             clock.voiceprint = Date.now() - clock.at;
-            if (!heard) { report(clock, 'other_voice'); return send({ type: 'input.transcript.empty', turn }); }
+            if (!heard) { keep(current, 'other_voice', { turn }); report(clock, 'other_voice'); return send({ type: 'input.transcript.empty', turn }); }
           }
-          if (closed) return;
+          if (closed) return keep(current, 'dropped', { turn });
           let text = '';
           const recognizing = Date.now();
           try { text = (await current.stream.end()).text.trim().slice(0, maxText); }
           catch (error) {
+            keep(current, 'asr_error', { turn });
             if (!closed) { report(clock, 'asr_error'); console.error('teacher asr error', error?.message); send({ type: 'error', code: 'asr_unavailable', turn }); }
             return;
           }
-          if (closed) return;
+          if (closed) return keep(current, 'dropped', { turn, text });
           clock.asr = Date.now() - recognizing;
-          if (!text) { report(clock, 'heard_nothing'); return send({ type: 'input.transcript.empty', turn }); }
+          if (!text) { keep(current, 'heard_nothing', { turn }); report(clock, 'heard_nothing'); return send({ type: 'input.transcript.empty', turn }); }
+          keep(current, 'heard', { turn, text, asrMs: clock.asr });
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
           return respond(text, turn, { clock });

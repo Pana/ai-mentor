@@ -129,12 +129,13 @@ async function readBody(req, max) {
  * @param {() => number} [options.now] clock in milliseconds, for tests
  * @param {{seal: Function, open: Function} | null} [options.voiceprint] the voiceprint engine (voiceprint.mjs), or null
  *   when the server cannot do voiceprint; it encrypts the stored voiceprints
+ * @param {object | null} [options.recordings] saved conversation audio (recordings.mjs `createRecordings`), or null
  * @returns {{handle: Function, db: object, deviceFor: Function, learnerContext: Function, voiceprintFor: Function,
  *   saveVoiceprint: Function, saveTeacherMemory: Function, saveTeacherAlert: Function, recordPractice: Function,
- *   practiceByPoint: Function, sweepFiles: Function, close: Function}} `handle(req, res)` answers `/v1/*` requests
+ *   practiceByPoint: Function, sweepFiles: Function, recordingFor: Function, recordings: object | null, close: Function}} `handle(req, res)` answers `/v1/*` requests
  *   (resolves false for paths it does not own); the rest serve the voice teacher and maintenance
  */
-export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now, voiceprint = null }) {
+export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now, voiceprint = null, recordings = null }) {
   if (bootstrapToken && (bootstrapToken.length < 24 || /\s/.test(bootstrapToken))) throw new Error('PARENT_BOOTSTRAP_TOKEN must contain at least 24 non-space characters');
   mkdirSync(join(dataDir, 'files'), { recursive: true });
   const db = openDatabase(join(dataDir, 'littlebear.db'));
@@ -569,6 +570,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
     q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
     q('DELETE FROM voiceprints WHERE child_id = ?').run(child.id);
+    q('DELETE FROM teacher_recording_settings WHERE child_id = ?').run(child.id);
+    recordings?.remove(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
@@ -653,6 +656,27 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     const child = childIn(familyId, params.id);
     q('UPDATE voiceprints SET embedding = NULL, enrolled_at = NULL, updated_at = ? WHERE child_id = ?').run(iso(), child.id);
     return voiceprintState(child.id);
+  });
+
+  // Saved conversation audio (保存对话录音, recordings.mjs): for testing the teacher on the family's own children. The
+  // parent turns it on per child; `available` is false unless the server sets TEACHER_RECORDINGS_DAYS. Recordings are
+  // removed after `days` days; DELETE removes them all now (the setting stays as it is).
+  const recordingState = childId => {
+    const row = q('SELECT enabled FROM teacher_recording_settings WHERE child_id = ?').get(childId);
+    const kept = recordings?.enabled ? recordings.stats(childId) : { sentences: 0, bytes: 0, oldestDay: null };
+    return { available: Boolean(recordings?.enabled), enabled: !!row?.enabled, days: recordings?.days ?? 0, ...kept };
+  };
+  route('GET', '/v1/children/:id/recordings', PARENT, ({ familyId, params }) => recordingState(childIn(familyId, params.id).id));
+  route('PUT', '/v1/children/:id/recordings', PARENT, ({ familyId, params, body }) => {
+    const child = childIn(familyId, params.id), enabled = bool(body.enabled);
+    q(`INSERT INTO teacher_recording_settings (child_id, family_id, enabled, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (child_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`).run(child.id, familyId, enabled ? 1 : 0, iso());
+    return recordingState(child.id);
+  });
+  route('DELETE', '/v1/children/:id/recordings', PARENT, ({ familyId, params }) => {
+    const child = childIn(familyId, params.id);
+    recordings?.remove(child.id);
+    return recordingState(child.id);
   });
 
   // The mistake book: what the child practised with the voice teacher, weak points first.
@@ -1270,5 +1294,10 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       .run(voiceprint.seal(embedding, childId), iso(), iso(), childId, familyId).changes > 0;
   }
 
-  return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
+  /** Whether this child's conversation audio is saved now: the server allows it and a parent turned it on. */
+  function recordingFor(childId) {
+    return Boolean(recordings?.enabled && q('SELECT enabled FROM teacher_recording_settings WHERE child_id = ?').get(childId)?.enabled);
+  }
+
+  return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, recordingFor, recordings, close };
 }
