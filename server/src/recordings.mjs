@@ -17,6 +17,8 @@ export const MAX_SECONDS = 60;
 /** Per child; past it new sentences are not saved until old ones age out or are deleted. */
 export const MAX_BYTES_PER_CHILD = 1024 ** 3;
 const CHILD_ID = /^[0-9a-f-]{36}$/;
+/** How long recordings left from before the server turned the feature off are kept. */
+const DAYS_WHEN_OFF = 14;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /** A 44-byte WAV header for 16 kHz mono 16-bit PCM of `bytes` bytes. */
@@ -130,11 +132,13 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
     return sentences;
   }
 
-  /** Removes days older than `days` (a day's folder goes as a whole once every sentence in it is that old). */
+  /**
+   * Removes days older than `days` (a day's folder goes as a whole once every sentence in it is that old). Also runs
+   * with the feature off, so recordings kept before it was turned off do not stay forever.
+   */
   function sweep() {
     let removed = { files: 0, bytes: 0 };
-    if (!enabled) return removed;
-    const cutoff = dayOf(new Date(now() - keepDays * 86_400_000));
+    const cutoff = dayOf(new Date(now() - (keepDays || DAYS_WHEN_OFF) * 86_400_000));
     let children = [];
     try { children = readdirSync(dir).filter(name => CHILD_ID.test(name)); } catch { return removed; }
     for (const child of children) {

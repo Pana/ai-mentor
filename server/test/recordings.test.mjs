@@ -68,6 +68,13 @@ test('recordings: off without days; kept, counted, cut at the limit, swept by da
   assert.equal(swept.files, 4);
   assert.deepEqual(readdirSync(join(dir, child)), ['2026-12-10']);
 
+  // Turned off on the server later: what is left still ages out.
+  clock = new Date(2027, 0, 30).getTime();
+  assert.equal(createRecordings({ dir, days: 0, now: () => clock }).sweep().files, 2);
+  assert.deepEqual(readdirSync(join(dir, child)), []);
+  const again = recordings.start(child, { session: 's', n: 5 });
+  again.push(new Uint8Array(3200));
+  await again.finish({ result: 'heard' });
   assert.equal(recordings.remove(child), 1);
   assert.equal(existsSync(join(dir, child)), false);
   assert.deepEqual(recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
