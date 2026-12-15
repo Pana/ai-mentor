@@ -1,0 +1,155 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createApi } from '../src/api.mjs';
+import { createGateway } from '../src/gateway.mjs';
+import { wavHeader } from '../src/recordings.mjs';
+import { labSamples, readWav, speechBounds, vadSegments } from '../eval/audio-tools.mjs';
+import { replayOne, summarize } from '../eval/replay.mjs';
+import { checkedAudio, curve, curveReport, scoreTrials } from '../eval/voiceprint-curve.mjs';
+
+const bootstrapToken = 'bootstrap-token-for-tests-0123456789';
+const tutorToken = 'tutor-token-for-tests-0123456789abcdef';
+
+/** Speech stand-in: `[ms, loud]` pieces, a tone at about -15 dBFS for loud, near silence otherwise. `pitch` marks the speaker. */
+function audio(pieces, pitch = 8) {
+  const parts = pieces.map(([ms, loud]) => {
+    const pcm = Buffer.alloc(Math.round(ms * 32));
+    for (let i = 0; i < pcm.length / 2; i++) pcm.writeInt16LE(loud ? Math.round(8000 * Math.sin(i / pitch)) : (i % 7) - 3, i * 2);
+    return pcm;
+  });
+  return Buffer.concat(parts);
+}
+
+function lab(t, rows) {
+  const root = mkdtempSync(join(tmpdir(), 'littlebear-lab-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const index = [];
+  for (const row of rows) {
+    const file = join('prompted', row.speaker, `${row.prompt}.wav`);
+    mkdirSync(join(root, 'prompted', row.speaker), { recursive: true });
+    writeFileSync(join(root, file), Buffer.concat([wavHeader(row.pcm.length), row.pcm]));
+    index.push(JSON.stringify({ file, speaker: row.speaker, role: row.role ?? 'child', prompt: row.prompt, kind: row.kind, said: row.said ?? '', keywords: row.keywords ?? [] }));
+  }
+  writeFileSync(join(root, 'prompted', 'index.jsonl'), `${index.join('\n')}\n`);
+  return root;
+}
+
+test('audio tools: speech bounds and the sentences the client detector would send', t => {
+  const pcm = audio([[500, false], [1000, true], [400, false], [600, true], [1500, false], [800, true], [1200, false]]);
+  const bounds = speechBounds(pcm);
+  assert.equal(bounds.startMs, 480); // chunks are 40 ms: the first one with speech in it
+  assert.equal(bounds.endMs, 4800);
+  // A 0.4 s pause stays inside the sentence; 1.5 s ends it (the detector waits 0.8 s).
+  const segments = vadSegments(pcm);
+  assert.equal(segments.length, 2);
+  assert.ok(segments[0].from < 500 * 32 && segments[0].to > 2500 * 32 && segments[0].to < 4000 * 32);
+  assert.equal(vadSegments(audio([[1000, false], [100, true], [1000, false]])).length, 0, 'a click is too short to start a sentence');
+
+  const root = lab(t, [{ speaker: 'kid1', prompt: 'asr-01', kind: 'asr', pcm, said: '三十八加二十七' }]);
+  const [sample] = labSamples(root);
+  assert.deepEqual([sample.source, sample.kind, sample.speaker, sample.said], ['prompted', 'asr', 'kid1', '三十八加二十七']);
+  assert.equal(readWav(sample.path).length, pcm.length);
+  // The client keeps sending until 0.8 s of quiet has passed, so even a 0.4 s answer reaches the server as more than
+  // 0.8 s of audio and is checked (the server's "too short to check" rarely applies to a sentence the mic ended).
+  assert.ok(checkedAudio(audio([[300, false], [400, true], [1000, false]])).length > 1.2 * 32_000);
+  assert.equal(checkedAudio(audio([[300, false], [300, true]])), null, 'cut off at the end of the recording: too short');
+  assert.equal(checkedAudio(pcm).length, 1.5 * 32_000, 'the first 1.5 s is checked');
+});
+
+test('replay: a sentence is sent as a tablet would, scored, and timed from the real end of speech', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-replay-'));
+  const api = createApi({ dataDir, bootstrapToken });
+  // Recognition hears loud audio as one fixed sentence.
+  const asr = { stream({ onText }) {
+    let heard = false;
+    return { write(pcm) { if (!heard && Math.abs(new Int16Array(pcm.buffer, pcm.byteOffset, pcm.length >> 1).reduce((m, v) => Math.max(m, Math.abs(v)), 0)) > 1000) { heard = true; onText('三十八加二十七'); } },
+      end: async () => ({ text: heard ? '三十八加二十七' : '' }), abort() {} };
+  } };
+  const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: '{"speech":"我们来算一算"}\n' } }] })}\n\ndata: [DONE]\n\n`;
+  const fetchImpl = async (url, init) => (JSON.parse(init.body).stream ? new Response(sse) : Response.json({ choices: [{ message: { content: '' } }] }));
+  const tts = { sampleRate: 24000, async *synthesize() { yield Buffer.alloc(480); } };
+  const server = createGateway({ token: tutorToken, api, voice: {},
+    teacher: { asr, tts, model: { apiUrl: 'https://model.test/v1/chat/completions', apiKey: 'k', model: 'm' } } }, { fetchImpl });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(() => { api.close(); rmSync(dataDir, { recursive: true, force: true }); resolve(); }); }));
+  const base = `127.0.0.1:${server.address().port}`;
+  const call = async (method, path, token, body) => (await fetch(`http://${base}${path}`, { method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined })).json();
+  const token = (await call('POST', '/v1/devices/bootstrap', null, { token: bootstrapToken, deviceId: randomUUID(), name: 'iPhone' })).deviceToken;
+  const childId = randomUUID();
+  await call('PUT', `/v1/children/${childId}`, token, { name: '林林', grade: 2 });
+
+  const root = lab(t, [
+    { speaker: 'kid1', prompt: 'asr-01', kind: 'asr', pcm: audio([[300, false], [1200, true], [300, false]]), said: '三十八加二十七等于多少', keywords: ['38', '27'] },
+    { speaker: 'kid1', prompt: 'pause-01', kind: 'pause', pcm: audio([[300, false], [800, true], [1600, false], [700, true], [300, false]]), said: '三十八加二十七' },
+    { speaker: 'kid1', prompt: 'noise-01', kind: 'noise', pcm: audio([[300, false], [100, true], [500, false]]) },
+  ]);
+  const options = { url: `ws://${base}/v1/teacher`, token, childId, speed: 4 };
+  const [asrSample, noiseSample, pauseSample] = labSamples(root);
+
+  const heard = await replayOne(asrSample, options);
+  assert.equal(heard.error, null);
+  assert.equal(heard.pass, true);
+  assert.equal(heard.heard, '三十八加二十七');
+  assert.equal(heard.ends.length, 1);
+  assert.equal(heard.endpointBy, 'mic');
+  assert.ok(heard.endpointMs >= 760 && heard.endpointMs < 1300, `the mic waits 0.8 s of quiet: ${heard.endpointMs}`);
+  assert.ok(Number.isFinite(heard.feltMs) && heard.feltMs >= heard.endpointMs, 'felt latency counts from the real end of speech');
+  assert.deepEqual(heard.keywords, { found: ['38', '27'], missed: [] });
+  assert.ok(heard.cer > 0 && heard.cer < 0.5, '等于多少 was not heard');
+
+  const noise = await replayOne(noiseSample, options);
+  assert.deepEqual([noise.pass, noise.utterances, noise.finals.length], [true, 0, 0]);
+
+  // Today's 0.8 s end-of-speech cuts a 1.6 s thinking pause into two turns: replay shows it as a failure.
+  const pause = await replayOne(pauseSample, options);
+  assert.equal(pause.ends.length, 2);
+  assert.equal(pause.pass, false);
+
+  const report = summarize([heard, noise, pause]);
+  assert.match(report, /\| 识别 \| 1 \| 100% \|/);
+  assert.match(report, /\| 停顿 \| 1 \| 0% \|.*\| 1 \/ 1 \|/);
+  assert.match(report, /\| 噪音 \| 1 \| 100% \|.*\| 0 \/ 1 \|/);
+  assert.match(report, /## 没通过的[\s\S]*pause-01/);
+});
+
+test('voiceprint curve: enroll each child from three sentences, score everyone else', async t => {
+  const sentence = pitch => audio([[200, false], [2000, true], [900, false]], pitch);
+  const rows = [];
+  for (const [speaker, role, pitch] of [['kid1', 'child', 8], ['mom', 'adult', 20]]) {
+    for (const n of [1, 2, 3, 4]) rows.push({ speaker, role, prompt: `voice-0${n}`, kind: 'voice', pcm: sentence(pitch) });
+  }
+  rows.push({ speaker: 'kid1', prompt: 'short-01', kind: 'short', pcm: audio([[200, false], [400, true], [900, false]], 8) });
+  rows.push({ speaker: 'kid1', prompt: 'asr-01', kind: 'asr', pcm: sentence(9) });
+  const root = lab(t, rows);
+  // A stand-in model: the embedding is the tone's pitch, so a nearby pitch is a similar voice.
+  const embed = async pcm => {
+    // How fast the tone moves relative to how loud it is: 1/pitch, from the voice only, not the room.
+    let change = 0, size = 0;
+    for (let i = 2; i < pcm.length; i += 2) {
+      const a = pcm.readInt16LE(i - 2), b = pcm.readInt16LE(i);
+      if (Math.max(Math.abs(a), Math.abs(b)) < 1000) continue;
+      change += Math.abs(b - a); size += Math.abs(a);
+    }
+    const rate = change / Math.max(1, size);
+    return Float32Array.from([Math.cos(rate * 20), Math.sin(rate * 20)]);
+  };
+  const result = await scoreTrials(labSamples(root), embed);
+  assert.deepEqual(result.children, ['kid1'], 'only child readers are enrolled');
+  assert.equal(result.enrolledFrom.kid1.length, 3);
+  const genuine = result.trials.filter(t => t.genuine), impostor = result.trials.filter(t => !t.genuine);
+  assert.equal(genuine.length, 3); // voice-04, short-01, asr-01
+  assert.equal(impostor.length, 4);
+  const points = curve(result.trials);
+  const at = threshold => points.find(p => p.threshold === threshold);
+  assert.ok(at(0.5).frr === 0 && at(0.5).far === 0, JSON.stringify(at(0.5)));
+  const report = curveReport(result);
+  assert.match(report, /0\.50（现在）/);
+  assert.match(report, /SPEAKER_THRESHOLD=/);
+});
