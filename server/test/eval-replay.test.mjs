@@ -57,7 +57,7 @@ test('audio tools: speech bounds and the sentences the client detector would sen
   // The client keeps sending until 0.8 s of quiet has passed, so even a 0.4 s answer reaches the server as more than
   // 0.8 s of audio and is checked (the server's "too short to check" rarely applies to a sentence the mic ended).
   assert.ok(checkedAudio(audio([[300, false], [400, true], [1000, false]])).length > 1.2 * 32_000);
-  assert.equal(checkedAudio(audio([[300, false], [300, true]])), null, 'cut off at the end of the recording: too short');
+  assert.ok(checkedAudio(audio([[300, false], [300, true]])).length > 0.8 * 32_000, 'a recording that stops right after the word is padded like a live mic');
   assert.equal(checkedAudio(pcm).length, 1.5 * 32_000, 'the first 1.5 s is checked');
 });
 
@@ -111,6 +111,8 @@ test('replay: a sentence is sent as a tablet would, scored, and timed from the r
   const pause = await replayOne(pauseSample, options);
   assert.equal(pause.ends.length, 2);
   assert.equal(pause.pass, false);
+  assert.equal(pause.finals.length, 2);
+  assert.ok(pause.feltMs > 0, `timed by the reply to the last piece, after the speaker stopped: ${pause.feltMs}`);
 
   const report = summarize([heard, noise, pause]);
   assert.match(report, /\| 识别 \| 1 \| 100% \|/);

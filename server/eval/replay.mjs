@@ -46,16 +46,23 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
   let started = 0;
   const now = () => (Date.now() - started) * speed;
   const events = [];
-  let firstAudio = null, replyDone = false, speechEndFromServer = false;
+  // The reply that counts is the one to the last words heard: a sentence cut in two gets a reply to each piece.
+  let firstAudio = null, replyDone = false, speechEndFromServer = false, latestResponse = null;
   ws.onmessage = ({ data }) => {
-    if (typeof data !== 'string') { if (out.finals.length && firstAudio === null) firstAudio = now(); return; }
+    if (typeof data !== 'string') {
+      // Audio frames start with the reply's number (2 bytes, big-endian); an older reply's audio does not count.
+      const response = new DataView(data).getUint16(0);
+      if (latestResponse !== null && response === (latestResponse & 0xffff) && firstAudio === null) firstAudio = now();
+      return;
+    }
     const event = JSON.parse(data);
     events.push(event);
     if (event.type === 'input.speech_end') speechEndFromServer = true;
-    else if (event.type === 'input.transcript.final') out.finals.push({ turn: event.turn, text: event.text, at: now() });
+    else if (event.type === 'response.start') { latestResponse = event.response; firstAudio = null; replyDone = false; }
+    else if (event.type === 'input.transcript.final') { out.finals.push({ turn: event.turn, text: event.text, at: now() }); latestResponse = null; firstAudio = null; replyDone = false; }
     else if (event.type === 'input.transcript.empty') out.empties += 1;
     else if (event.type === 'input.rejected') out.rejected += 1;
-    else if (['response.done', 'response.cancelled'].includes(event.type) || (event.type === 'error' && out.finals.length)) replyDone = true;
+    else if ((event.type === 'response.done' && event.response === latestResponse) || (event.type === 'error' && out.finals.length)) replyDone = true;
     else if (event.type === 'error' && !out.error) out.error = event.code;
   };
   const until = async (predicate, ms) => { const end = Date.now() + ms; while (!predicate()) { if (Date.now() > end) return false; await sleep(5); } return true; };

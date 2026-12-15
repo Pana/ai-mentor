@@ -135,7 +135,9 @@ function renderCaptured() {
     const audio = Object.assign(document.createElement('audio'), { controls: true, preload: 'none', src: `/audio?file=${encodeURIComponent(sentence.file)}` });
     audio.style.width = '140px';
     const when = document.createElement('td');
-    when.append(audio, document.createElement('br'), `${meta.startedAt?.slice(5, 16).replace('T', ' ') ?? ''} · ${meta.seconds ?? '?'} 秒`);
+    const at = meta.startedAt ? new Date(meta.startedAt) : null;
+    const stamp = at ? `${at.getMonth() + 1}-${at.getDate()} ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '';
+    when.append(audio, document.createElement('br'), `${stamp} · ${meta.seconds ?? '?'} 秒`);
     const heard = document.createElement('td');
     heard.innerHTML = `<span class="tag">${RESULT[meta.result] ?? meta.result}</span>${meta.endpoint === 'asr' ? '<span class="tag">识别服务判断说完</span>' : ''}${meta.replying ? '<span class="tag">小熊在说话时开口</span>' : ''}${meta.voiceprint !== undefined ? `<span class="tag">声纹 ${meta.voiceprint}</span>` : ''}<br>`;
     heard.append(meta.text ?? meta.partial ?? '');

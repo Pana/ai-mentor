@@ -14,10 +14,12 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { average, CHECK_AFTER_SECONDS, cosine, createVoiceprint, DEFAULT_THRESHOLD, ENROLL_SAMPLES, MIN_CHECK_SECONDS, PCM_BYTES_PER_SECOND } from '../src/voiceprint.mjs';
-import { labSamples, readWav, vadSegments } from './audio-tools.mjs';
+import { labSamples, readWav, roomNoise, vadSegments } from './audio-tools.mjs';
 
 /** The audio the server would check for this recording, or null when it is too short to be checked. */
-export function checkedAudio(pcm) {
+export function checkedAudio(recorded) {
+  // A recording stops when the button is let go; a tablet's mic keeps sending until 0.8 s of quiet ends the sentence.
+  const pcm = Buffer.concat([recorded, roomNoise(1000)]);
   const segments = vadSegments(pcm);
   if (!segments.length) return null;
   const longest = segments.reduce((a, b) => (b.to - b.from > a.to - a.from ? b : a));
@@ -93,7 +95,8 @@ export function curveReport({ children, trials, enrolledFrom }, current = DEFAUL
     lines.push('', `误拒和误收最接近的阈值：${eer.threshold.toFixed(2)}（误拒 ${pct(eer.frr)}，误收 ${pct(eer.far)}）。`,
       '孩子的话被丢比别人的话被听更伤体验：一般选误拒 ≤ 2% 里误收最低的那个。');
     const choice = usable.filter(p => p.frr <= 0.02).sort((a, b) => a.far - b.far || b.threshold - a.threshold)[0];
-    if (choice) lines.push(`按这个标准：${choice.threshold.toFixed(2)}（误拒 ${pct(choice.frr)}，误收 ${pct(choice.far)}）。服务器上设 SPEAKER_THRESHOLD=${choice.threshold.toFixed(2)}。`);
+    if (choice && choice.far <= 0.2) lines.push(`按这个标准：${choice.threshold.toFixed(2)}（误拒 ${pct(choice.frr)}，误收 ${pct(choice.far)}）。服务器上设 SPEAKER_THRESHOLD=${choice.threshold.toFixed(2)}。`);
+    else lines.push(`没有一个阈值能在误拒 ≤ 2% 的同时把误收压到 20% 以下${choice ? `（最好的是 ${choice.threshold.toFixed(2)}，误收 ${pct(choice.far)}）` : ''}：调阈值解决不了，先看录入的句子和被误拒、误收的那几条。`);
   }
   const scored = trials.filter(t => t.score !== null);
   const worst = [...scored.filter(t => t.genuine).sort((a, b) => a.score - b.score).slice(0, 5), ...scored.filter(t => !t.genuine).sort((a, b) => b.score - a.score).slice(0, 5)];

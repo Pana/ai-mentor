@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 小熊老师声音实验室 (voice lab): a page on this Mac for recording family members reading prompts, and for labelling
-// the conversation recordings downloaded from the server. Everything stays in the data folder on this Mac, outside
+// the conversation recordings downloaded from the server (how-to: docs/releases/phase1.md). Everything stays in the data folder on this Mac, outside
 // the repository (default ~/littlebear-voice-lab); nothing is uploaded anywhere.
 //
 //   node scripts/voice-lab/server.mjs [--data ~/littlebear-voice-lab] [--port 8791]
