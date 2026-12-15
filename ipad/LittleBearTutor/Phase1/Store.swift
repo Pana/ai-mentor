@@ -555,6 +555,14 @@ private struct Cache: Codable {
     }
     /// Forgets the child's voice; the tablet asks the child to enroll again the next time they talk to the teacher.
     func clearVoiceprint(_ child: UUID) async throws -> VoiceprintState { try await call("DELETE", "v1/children/\(child.uuidString.lowercased())/voiceprint") }
+    /// Saved conversation audio (保存对话录音, for testing): whether it is on for this child and how much is kept.
+    func recordings(_ child: UUID) async throws -> RecordingState { try await call("GET", "v1/children/\(child.uuidString.lowercased())/recordings") }
+    func setRecordings(_ child: UUID, enabled: Bool) async throws -> RecordingState {
+        struct Body: Encodable { var enabled: Bool }
+        return try await call("PUT", "v1/children/\(child.uuidString.lowercased())/recordings", json: Body(enabled: enabled))
+    }
+    /// Deletes every recording kept for the child; the setting stays as it is.
+    func clearRecordings(_ child: UUID) async throws -> RecordingState { try await call("DELETE", "v1/children/\(child.uuidString.lowercased())/recordings") }
     func pairingCode() async throws -> PairingCode { try await call("POST", "v1/devices/pairing-codes") }
     func devices() async throws -> [DeviceRecord] {
         struct Page: Decodable, Sendable { var devices: [DeviceRecord] }

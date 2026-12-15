@@ -1210,6 +1210,80 @@ struct VoiceprintSection: View {
     }
 }
 
+/// Saved conversation audio (`GET /v1/children/:id/recordings`), for testing the voice teacher. `available` is false
+/// unless the server sets TEACHER_RECORDINGS_DAYS; `days` is how long a recording is kept.
+struct RecordingState: Decodable, Sendable {
+    var available: Bool
+    var enabled: Bool
+    var days: Int
+    var sentences: Int
+    var bytes: Int
+    var oldestDay: String?
+}
+
+/// 保存对话录音 (测试用): shown only when the server allows it. A parent turns it on per child; each sentence the child
+/// says to 小熊老师 is kept on the server for `days` days so the team can replay it to test recognition and voiceprint.
+struct RecordingSection: View {
+    @EnvironmentObject private var store: HomeworkStore
+    let childID: UUID
+    let name: String
+    @State private var state: RecordingState?
+    @State private var saving: Bool?
+    @State private var busy = false
+    @State private var request: Task<Void, Never>?
+    @State private var confirmingDelete = false
+
+    var body: some View {
+        Group {
+            if let state, state.available {
+                Section {
+                    Toggle("保存\(name)和小熊老师的对话录音", isOn: Binding(get: { saving ?? state.enabled }, set: { on in save(on) }))
+                        .disabled(busy)
+                    if state.sentences > 0 {
+                        LabeledContent("已保存", value: "\(state.sentences) 句，\(megabytes(state.bytes))")
+                        Button("删除全部录音", role: .destructive) { confirmingDelete = true }
+                            .disabled(busy)
+                            .confirmationDialog("删除服务器上保存的\(name)的全部录音？删除后不能恢复。", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                                Button("删除", role: .destructive) { run { try await store.clearRecordings(childID) } }
+                                Button("取消", role: .cancel) {}
+                            }
+                    }
+                } header: { Text("对话录音（测试用）") } footer: {
+                    Text("打开后，\(name)对小熊老师说的每一句话都会连同识别结果保存在服务器上，\(state.days) 天后自动删除，用来测试和改进识别、判断说完和声纹。录音是孩子的声音，请只在自己家测试时打开；随时可以关掉或删除。")
+                }
+            }
+        }
+        .task { state = try? await store.recordings(childID) }
+        .onDisappear { request?.cancel(); request = nil; saving = nil; busy = false }
+    }
+
+    private func save(_ on: Bool) {
+        guard !busy else { return }
+        saving = on
+        run { try await store.setRecordings(childID, enabled: on) }
+    }
+
+    private func run(_ call: @escaping () async throws -> RecordingState) {
+        guard !busy else { saving = nil; return }
+        busy = true
+        request = Task {
+            await perform(store) {
+                let answer = try await call()
+                try Task.checkCancellation()
+                state = answer
+            }
+            guard !Task.isCancelled else { return }
+            saving = nil
+            busy = false
+            request = nil
+        }
+    }
+
+    private func megabytes(_ bytes: Int) -> String {
+        bytes < 1_048_576 ? "\(max(1, bytes / 1024)) KB" : String(format: "%.1f MB", Double(bytes) / 1_048_576)
+    }
+}
+
 struct ChildEditor: View {
     @EnvironmentObject private var store: HomeworkStore
     @Environment(\.dismiss) private var dismiss
@@ -1236,9 +1310,10 @@ struct ChildEditor: View {
                             Text(memory == nil ? "正在读取…" : "还没有记录。").foregroundStyle(Color.ink2)
                         }
                     } header: { Text("小熊老师的记忆") } footer: {
-                        Text("每次语音对话结束后，小熊老师会把学了什么、哪里卡住记成几行小结，下次接着教。录音和对话原文不会保存。")
+                        Text("每次语音对话结束后，小熊老师会把学了什么、哪里卡住记成几行小结，下次接着教。对话原文不会保存；录音只有在下面打开“对话录音（测试用）”时才保存。")
                     }
                     VoiceprintSection(childID: draft.id, name: draft.name)
+                    RecordingSection(childID: draft.id, name: draft.name)
                 }
             }
             .task { if !draft.isNew { memory = (try? await store.teacherMemory(draft.id)) ?? TeacherMemory(card: "", sessions: 0, updatedAt: nil) } }
