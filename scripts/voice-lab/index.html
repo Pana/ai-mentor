@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小熊老师声音实验室</title>
+<style>
+  :root { --paper: #f5f1e8; --card: #fff; --line: #e6dfd2; --ink: #23201c; --ink2: #5e574e; --pine: #1e6f55; --pine-soft: #e3f1ea;
+    --honey: #f0a531; --honey-soft: #fdf0d8; --red: #d23c2b; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 -apple-system, "PingFang SC", system-ui, sans-serif; }
+  header { display: flex; gap: 16px; align-items: center; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { font-size: 19px; margin: 0; }
+  header small { color: var(--ink2); }
+  nav { margin-left: auto; display: flex; gap: 8px; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 8px 14px; cursor: pointer; }
+  button[aria-pressed="true"], button.primary { background: var(--pine); color: #fff; border-color: var(--pine); }
+  button:disabled { opacity: .45; cursor: default; }
+  input, select { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  main { max-width: 1040px; margin: 0 auto; padding: 20px 24px 60px; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px; margin-top: 16px; }
+  .prompt { font-size: 34px; font-weight: 700; margin: 12px 0 6px; letter-spacing: .02em; }
+  .hint { color: var(--ink2); }
+  .meter { height: 10px; border-radius: 5px; background: var(--line); overflow: hidden; width: 260px; }
+  .meter i { display: block; height: 100%; width: 0; background: var(--pine); transition: width 60ms; }
+  .rec { width: 92px; height: 92px; border-radius: 50%; font-size: 17px; font-weight: 700; }
+  .rec.on { background: var(--red); color: #fff; border-color: var(--red); }
+  .list { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; margin-top: 12px; }
+  .list button { text-align: left; font-size: 14px; padding: 6px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .list button.done { background: var(--pine-soft); }
+  .list button.current { outline: 2px solid var(--honey); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td, th { border-bottom: 1px solid var(--line); padding: 8px 6px; vertical-align: top; text-align: left; }
+  td input[type=text] { width: 100%; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; background: var(--honey-soft); font-size: 12px; margin-right: 4px; }
+  .labelled td { background: #fafdf9; }
+  .error { color: var(--red); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🐻 小熊老师声音实验室</h1>
+  <small id="root"></small>
+  <nav>
+    <button id="tab-record" aria-pressed="true">读句子录音</button>
+    <button id="tab-label" aria-pressed="false">标注对话录音</button>
+  </nav>
+</header>
+<main>
+  <section id="record">
+    <div class="card">
+      <div class="row">
+        <label>谁在读 <input id="speaker" placeholder="例如 kid1、mom" maxlength="24" size="12"></label>
+        <label>是 <select id="role"><option value="child">孩子</option><option value="adult">大人</option></select></label>
+        <button id="load">开始</button>
+        <span class="hint">名字只用字母、数字或中文，别用真名也行。大人只读“声纹”和“噪音”两类。</span>
+      </div>
+      <p class="error" id="record-error"></p>
+    </div>
+    <div class="card" id="prompt-card" hidden>
+      <div class="row"><span class="tag" id="kind"></span><span class="hint" id="progress"></span></div>
+      <div class="prompt" id="show"></div>
+      <p class="hint" id="kind-hint"></p>
+      <div class="row">
+        <button class="rec" id="rec">按住说</button>
+        <div>
+          <div class="meter"><i id="level"></i></div>
+          <p class="hint" id="rec-state">按住按钮（或空格键）说，说完松开。</p>
+        </div>
+        <button id="play" disabled>听一下</button>
+        <button id="next">下一句 →</button>
+      </div>
+      <div class="list" id="list"></div>
+    </div>
+  </section>
+
+  <section id="label" hidden>
+    <div class="card">
+      <p class="hint">把服务器上下载的录音解压到 <code>captured/</code> 下（见 docs/voice-lab.md）。每句听一遍，把<strong>孩子真正说的话</strong>写下来（不是识别出来的），标出是不是孩子本人，按回车或“保存”。</p>
+      <div class="row">
+        <label><input type="checkbox" id="only-todo" checked> 只看没标的</label>
+        <span class="hint" id="label-count"></span>
+      </div>
+    </div>
+    <div class="card"><table>
+      <thead><tr><th style="width:150px">录音</th><th>识别结果 / 服务器怎么处理的</th><th style="width:38%">实际说的话</th><th style="width:130px">是谁</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </section>
+</main>
+<script type="module" src="/app.mjs"></script>
+</body>
+</html>
