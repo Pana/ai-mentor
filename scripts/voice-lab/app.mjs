@@ -109,6 +109,8 @@ const forgetTake = () => {
 let take = null;
 /** The button or Space is down; cleared on release, so a release while the mic is still opening is not lost. */
 let pressed = false;
+/** Counts presses: a take whose mic opened after a newer press began leaves that press alone. */
+let press = 0;
 const busy = () => Boolean(chunks || finishing || pressed);
 /** Space started the take under way: its release ends it, wherever the focus went meanwhile. */
 let spaceHeld = false;
@@ -124,7 +126,12 @@ $('load').onclick = async () => {
   try { await openMic(); } catch (error) { $('record-error').textContent = `打不开麦克风：${error.message}`; return; }
   let answer;
   try { answer = await api(`/api/prompts?speaker=${encodeURIComponent(name)}&role=${asRole}`); }
-  catch (error) { $('record-error').textContent = `${error.message} 再点一次“开始”。`; return; }
+  catch (error) {
+    // The card still belongs to the reader loaded before: the form shows that reader again, so a take is never theirs by mistake.
+    if (speaker) { $('speaker').value = speaker; $('role').value = role; }
+    $('record-error').textContent = `${error.message}${speaker ? `（还是 ${speaker} 在录）` : ' 再点一次“开始”。'}`;
+    return;
+  }
   if (busy()) { $('record-error').textContent = '正在录音，录完再点“开始”换人。'; return; }
   if (name !== speaker) forgetTake();
   speaker = name; role = asRole; $('speaker').value = name; $('role').value = asRole;
@@ -154,11 +161,20 @@ function show() {
 
 function resetButton() { $('rec').classList.remove('on'); $('rec').textContent = '按住说'; }
 
+/** Whether the name and role fields still show the reader whose prompts are on the card. */
+const readerShown = () => $('speaker').value.trim().toLowerCase() === speaker && $('role').value === role;
+
 async function startTake() {
   if (busy() || !prompts[index]) return;
+  if (!readerShown()) { $('rec-state').textContent = `名字或身份改了：先点“开始”换人（现在的卡片是 ${speaker} 的）。`; return; }
+  const mine = ++press;
   pressed = true;
   take = { speaker, role, prompt: prompts[index] };
-  try { await openMic(); await mic.ctx.resume(); } catch (error) { pressed = false; take = null; $('rec-state').textContent = `打不开麦克风：${error.message}`; return; }
+  try { await openMic(); await mic.ctx.resume(); } catch (error) {
+    if (mine !== press) return; // a newer press owns the state now
+    pressed = false; take = null; $('rec-state').textContent = `打不开麦克风：${error.message}`; return;
+  }
+  if (mine !== press) return;
   if (!pressed) { take = null; return; } // let go (or the window lost focus) while the mic was opening
   player.pause(); pauseRows();
   chunks = [];
@@ -241,32 +257,58 @@ $('next').onclick = () => { if (!busy()) { index = Math.min(prompts.length - 1, 
 
 // ---- Labelling captured conversation audio
 const RESULT = { heard: '识别了', heard_nothing: '没听到字', cancelled: '客户端丢掉', other_voice: '不是孩子的声音', asr_error: '识别出错', dropped: '被打断' };
-let captured = [], shown = PAGE;
+// The server pages the list (an export can be tens of thousands of sentences); this is what is loaded so far.
+let captured = [], totals = { total: 0, labelled: 0, queued: 0 };
 /** What was typed but not saved yet, by file, with a revision number: kept when the list is reloaded or paged. */
 const drafts = new Map();
 /** Files whose label is being saved: a row drawn again meanwhile shows it, and the answer lands in that row. */
 const saving = new Set();
+/** Labels saved from this page, numbered: a list fetched before a save finished shows the saved label anyway. */
+let saves = 0;
+const savedHere = new Map();
+let listing = 0; // the newest list request; an older answer is dropped
+
+/** Rows the server still counts in the queue it pages through: unlabelled, or with an unsaved edit (sent as `keep`). */
+const inQueue = sentence => !$('only-todo').checked || !sentence.label || drafts.has(sentence.file);
+async function fetchPage(offset) {
+  const mine = ++listing, since = saves;
+  const query = new URLSearchParams({ offset: String(offset), limit: String(PAGE), todo: $('only-todo').checked ? '1' : '0' });
+  for (const file of [...drafts.keys()].slice(0, 200)) query.append('keep', file); // an edit not saved yet stays listed
+  const answer = await api(`/api/captured?${query}`);
+  if (mine !== listing) return null;
+  for (const sentence of answer.sentences) {
+    const saved = savedHere.get(sentence.file);
+    if (saved && saved.at > since) sentence.label = saved.label;
+  }
+  return answer;
+}
 
 async function loadCaptured() {
   $('label-error').textContent = '';
-  try {
-    const answer = await api('/api/captured');
-    captured = answer.sentences;
-  } catch (error) { $('label-error').textContent = `${error.message} 点“刷新”再试。`; return; }
-  shown = PAGE;
+  let answer;
+  try { answer = await fetchPage(0); } catch (error) { $('label-error').textContent = `${error.message} 点“刷新”再试。`; return; }
+  if (!answer) return;
+  captured = answer.sentences; totals = answer;
   renderCaptured();
 }
-$('only-todo').onchange = () => { shown = PAGE; renderCaptured(); };
+$('only-todo').onchange = loadCaptured;
 $('reload-captured').onclick = loadCaptured;
-$('more').onclick = () => { shown += PAGE; renderCaptured(); };
+$('more').onclick = async () => {
+  let answer;
+  try { answer = await fetchPage(captured.filter(inQueue).length); } catch (error) { $('label-error').textContent = error.message; return; }
+  if (!answer) return;
+  const have = new Set(captured.map(s => s.file));
+  captured.push(...answer.sentences.filter(s => !have.has(s.file)));
+  totals = answer;
+  renderCaptured();
+};
 
 function renderCaptured() {
-  const todo = $('only-todo').checked;
-  const queue = captured.filter(s => !todo || !s.label);
   renderCount();
-  $('more').hidden = queue.length <= shown;
-  $('more').textContent = `再显示 ${Math.min(PAGE, queue.length - shown)} 句（还有 ${queue.length - shown} 句）`;
-  $('rows').replaceChildren(...queue.slice(0, shown).map(row));
+  const left = totals.queued - captured.filter(inQueue).length;
+  $('more').hidden = left <= 0;
+  $('more').textContent = `再显示 ${Math.min(PAGE, left)} 句（还有 ${left} 句）`;
+  $('rows').replaceChildren(...captured.map(row));
 }
 
 function row(sentence) {
@@ -310,9 +352,11 @@ function row(sentence) {
     try {
       const label = await api('/api/label', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ file, said: input.value.trim(), speaker: select.value }) });
-      sentence.label = label;
       const current = captured.find(s => s.file === file);
+      if (!(current?.label ?? sentence.label)) totals.labelled += 1;
+      sentence.label = label;
       if (current) current.label = label;
+      savedHere.set(file, { at: ++saves, label });
       const button = liveButton();
       if (drafts.get(file)?.revision === revision) {
         drafts.delete(file);
@@ -338,6 +382,6 @@ function row(sentence) {
   tr.append(when, heard, said, who);
   return tr;
 }
-function renderCount() { $('label-count').textContent = `共 ${captured.length} 句，已标 ${captured.filter(s => s.label).length} 句`; }
+function renderCount() { $('label-count').textContent = `共 ${totals.total} 句，已标 ${totals.labelled} 句`; }
 
 api('/api/info').then(answer => { $('root').textContent = `数据目录：${answer.root}`; }).catch(error => { $('root').textContent = error.message; });

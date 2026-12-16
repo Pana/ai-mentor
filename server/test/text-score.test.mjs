@@ -29,6 +29,7 @@ test('text score: numbers keep their boundaries and decimal points', () => {
 test('text score: both sides normalized the same way', () => {
   assert.equal(normalize('三十八加二十七等于多少？'), normalize('38+27=多少'));
   assert.equal(normalize('35-18'), '35减18');
+  assert.equal(normalize('五十二-19'), normalize('五十二减十九'), 'a minus after Chinese numerals too');
   assert.equal(normalize('5×6＝30'), '5乘6等于30');
   assert.equal(normalize('嗯，我会了！'), '我会了');
   assert.equal(normalize('嗯，我会了', { keepFillers: true }), '嗯我会了');

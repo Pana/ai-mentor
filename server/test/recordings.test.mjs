@@ -64,13 +64,13 @@ test('recordings: off without days; kept, counted, cut at the limit, swept by da
   later.push(new Uint8Array(3200));
   await later.finish({ result: 'cancelled' });
   clock = new Date(2026, 11, 16, 8).getTime();
-  const swept = recordings.sweep();
+  const swept = await recordings.sweep();
   assert.equal(swept.files, 4);
   assert.deepEqual(readdirSync(join(dir, child)), ['2026-12-10']);
 
   // Turned off on the server later: what is left still ages out.
   clock = new Date(2027, 0, 30).getTime();
-  assert.equal(createRecordings({ dir, days: 0, now: () => clock }).sweep().files, 2);
+  assert.equal((await createRecordings({ dir, days: 0, now: () => clock }).sweep()).files, 2);
   assert.deepEqual(readdirSync(join(dir, child)), []);
   // The server restarted with it on again: counts are read from disk once.
   const restarted = createRecordings({ dir, days: 14, now: () => clock });
@@ -332,10 +332,10 @@ test('recordings: each day keeps the deadline it was made with', async t => {
   await same.finish({ result: 'heard' });
   assert.equal(readFileSync(join(dir, child, '2026-12-01', '.keep-until'), 'utf8').trim(), '2026-12-02');
   clock = new Date(2026, 11, 1, 23).getTime();
-  assert.equal(createRecordings({ dir, days: 30, now: () => clock }).sweep().files, 0, 'not before its day');
+  assert.equal((await createRecordings({ dir, days: 30, now: () => clock }).sweep()).files, 0, 'not before its day');
   // On the deadline day itself, turned up to 30 days or not: gone.
   clock = new Date(2026, 11, 2, 0, 30).getTime();
-  assert.equal(createRecordings({ dir, days: 30, now: () => clock }).sweep().files, 4);
+  assert.equal((await createRecordings({ dir, days: 30, now: () => clock }).sweep()).files, 4);
   assert.equal(existsSync(join(dir, child, '2026-12-01')), false);
   // Restarted the same day with fewer days: the earlier deadline is written.
   clock = new Date(2026, 11, 2, 9).getTime();
@@ -352,8 +352,8 @@ test('recordings: each day keeps the deadline it was made with', async t => {
   long.push(new Uint8Array(3200));
   await long.finish({ result: 'heard' });
   clock = new Date(2026, 11, 6, 9).getTime();
-  assert.equal(createRecordings({ dir, days: 0, now: () => clock }).sweep().files, 0, 'off: kept until its own day');
-  assert.equal(createRecordings({ dir, days: 2, now: () => clock }).sweep().files, 2, 'down to 2 days: goes now');
+  assert.equal((await createRecordings({ dir, days: 0, now: () => clock }).sweep()).files, 0, 'off: kept until its own day');
+  assert.equal((await createRecordings({ dir, days: 2, now: () => clock }).sweep()).files, 2, 'down to 2 days: goes now');
 });
 
 test('recordings: what is kept can still be seen and deleted after the server turns recording off', async t => {
@@ -432,4 +432,46 @@ test('recordings: a limit for all children, an odd byte, a day already over, and
   held.push(new Uint8Array(3200)); // ignored now
   assert.notEqual(recordings.start(one, { session: 's', n: 10 }), null);
   assert.equal(await held.finish({ result: 'heard' }), false);
+});
+
+test('recordings: off records nothing; half-written files go at startup; a swept or deleted day is not counted twice', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-race-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const child = randomUUID();
+  assert.equal(createRecordings({ dir, days: 0 }).start(child, { session: 's', n: 1 }), null, 'turned off on the server');
+
+  // A stopped server left a staged sentence and a marker being replaced: removed before anything is written.
+  mkdirSync(join(dir, child, '2026-12-01'), { recursive: true });
+  for (const name of ['.093005-007-s-1.abcd.wav', '.093005-007-s-1.abcd.json', '.keep-until.ffff']) writeFileSync(join(dir, child, '2026-12-01', name), 'x');
+  let clock = new Date(2026, 11, 1, 9).getTime();
+  const recordings = createRecordings({ dir, days: 1, now: () => clock });
+  const one = recordings.start(child, { session: 's', n: 2 });
+  one.push(new Uint8Array(3200));
+  assert.equal(await one.finish({ result: 'heard' }), true);
+  assert.deepEqual(readdirSync(join(dir, child, '2026-12-01')).filter(name => name.startsWith('.')), ['.keep-until']);
+  assert.equal((await recordings.stats(child)).sentences, 1);
+
+  // Swept while a write of the same day is under way: the write fails, and nothing is taken back from a slot that is gone.
+  const late = recordings.start(child, { session: 's', n: 3 });
+  late.push(new Uint8Array(3200));
+  const written = late.finish({ result: 'heard' });
+  clock = new Date(2026, 11, 2, 9).getTime();
+  await recordings.sweep();
+  assert.equal(await written, false);
+  clock = new Date(2026, 11, 2, 10).getTime();
+  const next = recordings.start(child, { session: 's', n: 4 });
+  next.push(new Uint8Array(3200));
+  assert.equal(await next.finish({ result: 'heard' }), true);
+  assert.equal((await recordings.stats(child)).sentences, 1, 'counts never go below what is on disk');
+
+  // Deleted while a write is under way: once settled, nothing of it is on disk.
+  const racing = recordings.start(child, { session: 's', n: 5 });
+  racing.push(new Uint8Array(3200));
+  const pending = racing.finish({ result: 'heard' });
+  await new Promise(resolve => setImmediate(resolve));
+  recordings.remove(child);
+  await recordings.settled(child);
+  assert.equal(await pending, false);
+  assert.equal(existsSync(join(dir, child)) ? readdirSync(join(dir, child)).length : 0, 0);
+  assert.deepEqual(await recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
 });

@@ -151,6 +151,9 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         ...(current.score !== undefined ? { voiceprint: Number(current.score.toFixed(3)) } : {}),
         ...(current.voiceprintFailed ? { voiceprintFailed: true } : {}),
         ...(current.checkedBytes !== undefined ? { checkedBytes: current.checkedBytes } : {}),
+        // Whether the voiceprint looked at it: it did (`checkedBytes` says on how much), it was on but the sentence
+        // ended first (too short: it goes through unchecked), or it was off for this conversation.
+        speakerCheck: current.checkedBytes !== undefined ? 'checked' : current.speakerOn ? 'not_reached' : 'off',
         ...(current.partial ? { partial: current.partial } : {}), ...extra });
     };
     const dropUtterance = (reason = 'dropped') => {
@@ -448,7 +451,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           });
           // A reply was being made or sent when the sentence began: from its model call to its last audio sent. The
           // tablet may still be playing it after that, and has not started to before; the server cannot tell.
-          utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null, replyInProgress: controller !== null,
+          utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null, speakerOn: Boolean(speaker), replyInProgress: controller !== null,
             capture: api?.recordingFor?.(ctx.familyId, learner.child.id) ? api.recordings.start(learner.child.id, { session: sessionID, n: ++recorded }) : null };
         }
         utterance.bytes += message.length;

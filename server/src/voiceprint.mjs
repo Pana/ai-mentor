@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 
 /**
@@ -33,6 +34,8 @@ export const ENROLL_MAX_SECONDS = 12;
 export const ENROLL_SAMPLES = 3;
 /** Same voice scores about 0.7–0.9 on 1.5 s of speech; another person usually below 0.4. `SPEAKER_THRESHOLD` overrides. */
 export const DEFAULT_THRESHOLD = 0.5;
+/** Where the server finds the speaker model: `SPEAKER_MODEL`, else under `DATA_DIR`. The voiceprint curve uses the same. */
+export const speakerModelPath = (env = process.env) => env.SPEAKER_MODEL || join(env.DATA_DIR || './data', 'models', 'speaker-campplus.onnx');
 
 /** What the child reads aloud to enroll, one sentence at a time (the client shows them; the server does not check the words). */
 export const ENROLL_SENTENCES = [

@@ -27,7 +27,8 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { VoiceActivityDetector } from '../../web/teacher/vad.mjs';
 import { NO_WORDS_MS } from '../../web/teacher/session.mjs';
-import { CHUNK_MS, chunksOf, isMain, labSamples, levelOfChunk, percentile, PREROLL_CHUNKS, readWav, roomNoise, speechBounds,
+import { TEACHER_PATH } from '../src/teacher.mjs';
+import { CHUNK_MS, chunksOf, isMain, labSamples, levelOfChunk, percentile, plain, PREROLL_CHUNKS, readWav, roomNoise, speechBounds,
   writePrivateReport } from './audio-tools.mjs';
 import { cer, corpusCer, keywordHits, normalize } from './text-score.mjs';
 
@@ -282,8 +283,8 @@ export function passes(result) {
   return keywordHits(required(result), result.heard).missed.length === 0;
 }
 
-/** Text from a label or the recognizer as one Markdown table cell: a | or a line break must not change the table. */
-export const cell = value => String(value ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\s*[\r\n]+\s*/g, ' ');
+/** Text from a label or the recognizer as one Markdown table cell, shown as itself (audio-tools.mjs `plain`). */
+export const cell = plain;
 
 /** Why a recording failed, for the report: errors first, then a rejected voice, then a sentence dropped for having no words. */
 function failureNote(result) {
@@ -293,7 +294,11 @@ function failureNote(result) {
   if (result.rejected) return '声纹拒绝';
   if (result.cancels) return '没有字被丢掉';
   if (result.kind === 'pause' && result.ends.length > 1) return `一句被切成了 ${result.ends.length} 句`;
-  if (silent(result)) return result.finals.some(f => hasWords(f.text)) ? '没人说话却识别出了字' : result.ends.length ? `没人说话却送出了 ${result.ends.length} 句` : '';
+  if (silent(result)) {
+    if (result.finals.some(f => hasWords(f.text))) return '没人说话却识别出了字';
+    if (result.ends.length) return `没人说话却送出了 ${result.ends.length} 句`;
+    return '';
+  }
   if (!result.finals.some(f => hasWords(f.text))) return '没识别出字';
   if (shortAnswer(result) && !heardShort(result)) return `答案不对：应为“${result.said}”`;
   const missed = keywordHits(required(result), result.heard).missed;
@@ -318,7 +323,7 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
     const quiet = group.filter(silent);
     const noiseSent = quiet.length ? quiet.filter(r => r.ends.length > 0).length : null;
     const noiseWords = quiet.length ? quiet.filter(r => r.finals.some(f => hasWords(f.text))).length : null;
-    lines.push(`| ${KIND_NAMES[kind] ?? kind} | ${group.length} | ${pct(group.filter(r => r.pass).length, group.length)} | ${spoken.length ? `${(corpusCer(spoken.map(r => ({ said: r.said, heard: r.heard }))) * 100).toFixed(1)}%` : '—'} | ${keywords.length ? pct(keywords.filter(Boolean).length, keywords.length) : '—'} | ${spoken.length ? `${split} / ${spoken.length}` : '—'} | ${noiseSent === null ? '—' : `${noiseSent} / ${quiet.length}`} | ${noiseWords === null ? '—' : `${noiseWords} / ${quiet.length}`} |`);
+    lines.push(`| ${KIND_NAMES[kind] ?? plain(kind)} | ${group.length} | ${pct(group.filter(r => r.pass).length, group.length)} | ${spoken.length ? `${(corpusCer(spoken.map(r => ({ said: r.said, heard: r.heard }))) * 100).toFixed(1)}%` : '—'} | ${keywords.length ? pct(keywords.filter(Boolean).length, keywords.length) : '—'} | ${spoken.length ? `${split} / ${spoken.length}` : '—'} | ${noiseSent === null ? '—' : `${noiseSent} / ${quiet.length}`} | ${noiseWords === null ? '—' : `${noiseWords} / ${quiet.length}`} |`);
   }
   const timed = results.filter(r => r.feltMs !== undefined);
   lines.push('', '## 延迟（从真正说完算起）', '', `有回复声音的 ${timed.length} 条。说完判断由麦克风还是识别服务做出：${timed.filter(r => r.endpointBy === 'mic').length} / ${timed.filter(r => r.endpointBy === 'asr').length}。${results.some(r => r.latencyNote) ? `最后说的话没被送出、不计延迟的：${results.filter(r => r.latencyNote).length} 条。` : ''}`, '',
@@ -333,7 +338,7 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
   if (failed.length) {
     lines.push('', '## 没通过的', '', '| 录音 | 类别 | 实际说的 | 识别出的 | 分成几句 | 说明 |', '|---|---|---|---|---|---|');
     for (const r of failed) {
-      lines.push(`| ${cell(r.file)} | ${KIND_NAMES[r.kind] ?? r.kind} | ${cell(r.said) || '（无）'} | ${cell(r.finals.map(f => f.text).join(' / ')) || '（无）'} | ${r.ends.length} | ${cell(failureNote(r))} |`);
+      lines.push(`| ${cell(r.file)} | ${KIND_NAMES[r.kind] ?? plain(r.kind)} | ${cell(r.said) || '（无）'} | ${cell(r.finals.map(f => f.text).join(' / ')) || '（无）'} | ${r.ends.length} | ${cell(failureNote(r))} |`);
     }
   }
   return lines.join('\n');
@@ -362,7 +367,7 @@ if (isMain(import.meta)) {
     // A new 0600 file renamed over the old one: an existing replay.json's looser permissions never get the token.
     const temporary = `${saved}.${randomBytes(4).toString('hex')}.tmp`;
     try {
-      writeFileSync(temporary, `${JSON.stringify({ url: `${base.replace(/^http/, 'ws')}/v1/teacher`, token: deviceToken, childId }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+      writeFileSync(temporary, `${JSON.stringify({ url: `${base.replace(/^http/, 'ws')}${TEACHER_PATH}`, token: deviceToken, childId }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
       renameSync(temporary, saved);
     } finally { rmSync(temporary, { force: true }); }
     console.log(`Ready: ${saved}.\nOnce the families whose recordings you replay agreed to the upload: npm run eval:replay -- --upload`);
@@ -381,7 +386,7 @@ if (isMain(import.meta)) {
     process.exit(2);
   }
   const token = process.env.REPLAY_TOKEN ?? stored.token, childId = values.child ?? stored.childId;
-  values.url ??= stored.url ?? 'ws://127.0.0.1:8787/v1/teacher';
+  values.url ??= stored.url ?? `ws://127.0.0.1:8787${TEACHER_PATH}`;
   if (!safeTarget(values.url)) { console.error(`${values.url}: a child's voice and the token go over ws:// only to this Mac; use wss:// for another server.`); process.exit(2); }
   if (!token || !childId) { console.error('Run --setup http://127.0.0.1:8787 first, or set REPLAY_TOKEN and --child.'); process.exit(2); }
   let samples = labSamples(root).filter(s => (!values.kind || s.kind === values.kind) && (!values.source || s.source === values.source));

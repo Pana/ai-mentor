@@ -60,6 +60,8 @@ export function normalize(text, { keepFillers = false } = {}) {
   value = value.replace(CLOCK, (_, hour, minute) => `${chineseNumber(hour)}点${chineseNumber(minute)}分`);
   value = value.replace(SPOKEN_DECIMAL, (_, whole, fraction) => `${chineseNumber(whole)}.${chineseNumber(fraction)}`);
   value = value.replace(NUMERAL, run => chineseNumber(run));
+  // Again once Chinese numerals are digits: 五十二-19 is 52减19 like 52-19 and 五十二减十九.
+  value = value.replace(/(\d)\s*[-−－]\s*(?=\d)/g, '$1减');
   if (!keepFillers) value = value.replace(FILLERS, '');
   // Whatever separates two numbers (a comma, a space, 、) becomes one break; a decimal point stays.
   value = value.replace(/(\d)(?:[^\p{Script=Han}\p{Letter}\p{Number}.]|\.(?!\d))+(?=\d)/gu, `$1${NUMBER_BREAK}`);

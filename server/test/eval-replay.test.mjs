@@ -201,6 +201,7 @@ test('replay: a recording that cannot be read is a failed row; report cells stay
   assert.equal(row.pass, false);
   assert.match(summarize([row]), /## 没通过的[\s\S]*读不了录音/);
   assert.equal(cell('a|b\nc'), 'a\\|b c');
+  assert.equal(cell('<img src=x>[a](b)'), '&lt;img src=x&gt;\\[a\\]\\(b\\)', 'no HTML or link in a report');
 });
 
 test('replay: what each kind must contain to pass', () => {
@@ -293,7 +294,7 @@ test('voiceprint curve: enroll each child from three sentences, score everyone e
   const proto = await scoreTrials(labSamples(protoRoot), embed);
   assert.deepEqual(proto.children, ['__proto__']);
   assert.equal(proto.trials.length, 1);
-  assert.match(curveReport(proto), /一致度：__proto__ /);
+  assert.match(curveReport(proto), /一致度：\\_\\_proto\\_\\_ /);
   // Nobody else recorded: no FAR, and the report asks for other voices instead of blaming enrollment.
   const alone = curveReport({ ...result, trials: result.trials.filter(t => t.genuine) });
   assert.match(alone, /没有别人的录音/);
@@ -314,7 +315,7 @@ test('replay and lab files: plain connections only to this Mac; odd metadata and
   mkdirSync(join(root, 'captured', child, '2026-12-01'), { recursive: true });
   const pcm = audio([[1000, true]]);
   const labels = {};
-  for (const [name, meta] of [['a', { checkedBytes: 31_999 }], ['b', { checkedBytes: 10 ** 9 }], ['c', null], ['d', { checkedBytes: 3200 }]]) {
+  for (const [name, meta] of [['a', { checkedBytes: 31_999 }], ['b', { checkedBytes: 10 ** 9 }], ['c', null], ['d', { checkedBytes: 3200, speakerCheck: 'checked' }], ['e', { speakerCheck: 'not_reached' }]]) {
     const file = join('captured', child, '2026-12-01', `${name}.wav`);
     writeFileSync(join(root, file), Buffer.concat([wavHeader(pcm.length), pcm]));
     writeFileSync(join(root, file.replace('.wav', '.json')), JSON.stringify(meta));
@@ -323,8 +324,9 @@ test('replay and lab files: plain connections only to this Mac; odd metadata and
   labels['captured/nothing.wav'] = null;
   writeFileSync(join(root, 'labels.json'), JSON.stringify(labels));
   const samples = labSamples(root).filter(s => s.source === 'captured');
-  assert.deepEqual(samples.map(s => [s.file.slice(-5), s.checkedBytes ?? null]), [['a.wav', null], ['b.wav', null], ['c.wav', null], ['d.wav', 3200]],
-    'only a whole-sample count inside the audio is used');
+  assert.deepEqual(samples.map(s => [s.file.slice(-5), s.checkedBytes ?? null, s.speakerCheck ?? null]),
+    [['a.wav', null, null], ['b.wav', null, null], ['c.wav', null, null], ['d.wav', 3200, 'checked'], ['e.wav', null, 'not_reached']],
+    'only a whole-sample count inside the audio is used; whether the check ran is kept');
   assert.ok(samples.every(s => s.path.startsWith(root)), 'the path read is the one checked');
   writeFileSync(join(root, 'labels.json'), 'null');
   assert.deepEqual(labSamples(root).filter(s => s.source === 'captured').length, 0);

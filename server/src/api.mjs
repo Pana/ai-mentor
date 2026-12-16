@@ -560,7 +560,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     record(familyId, 'homework', hw.id, 'DELETE');
   }
 
-  route('DELETE', '/v1/children/:id', PARENT, ({ familyId, params }) => transaction(db, () => {
+  route('DELETE', '/v1/children/:id', PARENT, async ({ familyId, params }) => {
+    const answer = transaction(db, () => {
     const child = childIn(familyId, params.id);
     // First, before any file that a rollback could not bring back: if this fails, nothing else has changed.
     recordings?.remove(child.id);
@@ -576,7 +577,10 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
-  }));
+    });
+    await recordings?.settled(uuid(params.id)); // a recording being written when it was deleted is gone too
+    return answer;
+  });
 
   // What the voice teacher remembers about a child (see `saveTeacherMemory`, memory.mjs). The parent reads it, corrects
   // the profile, deletes single points or conversation summaries, or clears all of it. `card` and `sessions` (how many
@@ -670,16 +674,17 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     return { available: Boolean(recordings?.enabled), enabled: !!row?.enabled, days: recordings?.days ?? 0, ...kept };
   };
   route('GET', '/v1/children/:id/recordings', PARENT, ({ familyId, params }) => recordingState(childIn(familyId, params.id).id));
-  route('PUT', '/v1/children/:id/recordings', PARENT, ({ familyId, params, body }) => {
+  route('PUT', '/v1/children/:id/recordings', PARENT, async ({ familyId, params, body }) => {
     const child = childIn(familyId, params.id), enabled = bool(body.enabled);
     q(`INSERT INTO teacher_recording_settings (child_id, family_id, enabled, updated_at) VALUES (?, ?, ?, ?)
       ON CONFLICT (child_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`).run(child.id, familyId, enabled ? 1 : 0, iso());
-    if (!enabled) recordings?.revoke(child.id); // a sentence being heard right now is not saved either
+    if (!enabled) { recordings?.revoke(child.id); await recordings?.settled(child.id); } // a sentence being heard right now is not saved either
     return recordingState(child.id);
   });
-  route('DELETE', '/v1/children/:id/recordings', PARENT, ({ familyId, params }) => {
+  route('DELETE', '/v1/children/:id/recordings', PARENT, async ({ familyId, params }) => {
     const child = childIn(familyId, params.id);
     recordings?.remove(child.id);
+    await recordings?.settled(child.id); // answered only once a write that was under way has removed what it staged
     return recordingState(child.id);
   });
 

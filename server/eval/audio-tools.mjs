@@ -116,7 +116,7 @@ function labFile(root, file, folder, extension) {
  * Everything in a voice lab folder that has a known transcript: prompted recordings, and captured conversation
  * sentences a person labelled. `speaker` is the lab's name for a prompted reader, or `child`/`other` for captured.
  * `path` is the checked file itself. Entries of the wrong shape are skipped.
- * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], before?: string[], after?: string[], prompt?: string, child?: string, checkedBytes?: number}[]}
+ * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], before?: string[], after?: string[], prompt?: string, child?: string, checkedBytes?: number, speakerCheck?: 'checked'|'not_reached'|'off'}[]}
  */
 export function labSamples(root) {
   const out = [];
@@ -153,7 +153,8 @@ export function labSamples(root) {
     const exact = Number.isInteger(checked) && checked > 0 && checked % 2 === 0 && checked <= audioBytes;
     out.push({ file, path, source: 'captured', kind: 'captured', speaker: label.speaker === 'child' ? 'child' : 'other',
       role: label.speaker === 'child' ? 'child' : 'other', said: typeof label.said === 'string' ? label.said : '', keywords: [], child,
-      ...(exact ? { checkedBytes: checked } : {}) });
+      ...(exact ? { checkedBytes: checked } : {}),
+      ...(isObject(meta) && ['checked', 'not_reached', 'off'].includes(meta.speakerCheck) ? { speakerCheck: meta.speakerCheck } : {}) });
   }
   return out.sort((a, b) => a.file.localeCompare(b.file));
 }
@@ -185,6 +186,15 @@ export function writePrivateReport(root, prefix, files) {
   }
   return written;
 }
+
+/**
+ * Text from a label, the recognizer, a file name or an error, shown as itself in a Markdown report: no HTML (an image
+ * tag would be fetched by a preview), no Markdown (a link, emphasis, a code span), no table break (| or a new line).
+ */
+export const plain = value => String(value ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/[\\`*_{}[\]()#+!|~]/g, '\\$&')
+  .replace(/\s*[\r\n]+\s*/g, ' ');
 
 /** Whether this module is the script node was asked to run (a path with spaces or Chinese is percent-encoded in the URL). */
 export const isMain = meta => Boolean(process.argv[1]) && meta.url === pathToFileURL(resolve(process.argv[1])).href;

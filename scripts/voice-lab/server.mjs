@@ -15,6 +15,7 @@
 import { createServer } from 'node:http';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -82,6 +83,8 @@ function prepare() {
 }
 const here = import.meta.dirname;
 const MAX_UPLOAD = 60 * 32_000;
+/** A label's transcript: well over the 1,000 characters the server keeps of what it recognized. */
+const MAX_LABEL = 4000;
 const SPEAKER = /^[\p{Letter}\p{Number}_-]{1,24}$/u;
 /** One reader, one folder: Kid1 and kid1 are the same reader (a Mac's disk does not tell them apart either). */
 const speakerId = value => String(value ?? '').normalize('NFKC').trim().toLowerCase();
@@ -124,26 +127,46 @@ export function promptedIndex(base = root) {
   return [...byFile.values()].filter(row => existsSync(join(base, row.file)));
 }
 
-/** Every captured sentence (a .json beside a .wav under captured/), with its label if there is one. */
-export function capturedList(base = root) {
-  const labels = readJson(join(base, 'labels.json'), {});
-  const out = [];
-  const walk = dir => {
+/**
+ * Every captured sentence (a .json beside a .wav under captured/), with its notes; read without blocking, and a
+ * sidecar only when it is new or changed since the last listing (an export can hold tens of thousands).
+ */
+const sidecars = new Map(); // file → {mtime, meta}
+export async function capturedList(base = root) {
+  const out = [], seen = new Set();
+  const walk = async dir => {
     let entries = [];
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       const full = join(dir, entry.name);
-      if (entry.isDirectory()) walk(full); // a link to a folder is not followed
+      if (entry.isDirectory()) await walk(full); // a link to a folder is not followed
       else if (entry.isFile() && entry.name.endsWith('.json')) {
-        const wav = lstatSync(full.replace(/\.json$/, '.wav'), { throwIfNoEntry: false });
+        const wav = await lstat(full.replace(/\.json$/, '.wav')).catch(() => null);
         if (!wav?.isFile()) continue; // no audio, or a link
         const file = relative(base, full.replace(/\.json$/, '.wav'));
-        out.push({ file, meta: readJson(full, {}), label: labels[file] ?? null });
+        const { mtimeMs } = await lstat(full);
+        let cached = sidecars.get(file);
+        if (!cached || cached.mtime !== mtimeMs) {
+          const meta = await readFile(full, 'utf8').then(JSON.parse).catch(() => ({}));
+          cached = { mtime: mtimeMs, meta: meta && typeof meta === 'object' ? meta : {} };
+          sidecars.set(file, cached);
+        }
+        seen.add(file);
+        out.push({ file, meta: cached.meta });
       }
     }
   };
-  walk(join(base, 'captured'));
+  await walk(join(base, 'captured'));
+  for (const file of sidecars.keys()) if (!seen.has(file)) sidecars.delete(file);
   return out.sort((a, b) => a.file.localeCompare(b.file));
+}
+/** One page of the captured list, with labels: `todo` leaves out labelled ones, except files in `keep` (unsaved edits). */
+async function capturedPage({ offset, limit, todo, keep }) {
+  const labels = readJson(labelsPath, {});
+  const all = (await capturedList()).map(s => ({ ...s, label: labels[s.file] ?? null }));
+  const queue = todo ? all.filter(s => !s.label || keep.has(s.file)) : all;
+  return { root, total: all.length, labelled: all.filter(s => s.label).length, queued: queue.length,
+    sentences: queue.slice(offset, offset + limit) };
 }
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
@@ -205,7 +228,8 @@ export const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/prompted') {
       const speaker = speakerId(url.searchParams.get('speaker')), role = url.searchParams.get('role') === 'adult' ? 'adult' : 'child';
-      const prompt = PROMPTS.find(p => p.id === url.searchParams.get('prompt'));
+      // Only a prompt of this role's list: a child is never filed under an adult-only line, or the other way.
+      const prompt = promptsFor(role).find(p => p.id === url.searchParams.get('prompt'));
       if (!SPEAKER.test(speaker) || !prompt) return send(res, 400, { error: 'bad speaker or prompt' });
       if (roleClash(speaker, role)) return send(res, 409, { error: roleClash(speaker, role) });
       const pcm = await body(req, MAX_UPLOAD);
@@ -221,18 +245,25 @@ export const server = createServer(async (req, res) => {
       appendLine(join(root, 'prompted', 'index.jsonl'), `${JSON.stringify(row)}\n`);
       return send(res, 200, row);
     }
-    if (req.method === 'GET' && url.pathname === '/api/captured') return send(res, 200, { root, sentences: capturedList() });
+    if (req.method === 'GET' && url.pathname === '/api/captured') {
+      const number = (name, fallback, max) => Math.min(max, Math.max(0, Math.floor(Number(url.searchParams.get(name) ?? fallback)) || 0));
+      const keep = new Set(url.searchParams.getAll('keep').slice(0, 200));
+      return send(res, 200, await capturedPage({ offset: number('offset', 0, 1e7), limit: number('limit', 50, 200) || 50,
+        todo: url.searchParams.get('todo') === '1', keep }));
+    }
     if (req.method === 'POST' && url.pathname === '/api/label') {
       if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return send(res, 415, { error: 'json only' });
-      const text = await body(req, 20_000);
+      const text = await body(req, 40_000);
       if (!text) return send(res, 413, { error: 'too large' });
       const { file: asked, said, speaker, tags, skip } = JSON.parse(text.toString('utf8'));
+      // Kept whole: a transcript too long is refused (the page keeps it as an unsaved draft), never cut short.
+      if (String(said ?? '').length > MAX_LABEL) return send(res, 413, { error: `最多 ${MAX_LABEL} 个字` });
       // A captured sentence the lab lists: a WAV with its notes beside it, under its one canonical name.
       const found = labFile(asked, 'captured', '.wav');
       if (!found || !labFile(found.file.replace(/\.wav$/, '.json'), 'captured', '.json')) return send(res, 400, { error: 'bad file' });
       const { file } = found;
       const labels = readJson(labelsPath, {});
-      labels[file] = { said: String(said ?? '').slice(0, 500), speaker: ['child', 'other'].includes(speaker) ? speaker : 'child',
+      labels[file] = { said: String(said ?? ''), speaker: ['child', 'other'].includes(speaker) ? speaker : 'child',
         tags: Array.isArray(tags) ? tags.filter(t => typeof t === 'string').slice(0, 10) : [], skip: Boolean(skip), labelledAt: new Date().toISOString() };
       writeJson(labelsPath, labels);
       return send(res, 200, labels[file]);

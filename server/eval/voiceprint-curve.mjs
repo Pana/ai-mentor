@@ -22,8 +22,8 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { average, CHECK_AFTER_SECONDS, consistency, cosine, createVoiceprint, DEFAULT_THRESHOLD, ENROLL_MAX_SECONDS, ENROLL_MIN_SECONDS,
-  ENROLL_SAMPLES, MIN_CHECK_SECONDS, PCM_BYTES_PER_SECOND } from '../src/voiceprint.mjs';
-import { CHUNK_BYTES, isMain, labSamples, readWav, roomNoise, vadSegments } from './audio-tools.mjs';
+  ENROLL_SAMPLES, MIN_CHECK_SECONDS, PCM_BYTES_PER_SECOND, speakerModelPath } from '../src/voiceprint.mjs';
+import { CHUNK_BYTES, isMain, labSamples, plain, readWav, roomNoise, vadSegments } from './audio-tools.mjs';
 
 /**
  * What the server checks of a sentence it received in `frame`-byte messages: everything up to the message that brings
@@ -45,12 +45,15 @@ export function sentencesOf(recorded) {
 
 /**
  * What the server checked for one recording, sentence by sentence (null: let through unchecked), and whether that is
- * known exactly (captured with `checkedBytes`) or reconstructed.
+ * known exactly or reconstructed. A captured sentence says so itself (`speakerCheck`): checked, on how much
+ * (`checkedBytes`); not reached (the voiceprint was on, the sentence ended first: it went through unchecked); or off
+ * (the voiceprint was not on then: what it would have checked is reconstructed). Older files say nothing: reconstructed.
  */
 function checkedOf(sample) {
   if (sample.source !== 'captured') return { parts: sentencesOf(readWav(sample.path)).map(sentence => checkedPart(sentence)), approximate: false };
   const pcm = readWav(sample.path);
   if (sample.checkedBytes !== undefined) return { parts: [pcm.subarray(0, sample.checkedBytes)], approximate: false };
+  if (sample.speakerCheck === 'not_reached') return { parts: [null], approximate: false };
   return { parts: [checkedPart(pcm)], approximate: true };
 }
 
@@ -141,13 +144,13 @@ export function curveReport({ children, enrolled, skipped = {}, undetected = [],
   const genuine = trials.filter(t => t.genuine), impostor = trials.filter(t => !t.genuine);
   const split = new Set(trials.filter(t => t.pieces > 1).map(t => t.file)).size;
   const approximate = new Set(trials.filter(t => t.approximate).map(t => t.file)).size;
-  const lines = ['# 声纹阈值曲线', '', `孩子 ${children.length} 个（${children.join('、')}），本人的句子 ${genuine.length} 条，别人的句子 ${impostor.length} 条。`,
+  const lines = ['# 声纹阈值曲线', '', `孩子 ${children.length} 个（${children.map(plain).join('、')}），本人的句子 ${genuine.length} 条，别人的句子 ${impostor.length} 条。`,
     `不足 ${MIN_CHECK_SECONDS} 秒、服务器不检查直接放行的：本人 ${genuine.filter(t => !t.checked).length} 条，别人 ${impostor.filter(t => !t.checked).length} 条（都算“听了”）。`,
     `一段录音被判停切成几句、每句分开算的：${split} 段。判停根本没起来、服务器收不到的录音（不计入）：${undetected.length} 段。标成“没人说话”的对话录音（不计入）：${silent.length} 段。`,
     '读句子的录音按固定切句估算：真实对话里，声纹拒绝或识别服务判断说完会让平板重新判停，切法可能不同（这部分看回放评测）。',
     ...(approximate ? [`有 ${approximate} 段对话录音是旧版服务器存的，没记下检查了多长，按 1.5 秒重新切的，分数是近似值。`] : []),
-    ...Object.entries(skipped).map(([child, why]) => `${child} 没算：${why}。`),
-    `录入的三句一致度：${Object.entries(enrolled).map(([child, e]) => `${child} ${e.consistency.toFixed(3)}`).join('，')}；阈值高过它，这个孩子录入就会失败。`, '',
+    ...Object.entries(skipped).map(([child, why]) => `${plain(child)} 没算：${plain(why)}。`),
+    `录入的三句一致度：${Object.entries(enrolled).map(([child, e]) => `${plain(child)} ${e.consistency.toFixed(3)}`).join('，')}；阈值高过它，这个孩子录入就会失败。`, '',
     '| 阈值 | 误拒（孩子的话被丢） | 误收（别人的话被听） | 录入 |', '|---|---|---|---|'];
   for (const p of points) {
     const here = p.threshold === current ? '（现在）' : '';
@@ -172,16 +175,16 @@ export function curveReport({ children, enrolled, skipped = {}, undetected = [],
   const worst = [...scored.filter(t => t.genuine).sort((a, b) => a.score - b.score).slice(0, 5), ...scored.filter(t => !t.genuine).sort((a, b) => b.score - a.score).slice(0, 5)];
   if (worst.length) {
     lines.push('', '## 最容易弄错的', '', '| 孩子 | 录音 | 是本人 | 相似度 |', '|---|---|---|---|');
-    for (const t of worst) lines.push(`| ${t.child} | ${t.file}${t.pieces > 1 ? `（第 ${t.piece}/${t.pieces} 句）` : ''} | ${t.genuine ? '是' : '否'} | ${t.score.toFixed(3)}${t.approximate ? '（近似）' : ''} |`);
+    for (const t of worst) lines.push(`| ${plain(t.child)} | ${plain(t.file)}${t.pieces > 1 ? `（第 ${t.piece}/${t.pieces} 句）` : ''} | ${t.genuine ? '是' : '否'} | ${t.score.toFixed(3)}${t.approximate ? '（近似）' : ''} |`);
   }
-  lines.push('', '## 录入用的句子', '', ...Object.entries(enrolled).map(([child, e]) => `- ${child}：${e.files.join('，')}`));
-  if (undetected.length) lines.push('', '## 判停没起来的录音', '', ...undetected.map(file => `- ${file}`));
-  if (unusable.length) lines.push('', '## 读不了、没算进去的录音', '', ...unusable.map(u => `- ${u.file}：${u.error}`));
+  lines.push('', '## 录入用的句子', '', ...Object.entries(enrolled).map(([child, e]) => `- ${plain(child)}：${e.files.map(plain).join('，')}`));
+  if (undetected.length) lines.push('', '## 判停没起来的录音', '', ...undetected.map(file => `- ${plain(file)}`));
+  if (unusable.length) lines.push('', '## 读不了、没算进去的录音', '', ...unusable.map(u => `- ${plain(u.file)}：${plain(u.error)}`));
   return lines.join('\n');
 }
 
 if (isMain(import.meta)) {
-  const { values } = parseArgs({ options: { lab: { type: 'string' }, model: { type: 'string', default: join('data', 'models', 'speaker-campplus.onnx') },
+  const { values } = parseArgs({ options: { lab: { type: 'string' }, model: { type: 'string', default: speakerModelPath() }, // as the server: SPEAKER_MODEL, else under DATA_DIR
     threshold: { type: 'string', default: process.env.SPEAKER_THRESHOLD || String(DEFAULT_THRESHOLD) }, map: { type: 'string', multiple: true, default: [] } } });
   const current = Number(values.threshold);
   if (!(current > 0 && current < 1)) { console.error('--threshold must be between 0 and 1.'); process.exit(2); }

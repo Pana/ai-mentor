@@ -4,7 +4,7 @@ import { createHanzi } from './hanzi.mjs';
 import { createPoems } from './poems.mjs';
 import { createVolcAsr } from './volc-asr.mjs';
 import { createVolcTts } from './volc-tts.mjs';
-import { createVoiceprint, DEFAULT_THRESHOLD, parseKey } from './voiceprint.mjs';
+import { createVoiceprint, DEFAULT_THRESHOLD, parseKey, speakerModelPath } from './voiceprint.mjs';
 import { createRecordings } from './recordings.mjs';
 import { join } from 'node:path';
 
@@ -12,7 +12,7 @@ const model = { apiUrl: process.env.MODEL_API_URL, apiKey: process.env.MODEL_API
   jsonMode: process.env.MODEL_JSON_MODE !== 'false' };
 // 小熊老师 voiceprint (只听孩子的声音): off unless the speaker model is installed (scripts/fetch-speaker-model.sh) and
 // VOICEPRINT_KEY is set. Says why it is off only when one of them was configured.
-const voiceprint = await createVoiceprint({ modelPath: process.env.SPEAKER_MODEL || join(process.env.DATA_DIR || './data', 'models', 'speaker-campplus.onnx'),
+const voiceprint = await createVoiceprint({ modelPath: speakerModelPath(),
   key: parseKey(process.env.VOICEPRINT_KEY), threshold: Number(process.env.SPEAKER_THRESHOLD || DEFAULT_THRESHOLD),
   quiet: !process.env.SPEAKER_MODEL && !process.env.VOICEPRINT_KEY });
 // Saved conversation audio (保存对话录音) for testing: off unless TEACHER_RECORDINGS_DAYS is set, and then only for a
@@ -59,13 +59,13 @@ const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (pro
 // a minute after start and then every 6 hours. At least an hour, so a slow save is never cut short.
 const graceHours = Number(process.env.FILE_SWEEP_GRACE_HOURS);
 const fileGraceMs = Number.isFinite(graceHours) && graceHours > 0 ? Math.max(1, graceHours) * 3600_000 : FILE_GRACE_MS;
-const sweepFiles = () => {
+const sweepFiles = async () => {
   try {
     const { files, bytes } = api.sweepFiles({ graceMs: fileGraceMs });
     if (files) console.log(`Removed ${files} unused uploads (${Math.round(bytes / 1024)} KB)`);
   } catch (error) { console.error('Unused upload cleanup failed:', error.message); }
   try {
-    const { files, bytes } = recordings.sweep();
+    const { files, bytes } = await recordings.sweep();
     if (files) console.log(`Removed ${files} old teacher recording files (${Math.round(bytes / 1024)} KB)`);
   } catch (error) { console.error('Teacher recording cleanup failed:', error.message); }
 };
