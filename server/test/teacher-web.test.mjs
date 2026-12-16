@@ -9,6 +9,7 @@ import { createGateway } from '../src/gateway.mjs';
 import { createApi } from '../src/api.mjs';
 import { columnCalc, shown } from '../../web/teacher/calc.mjs';
 import { VoiceActivityDetector, levelOf } from '../../web/teacher/vad.mjs';
+import { readBuildInfo } from '../src/build-info.mjs';
 
 const bootstrapToken = 'parent-bootstrap-token-not-a-secret';
 
@@ -69,7 +70,9 @@ test('teacher web page is served with a CSP, and the WebSocket accepts a device 
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-type'), /text\/html/);
   assert.match(page.headers.get('content-security-policy'), new RegExp(`connect-src 'self' ws://${host} wss://${host};`));
-  assert.match(await page.text(), /小熊老师/);
+  const html = await page.text();
+  assert.match(html, /小熊老师/);
+  assert.match(html, /id="debug-bar"[^>]*hidden/, 'debug bar stays hidden unless ?debug=1 is requested');
   const module = await fetch(`http://${host}/teacher/app.mjs`);
   assert.match(module.headers.get('content-type'), /text\/javascript/);
   assert.equal((await fetch(`http://${host}/teacher`, { redirect: 'manual' })).status, 301);
@@ -109,4 +112,13 @@ test('vad: a sentence ends in a noisy room, where the level never falls back to 
   for (let i = 0; i < 30; i++) { const e = vad.process(-50, 40); if (e) ends.push([e, i]); } // the hum is 12 dB above the floor
   assert.equal(ends[0]?.[0], 'end', 'the voice dropped 18 dB: the sentence is over');
   assert.ok(ends[0][1] * 40 <= 1000, `ended after ${ends[0][1] * 40} ms of hum`);
+});
+
+test('build-info: reads git commit and branch, and honors env overrides', () => {
+  const fromGit = readBuildInfo();
+  assert.match(fromGit.commit, /^[0-9a-f]{7,}$/);
+  assert.ok(fromGit.branch.length > 0);
+  assert.deepEqual(readBuildInfo({ cwd: tmpdir(), env: { BUILD_COMMIT: 'deadbeef', BUILD_BRANCH: 'main' } }),
+    { commit: 'deadbeef', branch: 'main' });
+  assert.deepEqual(readBuildInfo({ cwd: tmpdir(), env: {} }), { commit: '', branch: '' });
 });

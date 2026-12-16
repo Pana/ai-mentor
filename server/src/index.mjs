@@ -5,6 +5,7 @@ import { createPoems } from './poems.mjs';
 import { createVolcAsr } from './volc-asr.mjs';
 import { createVolcTts } from './volc-tts.mjs';
 import { createVoiceprint, DEFAULT_THRESHOLD, parseKey } from './voiceprint.mjs';
+import { readBuildInfo } from './build-info.mjs';
 import { join } from 'node:path';
 
 const model = { apiUrl: process.env.MODEL_API_URL, apiKey: process.env.MODEL_API_KEY, model: process.env.MODEL_NAME,
@@ -41,11 +42,12 @@ function teacherVision() {
   const name = env.TEACHER_VISION_MODEL || env.MODEL_VISION_NAME || (env.MODEL_SUPPORTS_IMAGES === 'false' ? '' : model.model);
   return { apiUrl: model.apiUrl, apiKey: model.apiKey, model: name, thinking: env.TEACHER_VISION_THINKING || 'disabled' };
 }
+const build = readBuildInfo();
 const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (process.env.DATA_DIR || './data') + '/android-updates', token: process.env.TUTOR_DEVICE_TOKEN, ...model,
   visionModel: process.env.MODEL_VISION_NAME || '', imagesSupported: process.env.MODEL_SUPPORTS_IMAGES !== 'false',
   voice: { token: process.env.TUTOR_DEVICE_TOKEN, mock: process.env.VOICE_MOCK === 'true' }, api, hanzi, poems,
   teacher: { asr, tts, model: { apiUrl: model.apiUrl, apiKey: model.apiKey, model: process.env.TEACHER_MODEL_NAME || model.model,
-    thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(), log: process.env.TEACHER_LOG === '1', voiceprint } });
+    thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(), log: process.env.TEACHER_LOG === '1', voiceprint, build } });
 // Uploads nothing refers to (pictures of a save that failed half way) are removed after FILE_SWEEP_GRACE_HOURS, checked
 // a minute after start and then every 6 hours. At least an hour, so a slow save is never cut short.
 const graceHours = Number(process.env.FILE_SWEEP_GRACE_HOURS);
@@ -60,7 +62,8 @@ setTimeout(sweepFiles, 60_000).unref();
 setInterval(sweepFiles, 6 * 3600_000).unref();
 const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 8787);
-server.listen(port, host, () => console.log(`LittleBear gateway listening on ${host}:${port}`));
+const versionTag = build.commit ? ` (${build.branch ? `${build.branch}@` : ''}${build.commit})` : '';
+server.listen(port, host, () => console.log(`LittleBear gateway listening on ${host}:${port}${versionTag}`));
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   const exit = () => { try { api.close(); hanzi.close(); poems.close(); } catch { /* already closed */ } process.exit(0); };
   server.close(exit);

@@ -132,11 +132,11 @@ test('Volc ASR stream queues audio until open, reports interim text and resolves
   assert.equal(frames.length, 4, 'full request, two audio packets, last packet');
 });
 
-async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withModel = true, vision, timings = [] } = {}) {
+async function setup(t, { fetchImpl, asr = null, tts = null, mock = false, withModel = true, vision, build, timings = [] } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-teacher-'));
   const api = createApi({ dataDir, bootstrapToken });
   const server = createGateway({ token: tutorToken, api, voice: { mock },
-    teacher: { asr, tts, model: withModel ? model : {}, ...(vision ? { vision } : {}), timing: record => timings.push(record) } }, { fetchImpl });
+    teacher: { asr, tts, model: withModel ? model : {}, ...(vision ? { vision } : {}), ...(build ? { build } : {}), timing: record => timings.push(record) } }, { fetchImpl });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `127.0.0.1:${server.address().port}`;
@@ -506,4 +506,32 @@ test('teacher session: a skill question is checked by the program, recorded in t
   assert.deepEqual(practice.points.map(p => [p.point, p.attempts, p.wrong, p.weak, p.lastWrong]), [['乘法口诀 3×7', 2, 1, true, '24']]);
   assert.deepEqual(practice.weak.map(p => p.point), ['乘法口诀 3×7']);
   assert.deepEqual(practice.marks, { times_table: { '3x7': 'weak' } }, 'the parent page draws the same table');
+});
+
+test('teacher session: debug mode includes build info and streams per-turn timings without words', async t => {
+  const fetchImpl = async () => new Response(sse(['{"speech":"我们来一起算。","board":[],"await":true}\n']));
+  const { connect, childId } = await setup(t, { fetchImpl, build: { commit: 'abc1234', branch: 'main' } });
+
+  const plain = await connect();
+  plain.send({ type: 'session.start', childId });
+  const plainReady = await plain.until(e => e.type === 'session.ready');
+  assert.equal(plainReady.build, undefined, 'normal clients do not receive debug build metadata');
+  plain.send({ type: 'input.text', text: '38 加 27', turn: 1 });
+  await plain.until(e => e.type === 'response.done');
+  assert.equal(plain.events.some(e => e.type === 'turn.timing'), false, 'normal clients do not receive turn.timing');
+
+  const debug = await connect();
+  debug.send({ type: 'session.start', childId, debug: true });
+  const debugReady = await debug.until(e => e.type === 'session.ready');
+  assert.deepEqual(debugReady.build, {
+    commit: 'abc1234', branch: 'main', model: 'test-model', thinking: 'disabled',
+    asr: false, tts: false, ttsVoice: '', voiceprint: false
+  });
+  debug.send({ type: 'input.text', text: '38 加 27', turn: 1 });
+  const timingEvent = await debug.until(e => e.type === 'turn.timing');
+  assert.equal(timingEvent.timing.kind, 'text');
+  assert.equal(timingEvent.timing.result, 'done');
+  assert.equal(timingEvent.timing.segments, 1);
+  assert.equal(typeof timingEvent.timing.total, 'number');
+  assert.doesNotMatch(JSON.stringify(timingEvent), /38 加 27|我们来一起算/, 'timings never carry conversation words');
 });
