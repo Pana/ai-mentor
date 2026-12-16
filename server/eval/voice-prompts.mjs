@@ -5,10 +5,11 @@
 //   noise    no words at all (cough, clap, door): must not become a turn or interrupt the teacher
 //   voice    free speech for the voiceprint: the child, and other family members who must not be heard
 // `said` is the reference transcript (what a person typing it out would write); `keywords` must come through
-// recognition; `show` is what the screen shows when it differs from `said` (stage directions for pauses and noise).
+// recognition; `show` is what the screen shows when it differs from `said` (stage directions for pauses and noise);
+// `after` (pause prompts) is what comes after the pause, which must be in the one transcript for the prompt to pass.
 // The texts only: no recordings are ever kept in the repository.
 
-/** @typedef {{id: string, kind: 'asr'|'pause'|'short'|'noise'|'voice', said: string, show?: string, keywords?: string[], who?: 'child'|'adult'|'any'}} Prompt */
+/** @typedef {{id: string, kind: 'asr'|'pause'|'short'|'noise'|'voice', said: string, show?: string, keywords?: string[], after?: string[], who?: 'child'|'adult'|'any'}} Prompt */
 
 /** @type {Prompt[]} */
 export const PROMPTS = [
@@ -45,14 +46,14 @@ export const PROMPTS = [
   { id: 'asr-27', kind: 'asr', said: '为什么天是蓝色的' },
   { id: 'asr-28', kind: 'asr', said: '你再说一遍我没听清' },
   // Thinking pauses inside one sentence: hold for about two seconds at the dots.
-  { id: 'pause-01', kind: 'pause', said: '三十八加二十七等于六十五', show: '三十八加二十七等于……（停两秒）……六十五', keywords: ['65'] },
-  { id: 'pause-02', kind: 'pause', said: '这个字是燕子的燕', show: '这个字是……（停两秒）……燕子的燕', keywords: ['燕'] },
-  { id: 'pause-03', kind: 'pause', said: '我觉得应该是先算个位再算十位', show: '我觉得应该是……（停两秒）……先算个位再算十位' },
-  { id: 'pause-04', kind: 'pause', said: '七八五十六', show: '七八……（停一秒）……五十六', keywords: ['56'] },
-  { id: 'pause-05', kind: 'pause', said: '床前明月光疑是地上霜', show: '床前明月光……（停一秒半）……疑是地上霜' },
-  { id: 'pause-06', kind: 'pause', said: '嗯我想想是四十二', show: '嗯……我想想……（停两秒）……是四十二', keywords: ['42'] },
-  { id: 'pause-07', kind: 'pause', said: '一二三四五六七八九十', show: '一、二、三……（慢慢数，每个数停半秒）……十' },
-  { id: 'pause-08', kind: 'pause', said: '老师这道题我做到一半就不会了', show: '老师……这道题我做到一半……（停两秒）……就不会了' },
+  { id: 'pause-01', kind: 'pause', said: '三十八加二十七等于六十五', show: '三十八加二十七等于……（停两秒）……六十五', keywords: ['65'], after: ['65'] },
+  { id: 'pause-02', kind: 'pause', said: '这个字是燕子的燕', show: '这个字是……（停两秒）……燕子的燕', keywords: ['燕'], after: ['燕子的燕'] },
+  { id: 'pause-03', kind: 'pause', said: '我觉得应该是先算个位再算十位', show: '我觉得应该是……（停两秒）……先算个位再算十位', after: ['十位'] },
+  { id: 'pause-04', kind: 'pause', said: '七八五十六', show: '七八……（停一秒）……五十六', keywords: ['56'], after: ['56'] },
+  { id: 'pause-05', kind: 'pause', said: '床前明月光疑是地上霜', show: '床前明月光……（停一秒半）……疑是地上霜', after: ['地上霜'] },
+  { id: 'pause-06', kind: 'pause', said: '嗯我想想是四十二', show: '嗯……我想想……（停两秒）……是四十二', keywords: ['42'], after: ['42'] },
+  { id: 'pause-07', kind: 'pause', said: '一、二、三、四、五、六、七、八、九、十', show: '一、二、三……（慢慢数，每个数停半秒）……十', after: ['9', '10'] },
+  { id: 'pause-08', kind: 'pause', said: '老师这道题我做到一半就不会了', show: '老师……这道题我做到一半……（停两秒）……就不会了', after: ['不会了'] },
   // Short answers.
   { id: 'short-01', kind: 'short', said: '对', keywords: ['对'] },
   { id: 'short-02', kind: 'short', said: '不对' },

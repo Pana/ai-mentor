@@ -23,7 +23,7 @@ import { TeacherAudio } from './audio.mjs';
  * in another voice (`input.rejected`) the way noise is dropped.
  */
 /** No recognized words this long after the mic heard “speech”: it was noise, so stop listening to it. */
-const NO_WORDS_MS = 4000;
+export const NO_WORDS_MS = 4000;
 /** How long enrollment waits for the server to start or to take a sentence before giving up. */
 const ENROLL_WAIT_MS = 15_000;
 

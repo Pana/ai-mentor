@@ -21,17 +21,22 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { VoiceActivityDetector } from '../../web/teacher/vad.mjs';
-import { CHUNK_MS, chunksOf, labSamples, levelOfChunk, percentile, PREROLL_CHUNKS, readWav, roomNoise, speechBounds } from './audio-tools.mjs';
-import { cer, corpusCer, keywordHits } from './text-score.mjs';
+import { NO_WORDS_MS } from '../../web/teacher/session.mjs';
+import { CHUNK_MS, chunksOf, isMain, labSamples, levelOfChunk, percentile, PREROLL_CHUNKS, readWav, roomNoise, speechBounds,
+  writePrivateReport } from './audio-tools.mjs';
+import { cer, corpusCer, keywordHits, normalize } from './text-score.mjs';
 
 const LEAD_MS = 600, TRAIL_MS = 2500;
-const NO_WORDS_MS = 4000; // web/teacher/session.mjs: a sentence with no words after this long is dropped
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const until = async (predicate, ms) => { const end = Date.now() + ms; while (!predicate()) { if (Date.now() > end) return false; await sleep(5); } return true; };
+const hasWords = text => Boolean(String(text ?? '').trim());
 
 /**
  * Sends one recording through a fresh conversation and reports what happened. Times are in the recording's own
  * milliseconds (`speed` > 1 sends faster than real time, for tests; latencies are then scaled back).
+ * Each sentence sent is followed by turn number: its words (or an empty answer), the reply the server started for it,
+ * and that reply's first audio. What did not come back in time is listed in `incomplete`, errors in `errors`.
  */
 export async function replayOne(sample, { url, token, childId, speed = 1, full = false, timeoutMs = 20_000 }) {
   const pcm = readWav(sample.path);
@@ -39,85 +44,123 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
   const bounds = speechBounds(pcm);
   const speechEnd = bounds ? bounds.endMs + LEAD_MS : null;
   const out = { file: sample.file, source: sample.source, kind: sample.kind, speaker: sample.speaker, said: sample.said,
-    seconds: +(pcm.length / 32_000).toFixed(2), utterances: 0, finals: [], empties: 0, cancels: 0, rejected: 0, ends: [], error: null };
+    after: sample.after ?? [], seconds: +(pcm.length / 32_000).toFixed(2), utterances: 0, finals: [], empties: 0, cancels: 0,
+    rejected: 0, ends: [], errors: [], incomplete: [], error: null };
 
   const ws = new WebSocket(url, ['littlebear.teacher.v1', `littlebear.token.${token}`]);
   ws.binaryType = 'arraybuffer';
   let started = 0;
   const now = () => (Date.now() - started) * speed;
-  const events = [];
-  // The reply that counts is the one to the last words heard: a sentence cut in two gets a reply to each piece.
-  let firstAudio = null, replyDone = false, speechEndFromServer = false, latestResponse = null;
+  const send = value => ws.send(JSON.stringify(value));
+  let ready = false, sessionError = null;
+
+  // The tablet's side: the detector, the sentence being sent, and what came back for each turn.
+  const detector = new VoiceActivityDetector();
+  const preroll = [];
+  let speaking = false, turn = 0, startedAt = 0, wordsInSentence = false;
+  /** @type {Map<number, {turn: number, by: string, at: number, final?: {text: string, at: number}, empty?: boolean, error?: string, response?: number, firstAudio?: number, done?: boolean}>} */
+  const turns = new Map();
+  const responses = new Map(); // reply number (as in audio frames, 16 bits) → turn
+  const endSentence = by => {
+    speaking = false; turn += 1;
+    const record = { turn, by, at: now() };
+    turns.set(turn, record); out.ends.push(record);
+    send({ type: 'input.audio.end', turn });
+  };
+  /** Drops the sentence being heard, as the tablet does (`#cancelHearing`): the detector starts over. */
+  const cancelSentence = () => {
+    send({ type: 'input.audio.cancel' });
+    detector.reset(); preroll.length = 0; speaking = false; out.cancels += 1;
+  };
+  const latestTurnWithWords = () => [...turns.values()].reverse().find(record => hasWords(record.final?.text));
+
   ws.onmessage = ({ data }) => {
     if (typeof data !== 'string') {
-      // Audio frames start with the reply's number (2 bytes, big-endian); an older reply's audio does not count.
+      // Audio frames start with the reply's number (2 bytes, big-endian).
       const response = new DataView(data).getUint16(0);
-      if (latestResponse !== null && response === (latestResponse & 0xffff) && firstAudio === null) firstAudio = now();
+      const record = turns.get(responses.get(response));
+      if (record && record.firstAudio === undefined) {
+        record.firstAudio = now();
+        if (!full) send({ type: 'response.cancel', response: record.response }); // one frame is enough to time it
+      }
       return;
     }
     const event = JSON.parse(data);
-    events.push(event);
-    if (event.type === 'input.speech_end') speechEndFromServer = true;
-    else if (event.type === 'response.start') { latestResponse = event.response; firstAudio = null; replyDone = false; }
-    else if (event.type === 'input.transcript.final') { out.finals.push({ turn: event.turn, text: event.text, at: now() }); latestResponse = null; firstAudio = null; replyDone = false; }
-    else if (event.type === 'input.transcript.empty') out.empties += 1;
-    else if (event.type === 'input.rejected') out.rejected += 1;
-    else if ((event.type === 'response.done' && event.response === latestResponse) || (event.type === 'error' && out.finals.length)) replyDone = true;
-    else if (event.type === 'error' && !out.error) out.error = event.code;
+    switch (event.type) {
+      case 'session.ready': ready = true; break;
+      case 'input.transcript.partial': if (speaking && hasWords(event.text)) wordsInSentence = true; break;
+      // The recognizer heard the end: the tablet ends the sentence at once, not at its next mic chunk.
+      case 'input.speech_end': if (speaking) { detector.reset(); preroll.length = 0; endSentence('asr'); } break;
+      // Another voice (voiceprint): the tablet drops the sentence and listens afresh.
+      case 'input.rejected': out.rejected += 1; if (speaking) cancelSentence(); break;
+      case 'input.transcript.final': {
+        const record = turns.get(event.turn);
+        const final = { turn: event.turn, text: event.text, at: now() };
+        out.finals.push(final);
+        if (record) record.final = final;
+        break;
+      }
+      case 'input.transcript.empty': out.empties += 1; if (turns.has(event.turn)) turns.get(event.turn).empty = true; break;
+      case 'response.start': {
+        const record = turns.get(event.turn);
+        if (record) { record.response = event.response; responses.set(event.response & 0xffff, event.turn); }
+        break;
+      }
+      case 'response.done': { const record = turns.get(responses.get(event.response & 0xffff)); if (record) record.done = true; break; }
+      case 'error': {
+        if (!ready) { sessionError = event.code; break; }
+        // Recognition errors name their turn; a model error belongs to the latest reply.
+        const record = turns.get(event.turn) ?? latestTurnWithWords();
+        out.errors.push({ code: event.code, turn: record?.turn ?? null });
+        if (record) record.error = event.code;
+        break;
+      }
+      default: break;
+    }
   };
-  const until = async (predicate, ms) => { const end = Date.now() + ms; while (!predicate()) { if (Date.now() > end) return false; await sleep(5); } return true; };
   try {
     await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('could not connect')); ws.onclose = event => reject(new Error(`closed ${event.code}`)); });
-    ws.send(JSON.stringify({ type: 'session.start', childId }));
-    if (!await until(() => events.some(e => e.type === 'session.ready' || e.type === 'error'), 10_000) || !events.some(e => e.type === 'session.ready')) {
-      throw new Error(`session did not start: ${events.find(e => e.type === 'error')?.code ?? 'timeout'}`);
-    }
+    send({ type: 'session.start', childId });
+    if (!await until(() => ready || sessionError, 10_000) || !ready) throw new Error(`session did not start: ${sessionError ?? 'timeout'}`);
 
-    const detector = new VoiceActivityDetector();
-    const preroll = [];
-    let speaking = false, turn = 0, startedAt = 0, heardWords = false, partials = 0, partialsBefore = 0;
-    const endSentence = by => {
-      speaking = false; turn += 1;
-      out.ends.push({ turn, by, at: now() });
-      ws.send(JSON.stringify({ type: 'input.audio.end', turn }));
-    };
     started = Date.now();
     const chunks = chunksOf(audio);
     for (let i = 0; i < chunks.length; i++) {
       const due = started + ((i + 1) * CHUNK_MS) / speed; // a mic delivers a chunk once its 40 ms have passed
       if (due > Date.now()) await sleep(due - Date.now());
       const chunk = chunks[i];
-      partials = events.filter(e => e.type === 'input.transcript.partial' && String(e.text ?? '').trim()).length;
-      if (speaking && speechEndFromServer) { detector.reset(); preroll.length = 0; endSentence('asr'); }
-      speechEndFromServer = false;
       const wasSpeaking = speaking;
       const event = detector.process(levelOfChunk(chunk), CHUNK_MS);
       if (event === 'start') {
-        speaking = true; out.utterances += 1; startedAt = i * CHUNK_MS; partialsBefore = partials; heardWords = false;
+        speaking = true; out.utterances += 1; startedAt = i * CHUNK_MS; wordsInSentence = false;
         for (const earlier of preroll) ws.send(earlier);
         preroll.length = 0;
         ws.send(chunk);
-      } else if (wasSpeaking && event !== 'end' && speaking) {
+      } else if (wasSpeaking && speaking && event !== 'end') {
         ws.send(chunk);
-        if (partials > partialsBefore) heardWords = true;
-        if (!heardWords && i * CHUNK_MS - startedAt >= NO_WORDS_MS) { // no words: dropped like a cough
-          ws.send(JSON.stringify({ type: 'input.audio.cancel' })); detector.reset(); speaking = false; out.cancels += 1;
-        }
-      } else if (event === 'end' && wasSpeaking) {
-        endSentence('mic');
-      } else {
+        if (!wordsInSentence && i * CHUNK_MS - startedAt >= NO_WORDS_MS) cancelSentence(); // no words: dropped like a cough
+      } else if (event === 'end' && wasSpeaking && speaking) {
+        endSentence('mic'); // the chunk that ended it is not sent
+      } else if (!speaking) {
         preroll.push(chunk);
         if (preroll.length > PREROLL_CHUNKS) preroll.shift();
       }
     }
     if (speaking) endSentence('mic');
-    // Every sentence sent gets words or an empty answer; a reply is waited for until its first audio.
-    await until(() => out.finals.length + out.empties >= out.ends.length, timeoutMs / speed);
-    if (out.finals.length) {
-      await until(() => firstAudio !== null || replyDone, timeoutMs / speed);
-      if (!full) ws.send(JSON.stringify({ type: 'response.cancel' }));
-      else await until(() => replyDone, 60_000);
+
+    // Every sentence sent gets words, an empty answer or an error.
+    const answered = record => record.final || record.empty || record.error;
+    if (!await until(() => [...turns.values()].every(answered), timeoutMs / speed)) {
+      for (const record of turns.values()) if (!answered(record)) out.incomplete.push(`第 ${record.turn} 句没有识别结果`);
     }
+    // Every sentence with words gets a reply: its first audio, or the reply ends (or fails) without any.
+    const spoken = [...turns.values()].filter(record => hasWords(record.final?.text));
+    const replied = record => record.firstAudio !== undefined || record.done || record.error;
+    if (!await until(() => spoken.every(replied), timeoutMs / speed)) {
+      for (const record of spoken) if (!replied(record)) out.incomplete.push(`第 ${record.turn} 句没有等到回复`);
+    }
+    for (const record of spoken) if (record.done && record.firstAudio === undefined && !record.error) out.incomplete.push(`第 ${record.turn} 句的回复没有声音`);
+    if (full && !await until(() => spoken.every(record => record.done || record.error), 60_000)) out.incomplete.push('回复没有说完');
   } catch (error) {
     out.error = error.message;
   } finally {
@@ -126,27 +169,45 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
 
   out.heard = out.finals.map(f => f.text).join('');
   const score = cer(sample.said, out.heard);
-  Object.assign(out, { cer: score.cer, errors: score.errors, length: score.length, keywords: keywordHits(sample.keywords, out.heard) });
-  const lastEnd = out.ends.at(-1), lastFinal = out.finals.at(-1);
-  if (speechEnd !== null && lastEnd && lastFinal) {
-    out.endpointMs = Math.round(lastEnd.at - speechEnd);
-    out.endpointBy = lastEnd.by;
-    out.asrMs = Math.round(lastFinal.at - lastEnd.at);
-    if (firstAudio !== null) { out.feltMs = Math.round(firstAudio - speechEnd); out.replyMs = Math.round(firstAudio - lastFinal.at); }
+  Object.assign(out, { cer: score.cer, charErrors: score.errors, length: score.length, keywords: keywordHits(sample.keywords, out.heard) });
+  // Latency belongs to the last sentence, and only when that sentence was heard and answered.
+  const last = out.ends.at(-1);
+  if (speechEnd !== null && last && hasWords(last.final?.text)) {
+    out.endpointMs = Math.round(last.at - speechEnd);
+    out.endpointBy = last.by;
+    out.asrMs = Math.round(last.final.at - last.at);
+    if (last.firstAudio !== undefined) { out.feltMs = Math.round(last.firstAudio - speechEnd); out.replyMs = Math.round(last.firstAudio - last.final.at); }
   }
+  out.ends = out.ends.map(({ turn: n, by, at }) => ({ turn: n, by, at }));
   out.pass = passes(out);
   return out;
 }
 
-/** Whether a recording did what its kind is for. */
+/** Recordings that should produce no words: noise, and a captured sentence labelled as having no speech. */
+const silent = result => result.kind === 'noise' || (result.source === 'captured' && !normalize(result.said));
+
+/** Whether a recording did what its kind is for; one that did not finish (error, timeout) never passes. */
 export function passes(result) {
-  if (result.error) return false;
-  const words = result.finals.filter(f => String(f.text ?? '').trim()).length;
-  switch (result.kind) {
-    case 'noise': return words === 0;
-    case 'pause': return result.ends.length === 1 && words === 1;
-    default: return words >= 1;
+  if (result.error || result.errors.length || result.incomplete.length) return false;
+  const words = result.finals.filter(f => hasWords(f.text)).length;
+  if (silent(result)) return words === 0;
+  if (result.kind === 'pause') {
+    // One turn, and it holds what came after the pause (a prefix alone means the rest was lost).
+    return result.ends.length === 1 && words === 1 && keywordHits(result.after, result.heard).missed.length === 0;
   }
+  return words >= 1;
+}
+
+/** Why a recording failed, for the report: errors first, then a rejected voice, then a sentence dropped for having no words. */
+function failureNote(result) {
+  if (result.error) return result.error;
+  if (result.errors.length) return result.errors.map(e => e.code).join('，');
+  if (result.incomplete.length) return result.incomplete.join('；');
+  if (result.rejected) return '声纹拒绝';
+  if (result.cancels) return '没有字被丢掉';
+  if (result.kind === 'pause' && result.ends.length > 1) return `一句被切成了 ${result.ends.length} 句`;
+  if (result.kind === 'pause') return '停顿后面的话没识别出来';
+  return '';
 }
 
 const ms = value => (value === null || value === undefined ? '—' : `${(value / 1000).toFixed(2)} s`);
@@ -160,11 +221,12 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
   const kinds = [...new Set(results.map(r => r.kind))];
   for (const kind of kinds) {
     const group = results.filter(r => r.kind === kind);
-    const spoken = group.filter(r => r.kind !== 'noise');
+    const spoken = group.filter(r => !silent(r));
     const keywords = spoken.flatMap(r => [...(r.keywords?.found ?? []).map(() => 1), ...(r.keywords?.missed ?? []).map(() => 0)]);
     const split = spoken.filter(r => r.ends.length > 1).length;
-    const noiseTurns = kind === 'noise' ? group.filter(r => r.finals.some(f => String(f.text ?? '').trim())).length : null;
-    lines.push(`| ${KIND_NAMES[kind] ?? kind} | ${group.length} | ${pct(group.filter(r => r.pass).length, group.length)} | ${spoken.length ? `${(corpusCer(spoken.map(r => ({ said: r.said, heard: r.heard }))) * 100).toFixed(1)}%` : '—'} | ${keywords.length ? pct(keywords.filter(Boolean).length, keywords.length) : '—'} | ${spoken.length ? `${split} / ${spoken.length}` : '—'} | ${noiseTurns === null ? '—' : `${noiseTurns} / ${group.length}`} |`);
+    const quiet = group.filter(silent);
+    const noiseTurns = quiet.length ? quiet.filter(r => r.finals.some(f => hasWords(f.text))).length : null;
+    lines.push(`| ${KIND_NAMES[kind] ?? kind} | ${group.length} | ${pct(group.filter(r => r.pass).length, group.length)} | ${spoken.length ? `${(corpusCer(spoken.map(r => ({ said: r.said, heard: r.heard }))) * 100).toFixed(1)}%` : '—'} | ${keywords.length ? pct(keywords.filter(Boolean).length, keywords.length) : '—'} | ${spoken.length ? `${split} / ${spoken.length}` : '—'} | ${noiseTurns === null ? '—' : `${noiseTurns} / ${quiet.length}`} |`);
   }
   const timed = results.filter(r => r.feltMs !== undefined);
   lines.push('', '## 延迟（从真正说完算起）', '', `有回复声音的 ${timed.length} 条。说完判断由麦克风还是识别服务做出：${timed.filter(r => r.endpointBy === 'mic').length} / ${timed.filter(r => r.endpointBy === 'asr').length}。`, '',
@@ -179,13 +241,13 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
   if (failed.length) {
     lines.push('', '## 没通过的', '', '| 录音 | 类别 | 实际说的 | 识别出的 | 分成几句 | 说明 |', '|---|---|---|---|---|---|');
     for (const r of failed) {
-      lines.push(`| ${r.file} | ${KIND_NAMES[r.kind] ?? r.kind} | ${r.said || '（无）'} | ${r.finals.map(f => f.text).join(' / ') || '（无）'} | ${r.ends.length} | ${r.error ?? (r.rejected ? '声纹拒绝' : r.cancels ? '没有字被丢掉' : '')} |`);
+      lines.push(`| ${r.file} | ${KIND_NAMES[r.kind] ?? r.kind} | ${r.said || '（无）'} | ${r.finals.map(f => f.text).join(' / ') || '（无）'} | ${r.ends.length} | ${failureNote(r)} |`);
     }
   }
   return lines.join('\n');
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta)) {
   const { values } = parseArgs({ options: { lab: { type: 'string' }, url: { type: 'string' }, setup: { type: 'string' },
     child: { type: 'string' }, kind: { type: 'string' }, source: { type: 'string' }, limit: { type: 'string' }, full: { type: 'boolean', default: false } } });
   const root = resolve((values.lab ?? join(homedir(), 'littlebear-voice-lab')).replace(/^~(?=$|\/)/, homedir()));
@@ -201,12 +263,18 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const { deviceToken } = await call('POST', '/v1/devices/bootstrap', null, { token: process.env.PARENT_BOOTSTRAP_TOKEN ?? '', deviceId: randomUUID(), name: '回放评测' });
     const childId = randomUUID();
     await call('PUT', `/v1/children/${childId}`, deviceToken, { name: '回放测试', grade: 2 });
-    mkdirSync(root, { recursive: true });
+    mkdirSync(root, { recursive: true, mode: 0o700 });
     writeFileSync(saved, `${JSON.stringify({ url: `${base.replace(/^http/, 'ws')}/v1/teacher`, token: deviceToken, childId }, null, 2)}\n`, { mode: 0o600 });
     console.log(`Ready: ${saved}. Now run: node eval/replay.mjs`);
     process.exit(0);
   }
   const stored = existsSync(saved) ? JSON.parse(readFileSync(saved, 'utf8')) : {};
+  // The saved token belongs to the server it was made on: another server gets it only from REPLAY_TOKEN.
+  const origin = value => { try { return new URL(value).origin; } catch { return null; } };
+  if (values.url && stored.url && origin(values.url) !== origin(stored.url) && !process.env.REPLAY_TOKEN) {
+    console.error(`${saved} is for ${origin(stored.url)}. For ${origin(values.url)}, set REPLAY_TOKEN (and --child).`);
+    process.exit(2);
+  }
   const token = process.env.REPLAY_TOKEN ?? stored.token, childId = values.child ?? stored.childId;
   values.url ??= stored.url ?? 'ws://127.0.0.1:8787/v1/teacher';
   if (!token || !childId) { console.error('Run --setup http://127.0.0.1:8787 first, or set REPLAY_TOKEN and --child.'); process.exit(2); }
@@ -219,12 +287,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   for (const [i, sample] of samples.entries()) {
     const result = await replayOne(sample, { url: values.url, token, childId, full: values.full });
     results.push(result);
-    console.log(`${i + 1}/${samples.length} ${result.pass ? 'ok  ' : 'FAIL'} ${sample.kind.padEnd(8)} cer ${(result.cer * 100).toFixed(0).padStart(3)}%  felt ${ms(result.feltMs)}${result.error ? `  ${result.error}` : ''}`);
+    console.log(`${i + 1}/${samples.length} ${result.pass ? 'ok  ' : 'FAIL'} ${sample.kind.padEnd(8)} cer ${(result.cer * 100).toFixed(0).padStart(3)}%  felt ${ms(result.feltMs)}${result.pass ? '' : `  ${failureNote(result)}`}`);
   }
-  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
-  mkdirSync(join(root, 'reports'), { recursive: true });
   const report = summarize(results);
-  writeFileSync(join(root, 'reports', `replay-${stamp}.md`), `${report}\n`);
-  writeFileSync(join(root, 'reports', `replay-${stamp}.jsonl`), results.map(r => JSON.stringify(r)).join('\n') + '\n');
-  console.log(`\n${report.split('\n## 没通过的')[0]}\n\nFull report (quotes what was said): ${join(root, 'reports', `replay-${stamp}.md`)}`);
+  const written = writePrivateReport(root, 'replay', { md: `${report}\n`, jsonl: results.map(r => JSON.stringify(r)).join('\n') + '\n' });
+  console.log(`\n${report.split('\n## 没通过的')[0]}\n\nFull report (quotes what was said): ${written.md}`);
 }

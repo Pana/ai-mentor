@@ -1,12 +1,18 @@
 // Shared by the replay and voiceprint evaluations: reading the voice lab's WAVs, and cutting them the way the
 // client's mic would (web/teacher/vad.mjs and audio.mjs), so the server is sent what a tablet would send.
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { PROMPTS } from './voice-prompts.mjs';
 import { VoiceActivityDetector, levelOf } from '../../web/teacher/vad.mjs';
+import { CHUNK_MS, PREROLL_CHUNKS } from '../../web/teacher/audio.mjs';
 
-export const CHUNK_BYTES = 1280; // 40 ms of 16 kHz PCM16, as the client sends
-export const CHUNK_MS = 40;
-export const PREROLL_CHUNKS = 8; // audio.mjs: ~320 ms before the detector was sure
+// The client's own framing (web/teacher/audio.mjs), so a change there changes what the evaluation sends too.
+// (The iPad keeps a little more preroll, up to 12 chunks; the server sees the same sentences otherwise.)
+export { CHUNK_MS, PREROLL_CHUNKS };
+const BYTES_PER_MS = 32; // 16 kHz mono PCM16, the teacher's input format
+export const CHUNK_BYTES = CHUNK_MS * BYTES_PER_MS;
 
 /** The PCM16LE samples of a 16 kHz mono 16-bit WAV (the voice lab and the server write these). */
 export function readWav(path) {
@@ -40,7 +46,7 @@ export const levelOfChunk = chunk => levelOf(new Int16Array(chunk.buffer, chunk.
 
 /** Room noise around -64 dBFS, so the detector sees a room rather than digital silence. */
 export function roomNoise(ms, seed = 1) {
-  const pcm = Buffer.alloc(Math.round(ms * 32));
+  const pcm = Buffer.alloc(Math.round(ms * BYTES_PER_MS));
   let state = seed;
   for (let i = 0; i < pcm.length; i += 2) { state = (state * 1_103_515_245 + 12_345) & 0x7fffffff; pcm.writeInt16LE((state % 41) - 20, i); }
   return pcm;
@@ -72,7 +78,8 @@ export function vadSegments(pcm, detector = new VoiceActivityDetector()) {
   chunks.forEach((chunk, i) => {
     const event = detector.process(levelOfChunk(chunk), CHUNK_MS);
     if (event === 'start') open = Math.max(0, i - PREROLL_CHUNKS) * CHUNK_BYTES;
-    else if (event === 'end' && open !== null) { out.push({ from: open, to: (i + 1) * CHUNK_BYTES }); open = null; }
+    // The chunk that ends the sentence is not sent (audio.mjs `#chunk`).
+    else if (event === 'end' && open !== null) { out.push({ from: open, to: i * CHUNK_BYTES }); open = null; }
   });
   if (open !== null) out.push({ from: open, to: pcm.length });
   return out;
@@ -83,7 +90,7 @@ const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path
 /**
  * Everything in a voice lab folder that has a known transcript: prompted recordings, and captured conversation
  * sentences a person labelled. `speaker` is the lab's name for a prompted reader, or `child`/`other` for captured.
- * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], child?: string}[]}
+ * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], after?: string[], prompt?: string, child?: string}[]}
  */
 export function labSamples(root) {
   const out = [];
@@ -93,8 +100,10 @@ export function labSamples(root) {
     for (const line of readFileSync(index, 'utf8').split('\n')) { if (line.trim()) try { const row = JSON.parse(line); byFile.set(row.file, row); } catch { /* torn */ } }
     for (const row of byFile.values()) {
       if (!existsSync(join(root, row.file))) continue;
+      // The index says what was read; the prompt list fills in what an older index did not record.
+      const prompt = PROMPTS.find(p => p.id === row.prompt);
       out.push({ file: row.file, path: join(root, row.file), source: 'prompted', kind: row.kind, speaker: row.speaker, role: row.role,
-        said: row.said ?? '', keywords: row.keywords ?? [] });
+        prompt: row.prompt, said: row.said ?? prompt?.said ?? '', keywords: row.keywords ?? prompt?.keywords ?? [], after: row.after ?? prompt?.after ?? [] });
     }
   }
   const labels = readJson(join(root, 'labels.json'), {});
@@ -112,3 +121,26 @@ export function percentile(values, p) {
   if (!sorted.length) return null;
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
 }
+
+/**
+ * Writes reports that quote children into <root>/reports, readable by this user only (folder 0700, files 0600), under
+ * a new name each run (`wx`: an existing file, perhaps with looser permissions, is never reused).
+ * @param {Record<string, string>} files extension → content, e.g. {md: '…', jsonl: '…'}
+ * @returns {Record<string, string>} extension → path written
+ */
+export function writePrivateReport(root, prefix, files) {
+  const folder = join(root, 'reports');
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  chmodSync(folder, 0o700);
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+  const name = `${prefix}-${stamp}-${randomBytes(2).toString('hex')}`;
+  const written = {};
+  for (const [extension, content] of Object.entries(files)) {
+    written[extension] = join(folder, `${name}.${extension}`);
+    writeFileSync(written[extension], content, { mode: 0o600, flag: 'wx' });
+  }
+  return written;
+}
+
+/** Whether this module is the script node was asked to run (a path with spaces or Chinese is percent-encoded in the URL). */
+export const isMain = meta => Boolean(process.argv[1]) && meta.url === pathToFileURL(resolve(process.argv[1])).href;
