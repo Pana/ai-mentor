@@ -1221,13 +1221,15 @@ struct RecordingState: Decodable, Sendable {
     var oldestDay: String?
 }
 
-/// 保存对话录音 (测试用): shown only when the server allows it. A parent turns it on per child; each sentence the child
-/// says to 小熊老师 is kept on the server for `days` days so the team can replay it to test recognition and voiceprint.
+/// 保存对话录音 (测试用): shown when the server allows it, or while recordings it kept are still there. A parent turns it
+/// on per child; each sentence the child says to 小熊老师 is kept on the server for `days` days so the team can replay
+/// it to test recognition and voiceprint. Once the server stops allowing it, what was kept can still be deleted here.
 struct RecordingSection: View {
     @EnvironmentObject private var store: HomeworkStore
     let childID: UUID
     let name: String
     @State private var state: RecordingState?
+    @State private var loadFailed = false
     @State private var saving: Bool?
     @State private var busy = false
     @State private var request: Task<Void, Never>?
@@ -1235,26 +1237,42 @@ struct RecordingSection: View {
 
     var body: some View {
         Group {
-            if let state, state.available {
+            if let state, state.available || state.sentences > 0 {
                 Section {
-                    Toggle("保存\(name)和小熊老师的对话录音", isOn: Binding(get: { saving ?? state.enabled }, set: { on in save(on) }))
-                        .disabled(busy)
-                    if state.sentences > 0 {
-                        LabeledContent("已保存", value: "\(state.sentences) 句，\(megabytes(state.bytes))")
-                        Button("删除全部录音", role: .destructive) { confirmingDelete = true }
+                    if state.available {
+                        Toggle("保存\(name)和小熊老师的对话录音", isOn: Binding(get: { saving ?? state.enabled }, set: { on in save(on) }))
                             .disabled(busy)
-                            .confirmationDialog("删除服务器上保存的\(name)的全部录音？删除后不能恢复。", isPresented: $confirmingDelete, titleVisibility: .visible) {
-                                Button("删除", role: .destructive) { run { try await store.clearRecordings(childID) } }
-                                Button("取消", role: .cancel) {}
-                            }
+                    } else {
+                        Text("服务器已经关掉了录音功能，不会再保存新的录音。").foregroundStyle(Color.ink2)
                     }
+                    LabeledContent("已保存", value: state.sentences > 0 ? "\(state.sentences) 句，\(megabytes(state.bytes))" : "没有")
+                    Button("删除全部录音", role: .destructive) { confirmingDelete = true }
+                        .disabled(busy || state.sentences == 0)
+                        .confirmationDialog("删除服务器上保存的\(name)的全部录音？删除后不能恢复。", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                            Button("删除", role: .destructive) { run { try await store.clearRecordings(childID) } }
+                            Button("取消", role: .cancel) {}
+                        }
                 } header: { Text("对话录音（测试用）") } footer: {
-                    Text("打开后，\(name)对小熊老师说的每一句话都会连同识别结果保存在服务器上，\(state.days) 天后自动删除，用来测试和改进识别、判断说完和声纹。录音是孩子的声音，请只在自己家测试时打开；随时可以关掉或删除。")
+                    if state.available {
+                        Text("打开后，\(name)对小熊老师说的每一句话都会连同识别结果保存在服务器上，\(state.days) 天后自动删除，用来测试和改进识别、判断说完和声纹。录音是孩子的声音，请只在自己家测试时打开；随时可以关掉或删除。")
+                    } else {
+                        Text("之前保存的录音到期会自动删除，也可以现在就删掉。")
+                    }
                 }
+            } else if loadFailed {
+                Section {
+                    Button("没有读到录音设置，点这里再试一次") { Task { await load() } }
+                } header: { Text("对话录音（测试用）") }
             }
         }
-        .task { state = try? await store.recordings(childID) }
+        .task { await load() }
         .onDisappear { request?.cancel(); request = nil; saving = nil; busy = false }
+    }
+
+    /// A server without this feature answers 404: then there is nothing to show. Any other failure offers a retry.
+    private func load() async {
+        loadFailed = false
+        do { state = try await store.recordings(childID) } catch APIError.notFound { state = nil } catch { loadFailed = state == nil }
     }
 
     private func save(_ on: Bool) {
