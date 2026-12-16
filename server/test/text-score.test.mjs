@@ -34,6 +34,11 @@ test('text score: both sides normalized the same way', () => {
   assert.equal(normalize('嗯，我会了', { keepFillers: true }), '嗯我会了');
   assert.equal(normalize('Apple 苹果'), 'apple苹果');
   assert.equal(normalize('ＡＢＣ'), 'abc');
+  assert.equal(normalize('6x7'), '6乘7');
+  assert.equal(normalize('六 X 七'), '6乘7');
+  assert.equal(normalize('six box'), 'sixbox', 'an x in an English word is a letter');
+  assert.equal(normalize('三点零五分'), normalize('3点05分'), 'a time with a leading-zero minute');
+  assert.equal(normalize('三点十五分'), '3点15分');
 });
 
 test('text score: character error rate and keywords', () => {

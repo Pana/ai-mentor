@@ -8,15 +8,19 @@
 //     split into waiting for the end of the sentence, recognition, and the rest (model + speech synthesis)
 // Each reply is cancelled once its first audio arrives (unless --full), so a run costs little model and TTS time.
 //
+// The server sends the audio to its speech recognizer (Volcengine) and the words to its model (DeepSeek), as it does
+// when a child talks to 小熊: a replay uploads the recordings. It runs only with --upload, which says the families who
+// recorded agreed to that (docs/releases/phase1.md has the wording).
+//
 // Run it against a server on this Mac (npm start, same .env as production, its own DATA_DIR), not the real one:
 //   PARENT_BOOTSTRAP_TOKEN=… node eval/replay.mjs --setup http://127.0.0.1:8787
 //     makes a device and a test child 回放测试 (voiceprint and recording off) and keeps them in <lab>/replay.json
-//   node eval/replay.mjs [--lab ~/littlebear-voice-lab] [--kind pause] [--source prompted] [--limit 20] [--full]
+//   node eval/replay.mjs --upload [--lab ~/littlebear-voice-lab] [--kind pause] [--source prompted] [--limit 20] [--full]
 //     (or REPLAY_TOKEN=… --child <id> --url ws://…/v1/teacher for another server and child)
 //
 // The report quotes what was said, so it is written to <lab>/reports, never to the repo.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -44,21 +48,24 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
   const bounds = speechBounds(pcm);
   const speechEnd = bounds ? bounds.endMs + LEAD_MS : null;
   const out = { file: sample.file, source: sample.source, kind: sample.kind, speaker: sample.speaker, said: sample.said,
-    after: sample.after ?? [], seconds: +(pcm.length / 32_000).toFixed(2), utterances: 0, finals: [], empties: 0, cancels: 0,
+    before: sample.before ?? [], after: sample.after ?? [], seconds: +(pcm.length / 32_000).toFixed(2), utterances: 0, finals: [], empties: 0, cancels: 0,
     rejected: 0, ends: [], errors: [], incomplete: [], error: null };
 
   const ws = new WebSocket(url, ['littlebear.teacher.v1', `littlebear.token.${token}`]);
   ws.binaryType = 'arraybuffer';
   let started = 0;
   const now = () => (Date.now() - started) * speed;
-  const send = value => ws.send(JSON.stringify(value));
+  // Once the connection is gone nothing more is sent or waited for: the recording ends as an error, not a timeout.
+  let lost = null;
+  const send = value => { if (!lost) ws.send(JSON.stringify(value)); };
+  const sendAudio = chunk => { if (!lost) ws.send(chunk); };
   let ready = false, sessionError = null;
 
   // The tablet's side: the detector, the sentence being sent, and what came back for each turn.
   const detector = new VoiceActivityDetector();
   const preroll = [];
   let speaking = false, turn = 0, startedAt = 0, wordsInSentence = false;
-  /** @type {Map<number, {turn: number, by: string, at: number, final?: {text: string, at: number}, empty?: boolean, error?: string, response?: number, firstAudio?: number, done?: boolean}>} */
+  /** @type {Map<number, {turn: number, by: string, at: number, final?: {text: string, at: number}, empty?: boolean, error?: string, response?: number, firstAudio?: number, done?: boolean, superseded?: boolean}>} */
   const turns = new Map();
   const responses = new Map(); // reply number (as in audio frames, 16 bits) → turn
   const endSentence = by => {
@@ -102,6 +109,8 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
       }
       case 'input.transcript.empty': out.empties += 1; if (turns.has(event.turn)) turns.get(event.turn).empty = true; break;
       case 'response.start': {
+        // A newer reply silently stops the one before: that one ends here, with no done and no error.
+        for (const earlier of turns.values()) if (earlier.turn !== event.turn && earlier.response !== undefined && !earlier.done) earlier.superseded = true;
         const record = turns.get(event.turn);
         if (record) { record.response = event.response; responses.set(event.response & 0xffff, event.turn); }
         break;
@@ -119,25 +128,34 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
     }
   };
   try {
-    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('could not connect')); ws.onclose = event => reject(new Error(`closed ${event.code}`)); });
+    let finished = false;
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = () => { lost ??= 'connection error'; reject(new Error('could not connect')); };
+      ws.onclose = event => { if (!finished) lost ??= `connection closed (${event.code})`; reject(new Error(`closed ${event.code}`)); };
+    });
+    const gone = () => { if (lost) throw new Error(lost); };
     send({ type: 'session.start', childId });
-    if (!await until(() => ready || sessionError, 10_000) || !ready) throw new Error(`session did not start: ${sessionError ?? 'timeout'}`);
+    await until(() => ready || sessionError || lost, 10_000);
+    gone();
+    if (!ready) throw new Error(`session did not start: ${sessionError ?? 'timeout'}`);
 
     started = Date.now();
     const chunks = chunksOf(audio);
     for (let i = 0; i < chunks.length; i++) {
       const due = started + ((i + 1) * CHUNK_MS) / speed; // a mic delivers a chunk once its 40 ms have passed
       if (due > Date.now()) await sleep(due - Date.now());
+      gone();
       const chunk = chunks[i];
       const wasSpeaking = speaking;
       const event = detector.process(levelOfChunk(chunk), CHUNK_MS);
       if (event === 'start') {
         speaking = true; out.utterances += 1; startedAt = i * CHUNK_MS; wordsInSentence = false;
-        for (const earlier of preroll) ws.send(earlier);
+        for (const earlier of preroll) sendAudio(earlier);
         preroll.length = 0;
-        ws.send(chunk);
+        sendAudio(chunk);
       } else if (wasSpeaking && speaking && event !== 'end') {
-        ws.send(chunk);
+        sendAudio(chunk);
         if (!wordsInSentence && i * CHUNK_MS - startedAt >= NO_WORDS_MS) cancelSentence(); // no words: dropped like a cough
       } else if (event === 'end' && wasSpeaking && speaking) {
         endSentence('mic'); // the chunk that ended it is not sent
@@ -150,26 +168,41 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
 
     // Every sentence sent gets words, an empty answer or an error.
     const answered = record => record.final || record.empty || record.error;
-    if (!await until(() => [...turns.values()].every(answered), timeoutMs / speed)) {
+    const settled = await until(() => lost || [...turns.values()].every(answered), timeoutMs / speed);
+    gone();
+    if (!settled) {
       for (const record of turns.values()) if (!answered(record)) out.incomplete.push(`第 ${record.turn} 句没有识别结果`);
     }
     // Every sentence with words gets a reply: its first audio, or the reply ends (or fails) without any.
     const spoken = [...turns.values()].filter(record => hasWords(record.final?.text));
-    const replied = record => record.firstAudio !== undefined || record.done || record.error;
-    if (!await until(() => spoken.every(replied), timeoutMs / speed)) {
+    // A reply stopped by a newer one is over too: only the newest reply is waited for to the end.
+    const replied = record => record.firstAudio !== undefined || record.done || record.error || record.superseded;
+    const answeredAll = await until(() => lost || spoken.every(replied), timeoutMs / speed);
+    gone();
+    if (!answeredAll) {
       for (const record of spoken) if (!replied(record)) out.incomplete.push(`第 ${record.turn} 句没有等到回复`);
     }
-    for (const record of spoken) if (record.done && record.firstAudio === undefined && !record.error) out.incomplete.push(`第 ${record.turn} 句的回复没有声音`);
-    if (full && !await until(() => spoken.every(record => record.done || record.error), 60_000)) out.incomplete.push('回复没有说完');
+    for (const record of spoken) {
+      if (record.done && record.firstAudio === undefined && !record.error && !record.superseded) out.incomplete.push(`第 ${record.turn} 句的回复没有声音`);
+    }
+    if (full) {
+      const over = await until(() => lost || spoken.every(record => record.done || record.error || record.superseded), 60_000);
+      gone();
+      if (!over) out.incomplete.push('回复没有说完');
+    }
+    finished = true;
   } catch (error) {
     out.error = error.message;
   } finally {
     try { ws.close(); } catch { /* closed */ }
   }
 
+  // In turn order: recognition of a later piece can come back first.
+  out.finals.sort((a, b) => a.turn - b.turn);
   out.heard = out.finals.map(f => f.text).join('');
   const score = cer(sample.said, out.heard);
-  Object.assign(out, { cer: score.cer, charErrors: score.errors, length: score.length, keywords: keywordHits(sample.keywords, out.heard) });
+  Object.assign(out, { cer: score.cer, charErrors: score.errors, length: score.length, keywordList: sample.keywords ?? [],
+    keywords: keywordHits(sample.keywords, out.heard) });
   // Latency belongs to the last sentence, and only when that sentence was heard and answered.
   const last = out.ends.at(-1);
   if (speechEnd !== null && last && hasWords(last.final?.text)) {
@@ -183,19 +216,29 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
   return out;
 }
 
-/** Recordings that should produce no words: noise, and a captured sentence labelled as having no speech. */
-const silent = result => result.kind === 'noise' || (result.source === 'captured' && !normalize(result.said));
+/**
+ * Recordings that should produce no words: noise, and a captured sentence labelled blank (the lab's "nobody spoke").
+ * A captured sentence labelled 嗯 was speech, even though scoring drops the filler.
+ */
+const silent = result => result.kind === 'noise' || (result.source === 'captured' && !String(result.said ?? '').trim());
+
+/** What a heard recording must contain to pass, by kind; missing ones are listed in the report. */
+export function required(result) {
+  if (result.kind === 'pause') return [...(result.before ?? []), ...(result.after ?? [])];
+  if (result.kind === 'short' && result.source === 'prompted') return [result.said]; // the answer itself: 十六 is not 十五
+  if (result.kind === 'asr' && result.source === 'prompted') return result.keywordList ?? [];
+  return [];
+}
 
 /** Whether a recording did what its kind is for; one that did not finish (error, timeout) never passes. */
 export function passes(result) {
   if (result.error || result.errors.length || result.incomplete.length) return false;
   const words = result.finals.filter(f => hasWords(f.text)).length;
   if (silent(result)) return words === 0;
-  if (result.kind === 'pause') {
-    // One turn, and it holds what came after the pause (a prefix alone means the rest was lost).
-    return result.ends.length === 1 && words === 1 && keywordHits(result.after, result.heard).missed.length === 0;
-  }
-  return words >= 1;
+  if (words < 1) return false;
+  // A pause must stay one turn, holding words from both sides of it.
+  if (result.kind === 'pause' && (result.ends.length !== 1 || words !== 1)) return false;
+  return keywordHits(required(result), result.heard).missed.length === 0;
 }
 
 /** Why a recording failed, for the report: errors first, then a rejected voice, then a sentence dropped for having no words. */
@@ -206,7 +249,10 @@ function failureNote(result) {
   if (result.rejected) return '声纹拒绝';
   if (result.cancels) return '没有字被丢掉';
   if (result.kind === 'pause' && result.ends.length > 1) return `一句被切成了 ${result.ends.length} 句`;
-  if (result.kind === 'pause') return '停顿后面的话没识别出来';
+  if (!result.finals.some(f => hasWords(f.text))) return silent(result) ? '' : '没识别出字';
+  if (silent(result)) return '没人说话却识别出了字';
+  const missed = keywordHits(required(result), result.heard).missed;
+  if (missed.length) return `缺了：${missed.join('、')}`;
   return '';
 }
 
@@ -249,13 +295,15 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
 
 if (isMain(import.meta)) {
   const { values } = parseArgs({ options: { lab: { type: 'string' }, url: { type: 'string' }, setup: { type: 'string' },
-    child: { type: 'string' }, kind: { type: 'string' }, source: { type: 'string' }, limit: { type: 'string' }, full: { type: 'boolean', default: false } } });
+    child: { type: 'string' }, kind: { type: 'string' }, source: { type: 'string' }, limit: { type: 'string' }, full: { type: 'boolean', default: false },
+    upload: { type: 'boolean', default: false } } });
   const root = resolve((values.lab ?? join(homedir(), 'littlebear-voice-lab')).replace(/^~(?=$|\/)/, homedir()));
   const saved = join(root, 'replay.json');
   if (values.setup) {
     const base = values.setup.replace(/\/$/, '');
     const call = async (method, path, token, body) => {
-      const response = await fetch(`${base}${path}`, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
+      // `redirect: 'error'`: the bootstrap token in the body must not follow a redirect to another host.
+      const response = await fetch(`${base}${path}`, { method, redirect: 'error', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
       const answer = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${answer.error ?? ''}`);
       return answer;
@@ -264,9 +312,19 @@ if (isMain(import.meta)) {
     const childId = randomUUID();
     await call('PUT', `/v1/children/${childId}`, deviceToken, { name: '回放测试', grade: 2 });
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    writeFileSync(saved, `${JSON.stringify({ url: `${base.replace(/^http/, 'ws')}/v1/teacher`, token: deviceToken, childId }, null, 2)}\n`, { mode: 0o600 });
+    // A new 0600 file renamed over the old one: an existing replay.json's looser permissions never get the token.
+    const temporary = `${saved}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      writeFileSync(temporary, `${JSON.stringify({ url: `${base.replace(/^http/, 'ws')}/v1/teacher`, token: deviceToken, childId }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+      renameSync(temporary, saved);
+    } finally { rmSync(temporary, { force: true }); }
     console.log(`Ready: ${saved}. Now run: node eval/replay.mjs`);
     process.exit(0);
+  }
+  if (!values.upload) {
+    console.error(['回放会把录音发给服务器配置的语音识别（火山引擎），把识别出的文字发给模型（DeepSeek），和孩子平时用小熊老师时一样。',
+      '只回放家长同意过这一点的录音（同意书的写法见 docs/releases/phase1.md）。确认后加 --upload 再运行（npm run eval:replay -- --upload）。'].join('\n'));
+    process.exit(2);
   }
   const stored = existsSync(saved) ? JSON.parse(readFileSync(saved, 'utf8')) : {};
   // The saved token belongs to the server it was made on: another server gets it only from REPLAY_TOKEN.

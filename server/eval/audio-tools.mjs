@@ -90,7 +90,7 @@ const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path
 /**
  * Everything in a voice lab folder that has a known transcript: prompted recordings, and captured conversation
  * sentences a person labelled. `speaker` is the lab's name for a prompted reader, or `child`/`other` for captured.
- * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], after?: string[], prompt?: string, child?: string}[]}
+ * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], before?: string[], after?: string[], prompt?: string, child?: string, checkedBytes?: number}[]}
  */
 export function labSamples(root) {
   const out = [];
@@ -103,15 +103,18 @@ export function labSamples(root) {
       // The index says what was read; the prompt list fills in what an older index did not record.
       const prompt = PROMPTS.find(p => p.id === row.prompt);
       out.push({ file: row.file, path: join(root, row.file), source: 'prompted', kind: row.kind, speaker: row.speaker, role: row.role,
-        prompt: row.prompt, said: row.said ?? prompt?.said ?? '', keywords: row.keywords ?? prompt?.keywords ?? [], after: row.after ?? prompt?.after ?? [] });
+        prompt: row.prompt, said: row.said ?? prompt?.said ?? '', keywords: row.keywords ?? prompt?.keywords ?? [],
+        before: row.before ?? prompt?.before ?? [], after: row.after ?? prompt?.after ?? [] });
     }
   }
   const labels = readJson(join(root, 'labels.json'), {});
   for (const [file, label] of Object.entries(labels)) {
     if (label.skip || !existsSync(join(root, file))) continue;
     const child = file.split(/[\\/]/)[1];
+    // How much of it the server's voiceprint check used, when it ran (saved by the server since phase 1).
+    const { checkedBytes } = readJson(join(root, file.replace(/\.wav$/, '.json')), {});
     out.push({ file, path: join(root, file), source: 'captured', kind: 'captured', speaker: label.speaker, role: label.speaker === 'child' ? 'child' : 'other',
-      said: label.said ?? '', keywords: [], child });
+      said: label.said ?? '', keywords: [], child, ...(Number.isInteger(checkedBytes) ? { checkedBytes } : {}) });
   }
   return out.sort((a, b) => a.file.localeCompare(b.file));
 }

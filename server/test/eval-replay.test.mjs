@@ -9,7 +9,7 @@ import { createApi } from '../src/api.mjs';
 import { createGateway } from '../src/gateway.mjs';
 import { wavHeader } from '../src/recordings.mjs';
 import { labSamples, readWav, speechBounds, vadSegments } from '../eval/audio-tools.mjs';
-import { replayOne, summarize } from '../eval/replay.mjs';
+import { passes, replayOne, summarize } from '../eval/replay.mjs';
 import { checkedPart, curve, curveReport, scoreTrials, sentencesOf } from '../eval/voiceprint-curve.mjs';
 
 const bootstrapToken = 'bootstrap-token-for-tests-0123456789';
@@ -65,7 +65,8 @@ test('audio tools: speech bounds and the sentences the client detector would sen
   const [answer] = sentencesOf(audio([[300, false], [400, true], [1000, false]]));
   assert.ok(answer.length > 1.2 * 32_000 && checkedPart(answer).length === answer.length);
   assert.ok(sentencesOf(audio([[300, false], [300, true]]))[0].length > 0.8 * 32_000, 'a recording that stops right after the word is padded like a live mic');
-  assert.deepEqual(sentencesOf(pcm).map(sentence => checkedPart(sentence).length), [1.5 * 32_000, 1.5 * 32_000], 'each sentence sent is checked on its first 1.5 s');
+  assert.deepEqual(sentencesOf(pcm).map(sentence => checkedPart(sentence).length), [1.52 * 32_000, 1.52 * 32_000],
+    'checked once 1.5 s has arrived, in whole 40 ms messages');
   assert.equal(checkedPart(Buffer.alloc(0.7 * 32_000)), null, 'under 0.8 s the server lets it through');
   assert.deepEqual(sentencesOf(audio([[1000, false]])), [], 'nothing for the detector: nothing sent');
 });
@@ -81,7 +82,11 @@ test('replay: a sentence is sent as a tablet would, scored, and timed from the r
       for (const v of new Int16Array(pcm.buffer, pcm.byteOffset, pcm.length >> 1)) peak = Math.max(peak, Math.abs(v));
       if (was <= 1000 && peak > 1000) onText('三十八加二十七');
     },
-    end: () => (peak > 15_000 ? new Promise(() => {}) : Promise.resolve({ text: peak > 1000 ? '三十八加二十七' : '' })), abort() {} };
+    end() {
+      if (peak > 15_000) return new Promise(() => {}); // never answers
+      return Promise.resolve({ text: peak > 1000 ? '三十八加二十七' : '' });
+    },
+    abort() {} };
   } };
   const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: '{"speech":"我们来算一算"}\n' } }] })}\n\ndata: [DONE]\n\n`;
   const fetchImpl = async (url, init) => (JSON.parse(init.body).stream ? new Response(sse) : Response.json({ choices: [{ message: { content: '' } }] }));
@@ -152,6 +157,29 @@ test('replay: a sentence is sent as a tablet would, scored, and timed from the r
   const hung = await replayOne(byFile['prompted/kid3/asr-01.wav'], { ...options, timeoutMs: 2000 });
   assert.equal(hung.pass, false);
   assert.deepEqual(hung.incomplete, ['第 1 句没有识别结果'], 'a timeout is not a result');
+
+  // The connection drops while the recording is being sent: an error at once, not a timeout or a pass.
+  const sockets = new Set();
+  server.on('upgrade', (req, socket) => sockets.add(socket));
+  setTimeout(() => { for (const socket of sockets) socket.destroy(); }, 300);
+  const cutOff = await replayOne(noiseSample, { ...options, timeoutMs: 60_000 });
+  assert.match(cutOff.error ?? '', /connection/);
+  assert.equal(cutOff.pass, false);
+});
+
+test('replay: what each kind must contain to pass', () => {
+  const result = (fields, heard) => ({ source: 'prompted', error: null, errors: [], incomplete: [], ends: [{ turn: 1 }],
+    finals: heard === '' ? [] : [{ turn: 1, text: heard }], heard, ...fields });
+  assert.equal(passes(result({ kind: 'short', said: '十五' }, '十五')), true);
+  assert.equal(passes(result({ kind: 'short', said: '十五' }, '十六')), false, 'a wrong short answer is not heard right');
+  assert.equal(passes(result({ kind: 'asr', said: '三十八加二十七', keywordList: ['38', '27'] }, '三十八加十七')), false);
+  const pause = { kind: 'pause', said: '三十八加二十七等于六十五', before: ['38', '27'], after: ['65'] };
+  assert.equal(passes(result(pause, '三十八加二十七等于六十五')), true);
+  assert.equal(passes(result(pause, '六十五')), false, 'the words before the pause were lost');
+  assert.equal(passes(result(pause, '三十八加二十七等于')), false, 'the words after the pause were lost');
+  assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '' }, '')), true, 'labelled blank: nobody spoke');
+  assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '' }, '嗯')), false);
+  assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '嗯' }, '嗯')), true, 'a spoken 嗯 is speech');
 });
 
 test('voiceprint curve: enroll each child from three sentences, score everyone else', async t => {
@@ -169,13 +197,20 @@ test('voiceprint curve: enroll each child from three sentences, score everyone e
   rows.push({ speaker: 'kid1', prompt: 'pause-01', kind: 'pause', pcm: audio([[200, false], [1000, true], [1600, false], [1000, true], [900, false]], 8) });
   rows.push({ speaker: 'mom', role: 'adult', prompt: 'noise-01', kind: 'voice', pcm: audio([[1500, false]]) });
   const root = lab(t, rows);
-  // A captured sentence is scored as saved: 0.6 s is what the server got, so it was let through unchecked.
+  // Captured sentences are scored as the server got them: a: 0.6 s, let through unchecked; b: the server saved how
+  // much it checked (1 s of the child, then mom); c: labelled as nobody speaking, so not a speaker trial.
   const childId = randomUUID();
-  mkdirSync(join(root, 'captured', childId, '2026-12-16'), { recursive: true });
-  const short = audio([[600, true]], 20);
-  writeFileSync(join(root, 'captured', childId, '2026-12-16', 'a.wav'), Buffer.concat([wavHeader(short.length), short]));
-  writeFileSync(join(root, 'captured', childId, '2026-12-16', 'a.json'), '{}');
-  writeFileSync(join(root, 'labels.json'), JSON.stringify({ [join('captured', childId, '2026-12-16', 'a.wav')]: { said: '', speaker: 'other' } }));
+  const day = join(root, 'captured', childId, '2026-12-16');
+  mkdirSync(day, { recursive: true });
+  const captured = { a: [audio([[600, true]], 20), {}], b: [Buffer.concat([audio([[1000, true]], 8), audio([[2000, true]], 20)]), { checkedBytes: 32_000 }],
+    c: [audio([[1200, true]], 20), {}] };
+  for (const [name, [pcm, meta]] of Object.entries(captured)) {
+    writeFileSync(join(day, `${name}.wav`), Buffer.concat([wavHeader(pcm.length), pcm]));
+    writeFileSync(join(day, `${name}.json`), JSON.stringify(meta));
+  }
+  const labelOf = name => join('captured', childId, '2026-12-16', `${name}.wav`);
+  writeFileSync(join(root, 'labels.json'), JSON.stringify({ [labelOf('a')]: { said: '对', speaker: 'other' },
+    [labelOf('b')]: { said: '我会了', speaker: 'child' }, [labelOf('c')]: { said: '', speaker: 'other' } }));
   // A stand-in model: the embedding is the tone's pitch, so a nearby pitch is a similar voice.
   const embed = async pcm => {
     // How fast the tone moves relative to how loud it is: 1/pitch, from the voice only, not the room.
@@ -193,20 +228,29 @@ test('voiceprint curve: enroll each child from three sentences, score everyone e
   assert.deepEqual(result.enrolled.kid1.files.map(file => file.split(/[\\/]/).at(-1)), ['voice-01.wav', 'voice-02.wav', 'voice-03.wav']);
   assert.ok(result.enrolled.kid1.consistency > 0.99);
   const genuine = result.trials.filter(t => t.genuine), impostor = result.trials.filter(t => !t.genuine);
-  assert.equal(genuine.length, 6); // voice-00, voice-04, short-01, asr-01, and pause-01 as two sentences
+  assert.equal(genuine.length, 7); // voice-00, voice-04, short-01, asr-01, pause-01 as two sentences, captured b
   assert.deepEqual(genuine.filter(t => t.file.includes('pause-01')).map(t => [t.piece, t.pieces, t.checked]), [[1, 2, true], [2, 2, true]]);
-  assert.equal(impostor.length, 5, "mom's four sentences and the captured one; the silent take is not a trial");
+  assert.equal(impostor.length, 5, "mom's four sentences and captured a; the silent take and blank-labelled c are not trials");
   assert.deepEqual(result.undetected.map(file => file.split(/[\\/]/).at(-1)), ['noise-01.wav']);
-  const captured = impostor.find(t => t.file.startsWith('captured'));
-  assert.deepEqual([captured.checked, captured.score], [false, null], 'the server let it through unchecked');
+  assert.deepEqual(result.silent, [labelOf('c')]);
+  const unchecked = impostor.find(t => t.file === labelOf('a'));
+  assert.deepEqual([unchecked.checked, unchecked.score, unchecked.approximate], [false, null, true], 'the server let it through unchecked');
+  const saved = genuine.find(t => t.file === labelOf('b'));
+  assert.ok(saved.score > 0.99 && !saved.approximate, "exactly the second the server checked: the child's, not mom's after it");
   const points = curve(result.trials);
   const at = threshold => points.find(p => p.threshold === threshold);
   assert.equal(at(0.5).frr, 0);
   assert.equal(at(0.5).far, 1 / 5, 'only the unchecked short sentence gets through');
-  const report = curveReport(result, 0.52);
-  assert.match(report, /\| 0\.52（现在） \|/, 'the threshold in use is in the table even off the grid');
+  const report = curveReport(result, 0.524);
+  assert.match(report, /\| 0\.524（现在） \|/, 'the threshold in use is scored exactly, even off the grid');
   assert.match(report, /判停根本没起来.*1 段/);
+  assert.match(report, /没人说话.*1 段/);
+  assert.match(report, /旧版服务器存的/);
   assert.match(report, /一致度：kid1 /);
+  // Nobody else recorded: no FAR, and the report asks for other voices instead of blaming enrollment.
+  const alone = curveReport({ ...result, trials: result.trials.filter(t => t.genuine) });
+  assert.match(alone, /没有别人的录音/);
+  assert.doesNotMatch(alone, /录入的三句彼此就不像|SPEAKER_THRESHOLD=/);
   // Three enrollment sentences that agree only 0.6: thresholds above that would refuse enrollment and are not recommended.
   const loose = curveReport({ ...result, enrolled: { kid1: { ...result.enrolled.kid1, consistency: 0.6 } } }, 0.5);
   assert.match(loose, /\| 0\.60 \|.*\| 能通过 \|/);

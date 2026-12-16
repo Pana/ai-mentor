@@ -147,9 +147,10 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     const keep = (current, result, extra = {}) => {
       if (!current?.capture) return;
       const { capture } = current; current.capture = null;
-      capture.finish({ result, endpoint: current.endpointed ? 'asr' : 'mic', replying: current.replying,
+      capture.finish({ result, endpoint: current.endpointed ? 'asr' : 'mic', replyInProgress: current.replyInProgress,
         ...(current.score !== undefined ? { voiceprint: Number(current.score.toFixed(3)) } : {}),
         ...(current.voiceprintFailed ? { voiceprintFailed: true } : {}),
+        ...(current.checkedBytes !== undefined ? { checkedBytes: current.checkedBytes } : {}),
         ...(current.partial ? { partial: current.partial } : {}), ...extra });
     };
     const dropUtterance = (reason = 'dropped') => {
@@ -187,6 +188,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     function checkSpeaker(current) {
       if (current.verdict) return current.verdict;
       const chunks = current.waiting.slice(), reference = speaker, seconds = current.bytes / PCM_BYTES_PER_SECOND;
+      current.checkedBytes = current.bytes; // saved with a recording, so the curve scores exactly this audio
       current.verdict = (async () => {
         let score = 1;
         try { score = cosine(await voiceprint.embed(chunks), reference); current.score = score; }
@@ -444,7 +446,9 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
               trace('识别服务判定说完'); send({ type: 'input.speech_end' });
             }
           });
-          utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null, replying: controller !== null,
+          // A reply was being made or sent when the sentence began: from its model call to its last audio sent. The
+          // tablet may still be playing it after that, and has not started to before; the server cannot tell.
+          utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null, replyInProgress: controller !== null,
             capture: api?.recordingFor?.(learner.child.id) ? api.recordings.start(learner.child.id, { session: sessionID, n: ++recorded }) : null };
         }
         utterance.bytes += message.length;

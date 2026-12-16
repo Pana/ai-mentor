@@ -4,9 +4,13 @@
 // sentence each, at least 1.5 s, at most 12 s used), embeddings averaged, and the enrollment refused when the three do
 // not agree at the threshold. Every other recording is scored the way the server checks a sentence:
 //   - prompted takes: each sentence the client's detector would send (a split take gives several), padded at the end
-//     like a live mic; a take the detector never starts on sends nothing and is left out (reported apart)
-//   - captured sentences: exactly the audio the server received and saved
-// The first 1.5 s of a sentence is checked; one under 0.8 s is let through unchecked (counts as heard).
+//     like a live mic; a take the detector never starts on sends nothing and is left out (reported apart). This is an
+//     estimate with fixed sentences: live, a rejection or the recognizer's end-of-speech restarts the client's
+//     detector, which can cut the same speech differently (replay.mjs measures that, with the real server)
+//   - captured sentences: the audio the server checked, as it saved (`checkedBytes`); older recordings without it
+//     are cut as below and marked approximate. One labelled blank (nobody spoke) is not a speaker trial
+// The server checks once 1.5 s has arrived, in whole 40 ms messages (so 1.52 s), or at the end of a shorter sentence;
+// one under 0.8 s is let through unchecked (counts as heard).
 //   FRR (误拒): the child's own sentences that would be dropped
 //   FAR (误收): other people's sentences (siblings, parents, TV) that would be heard
 //
@@ -19,12 +23,15 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { average, CHECK_AFTER_SECONDS, consistency, cosine, createVoiceprint, DEFAULT_THRESHOLD, ENROLL_MAX_SECONDS, ENROLL_MIN_SECONDS,
   ENROLL_SAMPLES, MIN_CHECK_SECONDS, PCM_BYTES_PER_SECOND } from '../src/voiceprint.mjs';
-import { isMain, labSamples, readWav, roomNoise, vadSegments } from './audio-tools.mjs';
+import { CHUNK_BYTES, isMain, labSamples, readWav, roomNoise, vadSegments } from './audio-tools.mjs';
 
-/** What the server checks of a sentence it received: the first 1.5 s, or null when it is under 0.8 s (let through). */
-export function checkedPart(sentence) {
+/**
+ * What the server checks of a sentence it received in `frame`-byte messages: everything up to the message that brings
+ * it to 1.5 s, or the whole sentence when shorter; null when it is under 0.8 s (let through).
+ */
+export function checkedPart(sentence, frame = CHUNK_BYTES) {
   if (sentence.length < MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) return null;
-  return sentence.subarray(0, CHECK_AFTER_SECONDS * PCM_BYTES_PER_SECOND);
+  return sentence.subarray(0, Math.ceil((CHECK_AFTER_SECONDS * PCM_BYTES_PER_SECOND) / frame) * frame);
 }
 
 /**
@@ -36,8 +43,16 @@ export function sentencesOf(recorded) {
   return vadSegments(pcm).map(({ from, to }) => pcm.subarray(from, to));
 }
 
-/** The sentences the server received for one recording: detected for prompted takes, as saved for captured ones. */
-const receivedOf = sample => (sample.source === 'captured' ? [readWav(sample.path)] : sentencesOf(readWav(sample.path)));
+/**
+ * What the server checked for one recording, sentence by sentence (null: let through unchecked), and whether that is
+ * known exactly (captured with `checkedBytes`) or reconstructed.
+ */
+function checkedOf(sample) {
+  if (sample.source !== 'captured') return { parts: sentencesOf(readWav(sample.path)).map(sentence => checkedPart(sentence)), approximate: false };
+  const pcm = readWav(sample.path);
+  if (sample.checkedBytes !== undefined) return { parts: [pcm.subarray(0, sample.checkedBytes)], approximate: false };
+  return { parts: [checkedPart(pcm)], approximate: true };
+}
 
 /**
  * Scores every recording against each enrolled child.
@@ -45,21 +60,18 @@ const receivedOf = sample => (sample.source === 'captured' ? [readWav(sample.pat
  * @param {(pcm: Buffer) => Promise<Float32Array>} embed
  * @param {Record<string, string>} [map] lab speaker name → child id, to include that child's captured sentences
  * @returns {Promise<{children: string[], enrolled: Record<string, {files: string[], consistency: number}>,
- *   skipped: Record<string, string>, undetected: string[],
- *   trials: {child: string, file: string, piece: number, pieces: number, genuine: boolean, checked: boolean, score: number | null}[]}>}
+ *   skipped: Record<string, string>, undetected: string[], silent: string[],
+ *   trials: {child: string, file: string, piece: number, pieces: number, genuine: boolean, checked: boolean, approximate: boolean, score: number | null}[]}>}
  */
 export async function scoreTrials(samples, embed, map = {}) {
   const readers = [...new Set(samples.filter(s => s.source === 'prompted' && s.role === 'child').map(s => s.speaker))];
-  const trials = [], enrolled = {}, skipped = {}, undetected = new Set();
+  const trials = [], enrolled = {}, skipped = {}, undetected = new Set(), silent = new Set();
   const cache = new Map();
   const vectorsOf = async sample => {
     if (!cache.has(sample.file)) {
-      const sentences = receivedOf(sample);
-      if (!sentences.length) undetected.add(sample.file);
-      cache.set(sample.file, await Promise.all(sentences.map(async sentence => {
-        const part = checkedPart(sentence);
-        return part ? embed(part) : null;
-      })));
+      const { parts, approximate } = checkedOf(sample);
+      if (!parts.length) undetected.add(sample.file);
+      cache.set(sample.file, { approximate, vectors: await Promise.all(parts.map(part => (part ? embed(part) : null))) });
     }
     return cache.get(sample.file);
   };
@@ -78,16 +90,18 @@ export async function scoreTrials(samples, embed, map = {}) {
     enrolled[child] = { files: enrollWith.map(e => e.file), consistency: consistency(embeddings) };
     for (const sample of samples) {
       if (enrolled[child].files.includes(sample.file) || sample.kind === 'noise') continue;
+      // Labelled as nobody speaking (a cough, the TV off-mic): no speaker to accept or reject.
+      if (sample.source === 'captured' && !String(sample.said ?? '').trim()) { silent.add(sample.file); continue; }
       let genuine;
       if (sample.source === 'prompted') genuine = sample.speaker === child;
       else if (map[child] && sample.child === map[child]) genuine = sample.speaker === 'child';
       else continue;
-      const vectors = await vectorsOf(sample);
+      const { vectors, approximate } = await vectorsOf(sample);
       vectors.forEach((vector, i) => trials.push({ child, file: sample.file, piece: i + 1, pieces: vectors.length, genuine,
-        checked: vector !== null, score: vector ? cosine(vector, reference) : null }));
+        checked: vector !== null, approximate, score: vector ? cosine(vector, reference) : null }));
     }
   }
-  return { children: Object.keys(enrolled), enrolled, skipped, undetected: [...undetected], trials };
+  return { children: Object.keys(enrolled), enrolled, skipped, undetected: [...undetected], silent: [...silent], trials };
 }
 
 const GRID = Array.from({ length: 17 }, (_, i) => +(0.2 + i * 0.05).toFixed(2));
@@ -104,41 +118,50 @@ export function curve(trials, thresholds = GRID) {
 }
 
 const pct = value => (value === null ? '—' : `${(value * 100).toFixed(1)}%`);
+/** A threshold as scored: two decimals for the grid (0.50), every digit for one between its steps (0.524). */
+const shown = threshold => (+threshold.toFixed(2) === threshold ? threshold.toFixed(2) : String(+threshold.toFixed(6)));
 
-/** The report; `current` is the server's threshold, added to the grid when it falls between its steps. */
-export function curveReport({ children, enrolled, skipped = {}, undetected = [], trials }, current = DEFAULT_THRESHOLD) {
-  const grid = [...new Set([...GRID, +current.toFixed(3)])].sort((a, b) => a - b);
+/** The report; `current` is the server's threshold, scored exactly, added to the grid when it falls between steps. */
+export function curveReport({ children, enrolled, skipped = {}, undetected = [], silent = [], trials }, current = DEFAULT_THRESHOLD) {
+  const grid = [...new Set([...GRID, current])].sort((a, b) => a - b);
   const points = curve(trials, grid);
   // Enrollment is refused when its three sentences agree less than the threshold.
   const enrollLimit = Math.min(...Object.values(enrolled).map(e => e.consistency));
   const genuine = trials.filter(t => t.genuine), impostor = trials.filter(t => !t.genuine);
   const split = new Set(trials.filter(t => t.pieces > 1).map(t => t.file)).size;
+  const approximate = new Set(trials.filter(t => t.approximate).map(t => t.file)).size;
   const lines = ['# 声纹阈值曲线', '', `孩子 ${children.length} 个（${children.join('、')}），本人的句子 ${genuine.length} 条，别人的句子 ${impostor.length} 条。`,
     `不足 ${MIN_CHECK_SECONDS} 秒、服务器不检查直接放行的：本人 ${genuine.filter(t => !t.checked).length} 条，别人 ${impostor.filter(t => !t.checked).length} 条（都算“听了”）。`,
-    `一段录音被判停切成几句、每句分开算的：${split} 段。判停根本没起来、服务器收不到的录音（不计入）：${undetected.length} 段。`,
+    `一段录音被判停切成几句、每句分开算的：${split} 段。判停根本没起来、服务器收不到的录音（不计入）：${undetected.length} 段。标成“没人说话”的对话录音（不计入）：${silent.length} 段。`,
+    '读句子的录音按固定切句估算：真实对话里，声纹拒绝或识别服务判断说完会让平板重新判停，切法可能不同（这部分看回放评测）。',
+    ...(approximate ? [`有 ${approximate} 段对话录音是旧版服务器存的，没记下检查了多长，按 1.5 秒重新切的，分数是近似值。`] : []),
     ...Object.entries(skipped).map(([child, why]) => `${child} 没算：${why}。`),
     `录入的三句一致度：${Object.entries(enrolled).map(([child, e]) => `${child} ${e.consistency.toFixed(3)}`).join('，')}；阈值高过它，这个孩子录入就会失败。`, '',
     '| 阈值 | 误拒（孩子的话被丢） | 误收（别人的话被听） | 录入 |', '|---|---|---|---|'];
   for (const p of points) {
-    const here = Math.abs(p.threshold - current) < 1e-9 ? '（现在）' : '';
-    lines.push(`| ${p.threshold.toFixed(2)}${here} | ${pct(p.frr)} | ${pct(p.far)} | ${p.threshold > enrollLimit ? '会失败' : '能通过'} |`);
+    const here = p.threshold === current ? '（现在）' : '';
+    lines.push(`| ${shown(p.threshold)}${here} | ${pct(p.frr)} | ${pct(p.far)} | ${p.threshold > enrollLimit ? '会失败' : '能通过'} |`);
   }
-  const usable = points.filter(p => p.frr !== null && p.far !== null && p.threshold <= enrollLimit);
-  if (usable.length) {
-    const eer = usable.reduce((a, b) => (Math.abs(b.frr - b.far) < Math.abs(a.frr - a.far) ? b : a));
-    lines.push('', `录入能通过的阈值里，误拒和误收最接近的：${eer.threshold.toFixed(2)}（误拒 ${pct(eer.frr)}，误收 ${pct(eer.far)}）。`,
-      '孩子的话被丢比别人的话被听更伤体验：一般选误拒 ≤ 2% 里误收最低的那个。');
-    const choice = usable.filter(p => p.frr <= 0.02).sort((a, b) => a.far - b.far || b.threshold - a.threshold)[0];
-    if (choice && choice.far <= 0.2) lines.push(`按这个标准：${choice.threshold.toFixed(2)}（误拒 ${pct(choice.frr)}，误收 ${pct(choice.far)}）。服务器上设 SPEAKER_THRESHOLD=${choice.threshold.toFixed(2)}。`);
-    else lines.push(`没有一个阈值能在误拒 ≤ 2% 的同时把误收压到 20% 以下${choice ? `（最好的是 ${choice.threshold.toFixed(2)}，误收 ${pct(choice.far)}）` : ''}：调阈值解决不了，先看录入的句子和被误拒、误收的那几条。`);
-  } else {
+  const passing = points.filter(p => p.threshold <= enrollLimit);
+  if (!impostor.length || !genuine.length) {
+    lines.push('', !impostor.length
+      ? '没有别人的录音，算不出误收：请家里的大人、兄弟姐妹也读一遍声纹句，或者在对话录音里标出别人的声音。'
+      : '没有孩子本人的录音可比（除了录入用的三句），算不出误拒：请孩子再多读几句。');
+  } else if (!passing.length) {
     lines.push('', '没有录入能通过的阈值：录入的三句彼此就不像，先重录声纹句。');
+  } else {
+    const eer = passing.reduce((a, b) => (Math.abs(b.frr - b.far) < Math.abs(a.frr - a.far) ? b : a));
+    lines.push('', `录入能通过的阈值里，误拒和误收最接近的：${shown(eer.threshold)}（误拒 ${pct(eer.frr)}，误收 ${pct(eer.far)}）。`,
+      '孩子的话被丢比别人的话被听更伤体验：一般选误拒 ≤ 2% 里误收最低的那个。');
+    const choice = passing.filter(p => p.frr <= 0.02).sort((a, b) => a.far - b.far || b.threshold - a.threshold)[0];
+    if (choice && choice.far <= 0.2) lines.push(`按这个标准：${shown(choice.threshold)}（误拒 ${pct(choice.frr)}，误收 ${pct(choice.far)}）。服务器上设 SPEAKER_THRESHOLD=${shown(choice.threshold)}。`);
+    else lines.push(`没有一个阈值能在误拒 ≤ 2% 的同时把误收压到 20% 以下${choice ? `（最好的是 ${shown(choice.threshold)}，误收 ${pct(choice.far)}）` : ''}：调阈值解决不了，先看录入的句子和被误拒、误收的那几条。`);
   }
   const scored = trials.filter(t => t.checked);
   const worst = [...scored.filter(t => t.genuine).sort((a, b) => a.score - b.score).slice(0, 5), ...scored.filter(t => !t.genuine).sort((a, b) => b.score - a.score).slice(0, 5)];
   if (worst.length) {
     lines.push('', '## 最容易弄错的', '', '| 孩子 | 录音 | 是本人 | 相似度 |', '|---|---|---|---|');
-    for (const t of worst) lines.push(`| ${t.child} | ${t.file}${t.pieces > 1 ? `（第 ${t.piece}/${t.pieces} 句）` : ''} | ${t.genuine ? '是' : '否'} | ${t.score.toFixed(3)} |`);
+    for (const t of worst) lines.push(`| ${t.child} | ${t.file}${t.pieces > 1 ? `（第 ${t.piece}/${t.pieces} 句）` : ''} | ${t.genuine ? '是' : '否'} | ${t.score.toFixed(3)}${t.approximate ? '（近似）' : ''} |`);
   }
   lines.push('', '## 录入用的句子', '', ...Object.entries(enrolled).map(([child, e]) => `- ${child}：${e.files.join('，')}`));
   if (undetected.length) lines.push('', '## 判停没起来的录音', '', ...undetected.map(file => `- ${file}`));

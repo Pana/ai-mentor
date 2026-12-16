@@ -660,8 +660,9 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
 
   // Saved conversation audio (保存对话录音, recordings.mjs): for testing the teacher on the family's own children. The
   // parent turns it on per child; `available` is false unless the server sets TEACHER_RECORDINGS_DAYS. Recordings are
-  // removed after `days` days; DELETE removes them all now (the setting stays as it is). What is kept is reported, and
-  // can be deleted, also after the server turned the feature off: those recordings stay until their day comes.
+  // removed on the day `days` days after; DELETE removes them all now (the setting stays as it is). The setting, what is
+  // kept, and deleting both work also after the server turned the feature off, so a parent can still say no before it
+  // is turned on again.
   const recordingState = childId => {
     const row = q('SELECT enabled FROM teacher_recording_settings WHERE child_id = ?').get(childId);
     const kept = recordings ? recordings.stats(childId) : { sentences: 0, bytes: 0, oldestDay: null };
@@ -672,6 +673,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     const child = childIn(familyId, params.id), enabled = bool(body.enabled);
     q(`INSERT INTO teacher_recording_settings (child_id, family_id, enabled, updated_at) VALUES (?, ?, ?, ?)
       ON CONFLICT (child_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`).run(child.id, familyId, enabled ? 1 : 0, iso());
+    if (!enabled) recordings?.revoke(child.id); // a sentence being heard right now is not saved either
     return recordingState(child.id);
   });
   route('DELETE', '/v1/children/:id/recordings', PARENT, ({ familyId, params }) => {

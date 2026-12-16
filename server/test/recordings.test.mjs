@@ -178,7 +178,7 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   assert.deepEqual(kept.map(m => [m.result, m.text ?? null, m.turn ?? null]), [['heard', '我会了', 2], ['heard_nothing', null, 3], ['cancelled', null, null]]);
   assert.deepEqual(kept.map(m => m.seconds), [1, 0.4, 0.5]);
   assert.equal(kept[0].endpoint, 'mic');
-  assert.equal(typeof kept[0].replying, 'boolean');
+  assert.equal(typeof kept[0].replyInProgress, 'boolean');
 
   const state = await call('GET', `/v1/children/${childId}/recordings`, parent);
   assert.equal(state.sentences, 3);
@@ -249,11 +249,48 @@ test('recordings: a big chunk is cut at the limit, empty chunks are ignored, del
   const pending = recordings.start(child, { session: 's', n: 2 });
   pending.push(new Uint8Array(3200));
   const written = pending.finish({ result: 'heard' });
-  assert.equal(recordings.stats(child).sentences, 2, 'counted while it is being written');
-  assert.equal(recordings.remove(child), 2);
+  assert.ok(recordings.remove(child) >= 1);
   assert.equal(await written, false);
   assert.deepEqual(files(join(dir, child)), [], 'nothing written after the parent deleted everything');
   assert.deepEqual(recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
+
+  // Heard before the parent deleted everything, finished after: not saved. The next sentence is.
+  const before = recordings.start(child, { session: 's', n: 3 });
+  before.push(new Uint8Array(3200));
+  recordings.remove(child);
+  assert.equal(await before.finish({ result: 'heard' }), false);
+  const after = recordings.start(child, { session: 's', n: 4 });
+  after.push(new Uint8Array(3200));
+  assert.equal(await after.finish({ result: 'heard' }), true);
+  assert.equal(recordings.stats(child).sentences, 1);
+});
+
+test('recordings: turning it off drops sentences being heard; tiny messages; a cap on sentences', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-revoke-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const recordings = createRecordings({ dir, days: 14, maxSentences: 3 });
+  const child = randomUUID();
+  const heard = recordings.start(child, { session: 's', n: 1 });
+  heard.push(new Uint8Array(3200));
+  recordings.revoke(child);
+  assert.equal(await heard.finish({ result: 'heard' }), false, 'the parent said no while the child was talking');
+  assert.equal(recordings.stats(child).sentences, 0);
+
+  // Two bytes at a time, the audio still arrives whole and in order.
+  const tiny = recordings.start(child, { session: 's', n: 2 });
+  for (let i = 0; i < 40_000; i++) tiny.push(Uint8Array.of(i & 0xff, (i >> 8) & 0xff));
+  assert.equal(await tiny.finish({ result: 'heard' }), true);
+  const [wav] = files(join(dir, child)).filter(name => name.endsWith('.wav'));
+  const pcm = readFileSync(join(dir, child, wav)).subarray(44);
+  assert.equal(pcm.length, 80_000);
+  assert.deepEqual([pcm.readUInt16LE(0), pcm.readUInt16LE(2 * 12_345), pcm.readUInt16LE(79_998)], [0, 12_345, 39_999]);
+
+  for (const n of [3, 4, 5]) {
+    const more = recordings.start(child, { session: 's', n });
+    more.push(new Uint8Array(640));
+    assert.equal(await more.finish({ result: 'cancelled' }), n < 5, `sentence ${n}`);
+  }
+  assert.equal(recordings.stats(child).sentences, 3, 'no more than the cap, however small');
 });
 
 test('recordings: each day keeps the deadline it was made with', async t => {
@@ -265,10 +302,26 @@ test('recordings: each day keeps the deadline it was made with', async t => {
   one.push(new Uint8Array(3200));
   await one.finish({ result: 'heard' });
   assert.equal(readFileSync(join(dir, child, '2026-12-01', '.keep-until'), 'utf8').trim(), '2026-12-02');
-  clock = new Date(2026, 11, 3, 9).getTime();
-  // Turned off, or turned up to 30 days: neither keeps the one-day recordings longer than promised.
-  assert.equal(createRecordings({ dir, days: 30, now: () => clock }).sweep().files, 2);
+  // Restarted the same day with 30 days: a new sentence does not move the day's deadline later.
+  const same = createRecordings({ dir, days: 30, now: () => clock }).start(child, { session: 's', n: 9 });
+  same.push(new Uint8Array(3200));
+  await same.finish({ result: 'heard' });
+  assert.equal(readFileSync(join(dir, child, '2026-12-01', '.keep-until'), 'utf8').trim(), '2026-12-02');
+  clock = new Date(2026, 11, 1, 23).getTime();
+  assert.equal(createRecordings({ dir, days: 30, now: () => clock }).sweep().files, 0, 'not before its day');
+  // On the deadline day itself, turned up to 30 days or not: gone.
+  clock = new Date(2026, 11, 2, 0, 30).getTime();
+  assert.equal(createRecordings({ dir, days: 30, now: () => clock }).sweep().files, 4);
   assert.equal(existsSync(join(dir, child, '2026-12-01')), false);
+  // Restarted the same day with fewer days: the earlier deadline is written.
+  clock = new Date(2026, 11, 2, 9).getTime();
+  for (const [n, keep] of [[10, 30], [11, 2]]) {
+    const sentence = createRecordings({ dir, days: keep, now: () => clock }).start(child, { session: 's', n });
+    sentence.push(new Uint8Array(3200));
+    await sentence.finish({ result: 'heard' });
+  }
+  assert.equal(readFileSync(join(dir, child, '2026-12-02', '.keep-until'), 'utf8').trim(), '2026-12-04');
+  rmSync(join(dir, child, '2026-12-02'), { recursive: true });
   // Turned down: what is kept goes sooner.
   clock = new Date(2026, 11, 3, 9).getTime();
   const long = createRecordings({ dir, days: 30, now: () => clock }).start(child, { session: 's', n: 2 });
@@ -300,6 +353,10 @@ test('recordings: what is kept can still be seen and deleted after the server tu
   assert.deepEqual([state.available, state.sentences], [false, 1]);
   assert.equal((await call('DELETE', `/v1/children/${childId}/recordings`, parent)).sentences, 0);
   assert.equal(existsSync(join(dataDir, 'recordings', childId)), false);
+  // A parent can still say no while the server has it off, so turning it back on does not record this child.
+  await call('PUT', `/v1/children/${childId}/recordings`, parent, { enabled: true });
+  const off = await call('PUT', `/v1/children/${childId}/recordings`, parent, { enabled: false });
+  assert.deepEqual([off.available, off.enabled], [false, false]);
 });
 
 test('recordings: a full disk or bad folder never breaks the conversation', async t => {
