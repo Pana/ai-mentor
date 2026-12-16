@@ -1,7 +1,10 @@
 import { VoiceActivityDetector, levelOf } from './vad.mjs';
 
-const CHUNK_MS = 40;
-const PREROLL_CHUNKS = 8; // ~320 ms: the first syllable starts before the detector is sure
+// Exported for the replay evaluation (server/eval/audio-tools.mjs), which sends audio the way this file does.
+/** Each mic chunk (capture-worklet.mjs posts 640 samples at 16 kHz). */
+export const CHUNK_MS = 40;
+/** ~320 ms: the first syllable starts before the detector is sure. */
+export const PREROLL_CHUNKS = 8;
 
 /**
  * Mic capture at 16 kHz PCM16 with the browser's echo cancellation, voice activity detection, and playback of

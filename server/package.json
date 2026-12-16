@@ -10,7 +10,9 @@
     "test": "node --test",
     "eval:teacher": "node --env-file=.env eval/teacher-eval.mjs",
     "eval:memory": "node --env-file=.env eval/memory-eval.mjs",
-    "eval:vision": "node --env-file=.env eval/vision-eval.mjs"
+    "eval:vision": "node --env-file=.env eval/vision-eval.mjs",
+    "eval:replay": "node eval/replay.mjs",
+    "eval:voiceprint": "node --env-file-if-exists=.env eval/voiceprint-curve.mjs"
   },
   "dependencies": {
     "ws": "^8.22.2"

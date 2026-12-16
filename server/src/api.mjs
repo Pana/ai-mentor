@@ -129,12 +129,14 @@ async function readBody(req, max) {
  * @param {() => number} [options.now] clock in milliseconds, for tests
  * @param {{seal: Function, open: Function} | null} [options.voiceprint] the voiceprint engine (voiceprint.mjs), or null
  *   when the server cannot do voiceprint; it encrypts the stored voiceprints
+ * @param {object | null} [options.recordings] saved conversation audio (recordings.mjs `createRecordings`), or null
  * @returns {{handle: Function, db: object, deviceFor: Function, learnerContext: Function, voiceprintFor: Function,
  *   saveVoiceprint: Function, saveTeacherMemory: Function, saveTeacherAlert: Function, recordPractice: Function,
- *   practiceByPoint: Function, sweepFiles: Function, close: Function}} `handle(req, res)` answers `/v1/*` requests
+ *   practiceByPoint: Function, sweepFiles: Function, recordingFor: Function, deviceActive: Function, childExists: Function,
+ *   recordings: object | null, close: Function}} `handle(req, res)` answers `/v1/*` requests
  *   (resolves false for paths it does not own); the rest serve the voice teacher and maintenance
  */
-export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now, voiceprint = null }) {
+export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now, voiceprint = null, recordings = null }) {
   if (bootstrapToken && (bootstrapToken.length < 24 || /\s/.test(bootstrapToken))) throw new Error('PARENT_BOOTSTRAP_TOKEN must contain at least 24 non-space characters');
   mkdirSync(join(dataDir, 'files'), { recursive: true });
   const db = openDatabase(join(dataDir, 'littlebear.db'));
@@ -559,8 +561,13 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     record(familyId, 'homework', hw.id, 'DELETE');
   }
 
-  route('DELETE', '/v1/children/:id', PARENT, ({ familyId, params }) => transaction(db, () => {
+  route('DELETE', '/v1/children/:id', PARENT, async ({ familyId, params }) => {
+    let removal = null, answer;
+    try {
+      answer = transaction(db, () => {
     const child = childIn(familyId, params.id);
+    // Moved aside first (a rename): put back if anything below fails, deleted for good only once this commits.
+    removal = recordings?.remove(child.id, { forChild: true }) ?? null;
     for (const hw of q('SELECT * FROM homework WHERE child_id = ?').all(child.id)) deleteHomeworkRows(familyId, hw);
     for (const r of q('SELECT id FROM routines WHERE child_id = ?').all(child.id)) record(familyId, 'routine', r.id, 'DELETE');
     q('DELETE FROM routines WHERE child_id = ?').run(child.id);
@@ -569,10 +576,15 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
     q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
     q('DELETE FROM voiceprints WHERE child_id = ?').run(child.id);
+    q('DELETE FROM teacher_recording_settings WHERE child_id = ?').run(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
-  }));
+      });
+    } catch (error) { removal?.restore(); throw error; }
+    await removal?.done(); // a recording being written when it was deleted is gone too
+    return answer;
+  });
 
   // What the voice teacher remembers about a child (see `saveTeacherMemory`, memory.mjs). The parent reads it, corrects
   // the profile, deletes single points or conversation summaries, or clears all of it. `card` and `sessions` (how many
@@ -653,6 +665,30 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     const child = childIn(familyId, params.id);
     q('UPDATE voiceprints SET embedding = NULL, enrolled_at = NULL, updated_at = ? WHERE child_id = ?').run(iso(), child.id);
     return voiceprintState(child.id);
+  });
+
+  // Saved conversation audio (保存对话录音, recordings.mjs): for testing the teacher on the family's own children. The
+  // parent turns it on per child; `available` is false unless the server sets TEACHER_RECORDINGS_DAYS. Recordings are
+  // removed on the day `days` days after; DELETE removes them all now (the setting stays as it is). The setting, what is
+  // kept, and deleting both work also after the server turned the feature off, so a parent can still say no before it
+  // is turned on again.
+  const recordingState = async childId => {
+    const row = q('SELECT enabled FROM teacher_recording_settings WHERE child_id = ?').get(childId);
+    const kept = recordings ? await recordings.stats(childId) : { sentences: 0, bytes: 0, oldestDay: null };
+    return { available: Boolean(recordings?.enabled), enabled: !!row?.enabled, days: recordings?.days ?? 0, ...kept };
+  };
+  route('GET', '/v1/children/:id/recordings', PARENT, ({ familyId, params }) => recordingState(childIn(familyId, params.id).id));
+  route('PUT', '/v1/children/:id/recordings', PARENT, async ({ familyId, params, body }) => {
+    const child = childIn(familyId, params.id), enabled = bool(body.enabled);
+    q(`INSERT INTO teacher_recording_settings (child_id, family_id, enabled, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (child_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`).run(child.id, familyId, enabled ? 1 : 0, iso());
+    if (!enabled) await recordings?.revoke(child.id).done(); // a sentence being heard right now is not saved either
+    return recordingState(child.id);
+  });
+  route('DELETE', '/v1/children/:id/recordings', PARENT, async ({ familyId, params }) => {
+    const child = childIn(familyId, params.id);
+    await recordings?.remove(child.id).done(); // answered only once it is all gone, a write that was under way included
+    return recordingState(child.id);
   });
 
   // The mistake book: what the child practised with the voice teacher, weak points first.
@@ -1121,7 +1157,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     });
     const memory = teacherMemoryOf(familyId, row.id);
     const { weak, practised } = practiceSummary(row.id);
-    return { child: { id: row.id, name: row.name, grade: row.grade }, today: date, homework, memory,
+    return { child: { id: row.id, name: row.name, grade: row.grade, createdAt: row.created_at }, today: date, homework, memory,
       practice: { weak: weak.slice(0, 12), practised } };
   }
 
@@ -1270,5 +1306,26 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       .run(voiceprint.seal(embedding, childId), iso(), iso(), childId, familyId).changes > 0;
   }
 
-  return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
+  /**
+   * Whether this child's conversation audio is saved now: the server allows it, a parent of this family turned it on,
+   * and the conversation's device is still allowed in. Asked for the very child the conversation started with
+   * (`createdAt`): a conversation keeps its child after the child is deleted, and the id may be used again for a new one.
+   * @param {string} familyId the conversation's family
+   * @param {{id: string, createdAt: string}} child the conversation's child (learnerContext's `child`)
+   * @param {string} deviceId the conversation's device
+   */
+  function recordingFor(familyId, child, deviceId) {
+    return Boolean(recordings?.enabled && deviceActive(deviceId) && q(`SELECT s.enabled FROM teacher_recording_settings s
+      JOIN children c ON c.id = s.child_id WHERE s.child_id = ? AND c.family_id = ? AND c.created_at = ?`).get(child.id, familyId, child.createdAt)?.enabled);
+  }
+  /** Whether a device may still talk to the server (not disconnected by a parent since it connected). */
+  function deviceActive(deviceId) {
+    return Boolean(q('SELECT 1 FROM devices WHERE id = ? AND revoked_at IS NULL').get(deviceId));
+  }
+  /** Whether a child exists (for finishing deletions a stopped server left). */
+  function childExists(childId) {
+    return Boolean(q('SELECT 1 FROM children WHERE id = ?').get(childId));
+  }
+
+  return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, recordingFor, deviceActive, childExists, recordings, close };
 }

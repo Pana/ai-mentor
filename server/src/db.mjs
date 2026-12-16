@@ -126,6 +126,11 @@ const migrations = [`
     id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT NOT NULL,
     turns INTEGER NOT NULL, summary TEXT NOT NULL, next_step TEXT NOT NULL DEFAULT '');
   CREATE INDEX teacher_sessions_child ON teacher_sessions (child_id, ended_at);
+`, `
+  -- Saved conversation audio (保存对话录音, recordings.mjs), for testing the voice teacher: off unless the server sets
+  -- TEACHER_RECORDINGS_DAYS and a parent turns it on here for one child. The audio is in DATA_DIR/recordings, not here.
+  CREATE TABLE teacher_recording_settings (
+    child_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
 `];
 
 export function openDatabase(path) {

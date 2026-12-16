@@ -100,7 +100,7 @@ import kotlinx.serialization.Serializable
             }
         }
         memory?.conversations?.let { conversations ->
-            FormSection("最近的对话", "每次聊完，小熊老师用自己的话记一句聊了什么、下次接着做什么，只留最近 10 次。录音和孩子的原话不会保存。") {
+            FormSection("最近的对话", "每次聊完，小熊老师用自己的话记一句聊了什么、下次接着做什么，只留最近 10 次。这些小结里没有录音，也没有孩子的原话。如果在家长端（iPhone 或 iPad）孩子的设置里打开了“对话录音（测试用）”，每句话的录音和识别出的文字另外存在服务器上，要在那里关掉或删除。") {
                 if (conversations.isEmpty()) Text("还没有对话记录。${child.name}和小熊老师聊完一次，这里会记下聊了什么。", color = Palette.ink2)
                 conversations.forEach { c ->
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -114,7 +114,7 @@ import kotlinx.serialization.Serializable
                 }
             }
         }
-        FormSection("小熊老师的记忆", "每次语音对话结束后，小熊老师记下学了什么、哪里卡住，下次接着教。录音和对话原文不会保存。") {
+        FormSection("小熊老师的记忆", "每次语音对话结束后，小熊老师记下学了什么、哪里卡住，下次接着教。这份记忆里没有录音，也没有对话原文；测试用的对话录音另算，见上面。") {
             val card = memory?.card.orEmpty()
             Text(if (card.isNotBlank()) card else if (memory == null) "正在读取…" else "还没有记录。",
                 color = if (card.isNotBlank()) Palette.ink else Palette.ink2, fontSize = 15.sp)
