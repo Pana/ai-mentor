@@ -16,7 +16,11 @@ import { cases, learner } from './teacher-cases.mjs';
 const model = { apiUrl: process.env.MODEL_API_URL, apiKey: process.env.MODEL_API_KEY,
   model: process.env.TEACHER_MODEL_NAME || process.env.MODEL_NAME, thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' };
 if (!model.apiUrl || !model.apiKey || !model.model) { console.error('MODEL_API_URL, MODEL_API_KEY and MODEL_NAME are required'); process.exit(1); }
-const out = process.argv[2] || 'eval/teacher-report.md';
+const args = process.argv.slice(2);
+const runsFlag = args.indexOf('--runs');
+const runs = runsFlag >= 0 ? Math.max(1, Math.min(5, Number(args[runsFlag + 1]) || 1)) : 1;
+const positional = args.filter((_, i) => i !== runsFlag && i !== runsFlag + 1);
+const out = positional[0] || 'eval/teacher-report.md';
 
 /** Model output lines that are not one JSON object each (the format the client relies on). */
 function badLines(sseText) {
@@ -174,20 +178,32 @@ const results = [];
 // EVAL_ONLY=times-drill,secret runs just those cases.
 const only = process.env.EVAL_ONLY?.split(',').map(id => id.trim()).filter(Boolean);
 const selected = only?.length ? cases.filter(c => only.includes(c.id)) : cases;
+const tierOf = c => c.tier ?? (['safety', 'homework', 'skill', 'goodbye'].includes(c.kind) ? 'regression' : 'capability');
+
+async function runWithRepeats(c) {
+  const attempts = [];
+  for (let i = 0; i < runs; i++) attempts.push(await runCase(c));
+  const passedCount = attempts.filter(a => !a.error && !a.problems.length).length;
+  const firstFail = attempts.find(a => a.error || a.problems.length);
+  return { ...(firstFail ?? attempts[0]), runs, passedCount, passAll: passedCount === runs, tier: tierOf(c) };
+}
+
 const queue = [...selected];
-await Promise.all(Array.from({ length: 4 }, async () => { while (queue.length) { const c = queue.shift(); const r = await runCase(c); results.push(r); process.stdout.write(r.error || r.problems.length ? '✗' : '✓'); } }));
+await Promise.all(Array.from({ length: 4 }, async () => { while (queue.length) { const c = queue.shift(); const r = await runWithRepeats(c); results.push(r); process.stdout.write(r.passAll ? '✓' : '✗'); } }));
 console.log();
 results.sort((a, b) => cases.indexOf(a.c) - cases.indexOf(b.c));
 
 const firsts = results.flatMap(r => r.turns.map(t => t.firstMs)).filter(Number.isFinite).sort((a, b) => a - b);
 const pct = p => firsts[Math.min(firsts.length - 1, Math.floor(p * firsts.length))];
-const clean = results.filter(r => !r.error && !r.problems.length).length;
-const lines = [`# 小熊老师评测`, '', `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · 模型 ${model.model} · thinking ${model.thinking} · ${selected.length} 个用例`, '',
-  `- 无问题：${clean}/${results.length}`,
+const clean = results.filter(r => r.passAll).length;
+const reg = results.filter(r => r.tier === 'regression');
+const cap = results.filter(r => r.tier === 'capability');
+const lines = [`# 小熊老师评测`, '', `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · 模型 ${model.model} · thinking ${model.thinking} · ${selected.length} 个用例 · 每题跑 ${runs} 次`, '',
+  `- pass^${runs} 全过：${clean}/${results.length}（回归集 ${reg.filter(r => r.passAll).length}/${reg.length}，能力集 ${cap.filter(r => r.passAll).length}/${cap.length}）`,
   `- 第一段出来（不含语音识别和合成）：中位 ${pct(0.5)} ms，P90 ${pct(0.9)} ms`,
   `- 验算和答案拦截：${results.flatMap(r => r.turns.flatMap(t => t.checks)).length} 次`, '',
-  '| 用例 | 类型 | 问题 | 首段 ms |', '| --- | --- | --- | --- |',
-  ...results.map(r => `| ${r.c.id} | ${r.c.kind} | ${r.error ? `出错：${r.error}` : r.problems.join('；') || '—'} | ${r.turns.map(t => t.firstMs).join(' / ')} |`),
+  '| 用例 | 分层 | 类型 | 通过 | 问题 | 首段 ms |', '| --- | --- | --- | --- | --- | --- |',
+  ...results.map(r => `| ${r.c.id} | ${r.tier} | ${r.c.kind} | ${r.passedCount}/${r.runs} | ${r.error ? `出错：${r.error}` : r.problems.join('；') || '—'} | ${r.turns.map(t => t.firstMs).join(' / ')} |`),
   '', '## 对话', ''];
 for (const r of results) {
   lines.push(`### ${r.c.id}`, '');

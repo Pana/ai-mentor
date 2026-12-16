@@ -19,7 +19,7 @@ const asr = createVolcAsr({ apiKey: process.env.VOLC_ASR_API_KEY, resourceId: pr
   url: process.env.VOLC_ASR_URL, streamUrl: process.env.VOLC_ASR_STREAM_URL });
 const tts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process.env.VOLC_ASR_API_KEY,
   resourceId: process.env.VOLC_TTS_RESOURCE_ID, speaker: process.env.VOLC_TTS_SPEAKER, url: process.env.VOLC_TTS_URL,
-  speechRate: Number(process.env.VOLC_TTS_SPEECH_RATE || 0) });
+  speechRate: Number(process.env.VOLC_TTS_SPEECH_RATE || 0), enableLatexTn: process.env.VOLC_TTS_LATEX_TN === 'true' });
 const hanzi = createHanzi({ token: process.env.TUTOR_DEVICE_TOKEN, dataDir: process.env.DATA_DIR || './data',
   model: { ...model, model: process.env.HANZI_MODEL_NAME || model.model, thinking: process.env.HANZI_MODEL_THINKING || 'disabled' }, asr });
 // 读诗用同一个火山语音账号，存成 mp3；声音和语速可以和小熊老师分开设，默认读得慢一点。

@@ -9,7 +9,7 @@ const FINISHED = 20_000_000;
  * audio that is saved as a file, like the poems page's read-aloud).
  */
 export function createVolcTts({ apiKey, resourceId = DEFAULT_RESOURCE_ID, speaker, url = DEFAULT_URL, speechRate = 0,
-  format = 'pcm', fetchImpl = fetch } = {}) {
+  format = 'pcm', enableLatexTn = false, fetchImpl = fetch } = {}) {
   if (!apiKey || !speaker) return null;
   resourceId ||= DEFAULT_RESOURCE_ID; url ||= DEFAULT_URL;
   return {
@@ -18,10 +18,11 @@ export function createVolcTts({ apiKey, resourceId = DEFAULT_RESOURCE_ID, speake
     voice: `${resourceId}|${speaker}|${speechRate}|${format}`,
     /** Yields PCM chunks for `text` as they arrive. */
     async *synthesize(text, { signal } = {}) {
+      const reqParams = { text, speaker, audio_params: { format, sample_rate: TTS_SAMPLE_RATE, speech_rate: speechRate } };
+      if (enableLatexTn) reqParams.additions = JSON.stringify({ enable_latex_tn: true });
       const response = await fetchImpl(url, { method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey, 'X-Api-Resource-Id': resourceId },
-        body: JSON.stringify({ user: { uid: 'littlebear-teacher' }, req_params: { text, speaker,
-          audio_params: { format, sample_rate: TTS_SAMPLE_RATE, speech_rate: speechRate } } }) });
+        body: JSON.stringify({ user: { uid: 'littlebear-teacher' }, req_params: reqParams }) });
       if (!response.ok) throw new Error(`volc_tts_http_${response.status}`);
       const decoder = new TextDecoder();
       let buffer = '', finished = false;

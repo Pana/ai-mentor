@@ -3,6 +3,7 @@ import { acceptWebSocket } from './websocket.mjs';
 import { Board, describeLearner, extractHotwords, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
 import { activeSpeechBytes } from './audio-utils.mjs';
 import { createFillerBank } from './filler.mjs';
+import { prepareForTts, stripTtsTags } from './tts-text.mjs';
 import { isPhoto, lookAt } from './look.mjs';
 import { ALERT_KINDS, checkExternalSafety, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
 import { answerGuard } from './answers.mjs';
@@ -374,6 +375,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (stale()) return;
           clock.model ??= Date.now() - asking;
           let raw = item, last = false;
+          if (typeof raw?.speech === 'string') raw = { ...raw, speech: stripTtsTags(raw.speech) };
           if (ALERT_KINDS.includes(raw?.alert)) alertParent(raw.alert, text);
           const candidateText = `${raw?.speech ?? ''}\n${JSON.stringify(raw?.board ?? [])}`;
           let blocked = unsafeSpeech(candidateText);
@@ -405,8 +407,10 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           let audio = false;
           if (tts && segment.speech) {
             try {
+              const ttsInput = prepareForTts(segment.speech);
+              clock.ttsChars = (clock.ttsChars ?? 0) + [...ttsInput].length;
               let odd = null; // a sample split across two chunks: frames always carry whole 16-bit samples
-              for await (const chunk of tts.synthesize(segment.speech, { signal })) {
+              for await (const chunk of tts.synthesize(ttsInput, { signal })) {
                 if (stale()) return;
                 let pcm = odd ? Buffer.concat([odd, chunk]) : chunk;
                 odd = pcm.length % 2 ? pcm.subarray(pcm.length - 1) : null;
