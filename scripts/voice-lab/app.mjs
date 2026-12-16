@@ -10,6 +10,11 @@ const KIND = {
 // The worklet posts 40 ms batches, and the mic runs a little behind the button: keep recording this long after the
 // release so the last syllable is not cut off.
 const POST_ROLL_MS = 120;
+/** A take stops itself here, just under the lab server's 60 s limit for one upload. */
+const MAX_TAKE_MS = 58_000;
+let takeTimer = null;
+/** One player for listening back: stopped before a new take, so the speakers never play into the mic. */
+const player = new Audio();
 const PAGE = 50;
 
 /** A call to the lab's own server; network and server failures both become an Error with a message to show. */
@@ -94,7 +99,11 @@ function wavUrl(pcm) {
 let prompts = [], index = 0, speaker = '', role = 'child';
 /** The take just saved, to listen back to: only for the same reader and prompt. */
 let lastTake = null;
-const forgetTake = () => { if (lastTake) URL.revokeObjectURL(lastTake.url); lastTake = null; };
+const forgetTake = () => {
+  if (!lastTake) return;
+  player.pause(); player.removeAttribute('src'); player.load(); // let go of the old take before revoking it
+  URL.revokeObjectURL(lastTake.url); lastTake = null;
+};
 /** Who is reading what, fixed when the button goes down: switching reader meanwhile cannot relabel the take. */
 let take = null;
 /** The button or Space is down; cleared on release, so a release while the mic is still opening is not lost. */
@@ -146,7 +155,10 @@ async function startTake() {
   take = { speaker, role, prompt: prompts[index] };
   try { await openMic(); await mic.ctx.resume(); } catch (error) { pressed = false; take = null; $('rec-state').textContent = `打不开麦克风：${error.message}`; return; }
   if (!pressed) { take = null; return; } // let go (or the window lost focus) while the mic was opening
+  player.pause();
   chunks = [];
+  clearTimeout(takeTimer);
+  takeTimer = setTimeout(() => { endTake(); $('rec-state').textContent = '一句最长 58 秒，已经自动停了。'; }, MAX_TAKE_MS);
   $('rec').classList.add('on'); $('rec').textContent = '在录…';
   $('rec-state').textContent = '说完松开。';
 }
@@ -157,6 +169,7 @@ function cancelTake() {
   const wasRecording = Boolean(chunks);
   pressed = false;
   if (!wasRecording) return;
+  clearTimeout(takeTimer);
   chunks = null; take = null; resetButton();
   $('rec-state').textContent = '没录完（窗口切走了），这句没保存，再按住说一次。';
 }
@@ -164,6 +177,7 @@ function cancelTake() {
 async function endTake() {
   pressed = false;
   if (!chunks || finishing) return;
+  clearTimeout(takeTimer);
   finishing = true;
   $('rec').textContent = '收尾…';
   await new Promise(resolve => setTimeout(resolve, POST_ROLL_MS));
@@ -198,7 +212,11 @@ function spaceRecords(event) {
 }
 document.addEventListener('keydown', event => { if (spaceRecords(event)) { event.preventDefault(); if (!event.repeat) startTake(); } });
 document.addEventListener('keyup', event => { if (spaceRecords(event)) { event.preventDefault(); endTake(); } });
-$('play').onclick = () => { if (lastTake) new Audio(lastTake.url).play(); };
+$('play').onclick = () => {
+  if (!lastTake || busy()) return;
+  player.pause(); player.src = lastTake.url; player.currentTime = 0;
+  player.play().catch(() => {});
+};
 $('next').onclick = () => { if (!busy()) { index = Math.min(prompts.length - 1, index + 1); show(); $('rec').focus(); } };
 
 // ---- Labelling captured conversation audio

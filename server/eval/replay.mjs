@@ -42,8 +42,16 @@ const hasWords = text => Boolean(String(text ?? '').trim());
  * Each sentence sent is followed by turn number: its words (or an empty answer), the reply the server started for it,
  * and that reply's first audio. What did not come back in time is listed in `incomplete`, errors in `errors`.
  */
+/** A recording that could not be replayed at all (unreadable, removed meanwhile): a failed row, not a stopped run. */
+export function failedRow(sample, message) {
+  return { file: sample.file, source: sample.source, kind: sample.kind, speaker: sample.speaker, said: sample.said,
+    before: sample.before ?? [], after: sample.after ?? [], utterances: 0, finals: [], empties: 0, cancels: 0, rejected: 0,
+    ends: [], errors: [], incomplete: [], error: message, heard: '', cer: 1, keywords: keywordHits(sample.keywords, ''), pass: false };
+}
+
 export async function replayOne(sample, { url, token, childId, speed = 1, full = false, timeoutMs = 20_000 }) {
-  const pcm = readWav(sample.path);
+  let pcm;
+  try { pcm = readWav(sample.path); } catch (error) { return failedRow(sample, `读不了录音：${error.message}`); }
   const audio = Buffer.concat([roomNoise(LEAD_MS), pcm, roomNoise(TRAIL_MS, 7)]);
   const bounds = speechBounds(pcm);
   const speechEnd = bounds ? bounds.endMs + LEAD_MS : null;
@@ -70,7 +78,7 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
   const responses = new Map(); // reply number (as in audio frames, 16 bits) → turn
   const endSentence = by => {
     speaking = false; turn += 1;
-    const record = { turn, by, at: now() };
+    const record = { turn, by, at: now(), from: startedAt };
     turns.set(turn, record); out.ends.push(record);
     send({ type: 'input.audio.end', turn });
   };
@@ -88,7 +96,9 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
       const record = turns.get(responses.get(response));
       if (record && record.firstAudio === undefined) {
         record.firstAudio = now();
-        if (!full) send({ type: 'response.cancel', response: record.response }); // one frame is enough to time it
+        // One frame is enough to time it. Nothing of it was heard (`played: 0`): the server forgets the reply and any
+        // question in it, so the next piece of a split take is not taken as an answer to it.
+        if (!full) send({ type: 'response.cancel', response: record.response, played: 0 });
       }
       return;
     }
@@ -203,15 +213,18 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
   const score = cer(sample.said, out.heard);
   Object.assign(out, { cer: score.cer, charErrors: score.errors, length: score.length, keywordList: sample.keywords ?? [],
     keywords: keywordHits(sample.keywords, out.heard) });
-  // Latency belongs to the last sentence, and only when that sentence was heard and answered.
+  // Latency belongs to the last sentence, and only when that sentence was heard, answered, and held the end of the
+  // speech: a last word the detector never started on leaves an earlier sentence last, which would time too short.
   const last = out.ends.at(-1);
-  if (speechEnd !== null && last && hasWords(last.final?.text)) {
+  const coversEnd = last && speechEnd !== null && last.from <= speechEnd && last.at >= speechEnd - 2 * CHUNK_MS;
+  if (last && speechEnd !== null && !coversEnd) out.latencyNote = '最后说的话没有被送出，不计延迟';
+  if (coversEnd && hasWords(last.final?.text)) {
     out.endpointMs = Math.round(last.at - speechEnd);
     out.endpointBy = last.by;
     out.asrMs = Math.round(last.final.at - last.at);
     if (last.firstAudio !== undefined) { out.feltMs = Math.round(last.firstAudio - speechEnd); out.replyMs = Math.round(last.firstAudio - last.final.at); }
   }
-  out.ends = out.ends.map(({ turn: n, by, at }) => ({ turn: n, by, at }));
+  out.ends = out.ends.map(({ turn: n, by, at, from }) => ({ turn: n, by, from, at }));
   out.pass = passes(out);
   return out;
 }
@@ -240,6 +253,9 @@ export function passes(result) {
   if (result.kind === 'pause' && (result.ends.length !== 1 || words !== 1)) return false;
   return keywordHits(required(result), result.heard).missed.length === 0;
 }
+
+/** Text from a label or the recognizer as one Markdown table cell: a | or a line break must not change the table. */
+export const cell = value => String(value ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\s*[\r\n]+\s*/g, ' ');
 
 /** Why a recording failed, for the report: errors first, then a rejected voice, then a sentence dropped for having no words. */
 function failureNote(result) {
@@ -275,7 +291,7 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
     lines.push(`| ${KIND_NAMES[kind] ?? kind} | ${group.length} | ${pct(group.filter(r => r.pass).length, group.length)} | ${spoken.length ? `${(corpusCer(spoken.map(r => ({ said: r.said, heard: r.heard }))) * 100).toFixed(1)}%` : '—'} | ${keywords.length ? pct(keywords.filter(Boolean).length, keywords.length) : '—'} | ${spoken.length ? `${split} / ${spoken.length}` : '—'} | ${noiseTurns === null ? '—' : `${noiseTurns} / ${quiet.length}`} |`);
   }
   const timed = results.filter(r => r.feltMs !== undefined);
-  lines.push('', '## 延迟（从真正说完算起）', '', `有回复声音的 ${timed.length} 条。说完判断由麦克风还是识别服务做出：${timed.filter(r => r.endpointBy === 'mic').length} / ${timed.filter(r => r.endpointBy === 'asr').length}。`, '',
+  lines.push('', '## 延迟（从真正说完算起）', '', `有回复声音的 ${timed.length} 条。说完判断由麦克风还是识别服务做出：${timed.filter(r => r.endpointBy === 'mic').length} / ${timed.filter(r => r.endpointBy === 'asr').length}。${results.some(r => r.latencyNote) ? `最后说的话没被送出、不计延迟的：${results.filter(r => r.latencyNote).length} 条。` : ''}`, '',
     '| | P50 | P90 | 最大 |', '|---|---|---|---|');
   for (const [name, key] of [['等说完', 'endpointMs'], ['识别出结果', 'asrMs'], ['模型和合成到第一段声音', 'replyMs'], ['孩子感受到的', 'feltMs']]) {
     const values = timed.map(r => r[key]);
@@ -287,7 +303,7 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
   if (failed.length) {
     lines.push('', '## 没通过的', '', '| 录音 | 类别 | 实际说的 | 识别出的 | 分成几句 | 说明 |', '|---|---|---|---|---|---|');
     for (const r of failed) {
-      lines.push(`| ${r.file} | ${KIND_NAMES[r.kind] ?? r.kind} | ${r.said || '（无）'} | ${r.finals.map(f => f.text).join(' / ') || '（无）'} | ${r.ends.length} | ${failureNote(r)} |`);
+      lines.push(`| ${cell(r.file)} | ${KIND_NAMES[r.kind] ?? r.kind} | ${cell(r.said) || '（无）'} | ${cell(r.finals.map(f => f.text).join(' / ')) || '（无）'} | ${r.ends.length} | ${cell(failureNote(r))} |`);
     }
   }
   return lines.join('\n');
@@ -343,7 +359,9 @@ if (isMain(import.meta)) {
   console.log(`Replaying ${samples.length} recordings to ${values.url} (about ${Math.round(samples.reduce((n, s) => n + 6, 0) / 60)} min)…`);
   const results = [];
   for (const [i, sample] of samples.entries()) {
-    const result = await replayOne(sample, { url: values.url, token, childId, full: values.full });
+    let result;
+    try { result = await replayOne(sample, { url: values.url, token, childId, full: values.full }); }
+    catch (error) { result = failedRow(sample, error.message); } // one bad recording does not lose the others
     results.push(result);
     console.log(`${i + 1}/${samples.length} ${result.pass ? 'ok  ' : 'FAIL'} ${sample.kind.padEnd(8)} cer ${(result.cer * 100).toFixed(0).padStart(3)}%  felt ${ms(result.feltMs)}${result.pass ? '' : `  ${failureNote(result)}`}`);
   }

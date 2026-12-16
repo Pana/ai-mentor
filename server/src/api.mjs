@@ -562,6 +562,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
 
   route('DELETE', '/v1/children/:id', PARENT, ({ familyId, params }) => transaction(db, () => {
     const child = childIn(familyId, params.id);
+    // First, before any file that a rollback could not bring back: if this fails, nothing else has changed.
+    recordings?.remove(child.id);
     for (const hw of q('SELECT * FROM homework WHERE child_id = ?').all(child.id)) deleteHomeworkRows(familyId, hw);
     for (const r of q('SELECT id FROM routines WHERE child_id = ?').all(child.id)) record(familyId, 'routine', r.id, 'DELETE');
     q('DELETE FROM routines WHERE child_id = ?').run(child.id);
@@ -571,7 +573,6 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
     q('DELETE FROM voiceprints WHERE child_id = ?').run(child.id);
     q('DELETE FROM teacher_recording_settings WHERE child_id = ?').run(child.id);
-    recordings?.remove(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };

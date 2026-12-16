@@ -25,6 +25,11 @@ export const MAX_BYTES_PER_CHILD = 1024 ** 3;
 export const MAX_SENTENCES_PER_CHILD = 20_000;
 /** Audio is copied into blocks of this size, so a client sending tiny messages cannot pile up small buffers. */
 const BLOCK_BYTES = 64 * 1024;
+/**
+ * Audio held for sentences being heard or written, all children together. Past it a new sentence is not recorded
+ * (recognition goes on as usual), so devices cannot fill the server's memory through recordings.
+ */
+export const MAX_PENDING_BYTES = 64 * 1024 ** 2;
 const CHILD_ID = /^[0-9a-f-]{36}$/;
 /** For day folders without `.keep-until` (none are written that way now): how long they are kept. */
 const DEFAULT_DAYS = 14;
@@ -67,21 +72,23 @@ function sizeOfDay(path) {
  * @param {() => number} [options.now] clock in milliseconds, for tests
  * @param {(error: Error) => void} [options.onError] a failed write never touches the conversation; it is only reported
  * @param {number} [options.maxSentences] per child, for tests (default `MAX_SENTENCES_PER_CHILD`)
+ * @param {number} [options.maxPending] for tests (default `MAX_PENDING_BYTES`)
  * @returns {{
  *   enabled: boolean, days: number,
- *   start: (childId: string, where: {session: string, n: number}) => {push: (chunk: Uint8Array) => void,
+ *   start: (childId: string, where: {session: string, n: number}) => null | {push: (chunk: Uint8Array) => void,
  *     finish: (outcome: Record<string, unknown>) => Promise<boolean>},
  *   stats: (childId: string) => {sentences: number, bytes: number, oldestDay: string | null},
  *   remove: (childId: string) => number,
  *   revoke: (childId: string) => void,
  *   sweep: () => {files: number, bytes: number}
  * }} `enabled`: the server keeps recordings (days > 0); `days`: for how long. `start` keeps one sentence: `push` its
- *   audio, then `finish` once with what became of it (resolves whether it was saved). `stats` is what is kept for a
+ *   audio, then `finish` once with what became of it (resolves whether it was saved); it is null when the child is at
+ *   the limit or the server holds too much unsaved audio already, and then nothing is recorded. `stats` is what is kept for a
  *   child, `remove` deletes it (returns how many sentences), `revoke` drops sentences being heard when the parent turns
  *   recording off, `sweep` removes the days whose deadline has come.
  */
 export function createRecordings({ dir, days, now = Date.now, onError = error => console.error('teacher recording error', error?.message),
-  maxSentences = MAX_SENTENCES_PER_CHILD }) {
+  maxSentences = MAX_SENTENCES_PER_CHILD, maxPending = MAX_PENDING_BYTES }) {
   const keepDays = Number.isFinite(days) && days > 0 ? Math.floor(days) : 0;
   const enabled = keepDays > 0;
   const childDir = childId => {
@@ -154,25 +161,39 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
     await writeFile(marker, `${keepUntil}\n`, { mode: PRIVATE_FILE });
   };
 
+  let pending = 0; // bytes held by all captures in memory
+
   function start(childId, { session, n }) {
     childDir(childId); // a child id that is not a UUID never becomes a path
+    // Known to be full, or too much held already: not recorded, before any audio is held for it.
+    const known = index.get(childId);
+    if (known) {
+      const total = totalOf(known);
+      if (total.bytes >= MAX_BYTES_PER_CHILD || total.sentences >= maxSentences) return null;
+    }
+    if (pending + BLOCK_BYTES > maxPending) return null;
     const started = new Date(now());
     const epoch = epochOf(childId);
     const loaded = entryLater(childId); // started now, so the reply is not kept waiting for it at the end
     loaded.catch(() => {});
     const blocks = [];
-    let bytes = 0, finished = false, cut = false;
+    let bytes = 0, finished = false, cut = false, held = 0, dropped = false;
     const current = () => epochOf(childId) === epoch;
+    const letGo = () => { pending -= held; held = 0; blocks.length = 0; };
     return {
       push(chunk) {
-        if (finished || !chunk?.length) return;
+        if (finished || dropped || !chunk?.length) return;
         const room = MAX_SENTENCE_BYTES - bytes;
         if (room <= 0) { cut = true; return; }
         let length = chunk.length;
         if (length > room) { length = room - (room % 2); cut = true; }
         for (let at = 0; at < length;) {
           let block = blocks.at(-1);
-          if (!block || block.used === block.buffer.length) { block = { buffer: Buffer.allocUnsafe(BLOCK_BYTES), used: 0 }; blocks.push(block); }
+          if (!block || block.used === block.buffer.length) {
+            if (pending + BLOCK_BYTES > maxPending) { dropped = true; letGo(); return; } // given up, not cut short
+            block = { buffer: Buffer.allocUnsafe(BLOCK_BYTES), used: 0 }; blocks.push(block);
+            pending += BLOCK_BYTES; held += BLOCK_BYTES;
+          }
           const take = Math.min(length - at, block.buffer.length - block.used);
           block.buffer.set(chunk.subarray(at, at + take), block.used);
           block.used += take; at += take;
@@ -183,7 +204,7 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
       finish(outcome) {
         if (finished) return Promise.resolve(false);
         finished = true;
-        if (!bytes || !current()) return Promise.resolve(false);
+        if (!bytes || dropped || !current()) { letGo(); return Promise.resolve(false); }
         const day = dayOf(started), folder = join(childDir(childId), day);
         const name = `${timeOf(started)}-${String(session).slice(0, 8)}-${n}`;
         const keepUntil = addDays(day, keepDays || DEFAULT_DAYS);
@@ -192,8 +213,11 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
         const size = HEADER_BYTES + bytes + meta.length;
         const wav = join(folder, `${name}.wav`), json = join(folder, `${name}.json`);
         const audio = Buffer.concat([wavHeader(bytes), ...blocks.map(block => block.buffer.subarray(0, block.used))]);
-        blocks.length = 0;
+        blocks.length = 0; // `held` stays counted until the write is over: the copy is in memory until then
         return (async () => {
+          try { return await write(); } finally { letGo(); }
+        })();
+        async function write() {
           let entry;
           try { entry = await loaded; } catch (error) { onError(error); return false; }
           if (!current()) return false;
@@ -218,7 +242,7 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
           // Turned off or deleted while it was being written: what was written goes too.
           if (!current()) { await discard(); release(); return false; }
           return true;
-        })();
+        }
       }
     };
   }

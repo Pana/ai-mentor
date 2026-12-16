@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { createApi } from '../src/api.mjs';
 import { createGateway } from '../src/gateway.mjs';
 import { wavHeader } from '../src/recordings.mjs';
 import { labSamples, readWav, speechBounds, vadSegments } from '../eval/audio-tools.mjs';
-import { passes, replayOne, summarize } from '../eval/replay.mjs';
+import { cell, failedRow, passes, replayOne, summarize } from '../eval/replay.mjs';
 import { checkedPart, curve, curveReport, scoreTrials, sentencesOf } from '../eval/voiceprint-curve.mjs';
 
 const bootstrapToken = 'bootstrap-token-for-tests-0123456789';
@@ -167,6 +167,43 @@ test('replay: a sentence is sent as a tablet would, scored, and timed from the r
   assert.equal(cutOff.pass, false);
 });
 
+test('audio tools: only whole PCM WAVs inside the lab are read; the preroll never reaches into the last sentence', t => {
+  const root = lab(t, [{ speaker: 'kid1', prompt: 'asr-01', kind: 'asr', pcm: audio([[300, false], [800, true], [300, false]]), said: '三十八' }]);
+  const outside = mkdtempSync(join(tmpdir(), 'littlebear-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const pcm = audio([[1000, true]]);
+  writeFileSync(join(outside, 'x.wav'), Buffer.concat([wavHeader(pcm.length), pcm]));
+  mkdirSync(join(root, 'prompted', 'kid2'));
+  symlinkSync(join(outside, 'x.wav'), join(root, 'prompted', 'kid2', 'asr-01.wav'));
+  appendFileSync(join(root, 'prompted', 'index.jsonl'), [
+    { file: join('..', '..', outside, 'x.wav'), speaker: 'kid3', prompt: 'asr-01', kind: 'asr' },
+    { file: join(outside, 'x.wav'), speaker: 'kid4', prompt: 'asr-01', kind: 'asr' },
+    { file: join('prompted', 'kid2', 'asr-01.wav'), speaker: 'kid2', prompt: 'asr-01', kind: 'asr' },
+  ].map(row => `${JSON.stringify(row)}\n`).join(''));
+  assert.deepEqual(labSamples(root).map(sample => sample.speaker), ['kid1'], 'paths and links out of the lab are skipped');
+
+  const good = Buffer.concat([wavHeader(pcm.length), pcm]);
+  const bad = join(root, 'bad.wav');
+  for (const [name, bytes] of [['cut short', good.subarray(0, good.length - 100)], ['not PCM', Buffer.from(good).fill(3, 20, 21)],
+    ['half a sample', Buffer.concat([wavHeader(pcm.length + 1), pcm, Buffer.alloc(1)])]]) {
+    writeFileSync(bad, bytes);
+    assert.throws(() => readWav(bad), undefined, name);
+  }
+  assert.equal(readWav(join(root, 'prompted', 'kid1', 'asr-01.wav')).length, 1400 * 32);
+
+  // Speech again 0.1 s after a sentence ended: the next sentence's preroll starts after that end, not inside it.
+  const close = audio([[300, false], [1000, true], [900, false], [800, true], [1000, false]]);
+  const [first, second] = vadSegments(close);
+  assert.ok(second.from > first.to, `${second.from} > ${first.to}`);
+});
+
+test('replay: a recording that cannot be read is a failed row; report cells stay in their column', () => {
+  const row = failedRow({ file: 'prompted/kid1/x.wav', source: 'prompted', kind: 'asr', said: '对', keywords: ['对'] }, '读不了录音：cut short');
+  assert.equal(row.pass, false);
+  assert.match(summarize([row]), /## 没通过的[\s\S]*读不了录音/);
+  assert.equal(cell('a|b\nc'), 'a\\|b c');
+});
+
 test('replay: what each kind must contain to pass', () => {
   const result = (fields, heard) => ({ source: 'prompted', error: null, errors: [], incomplete: [], ends: [{ turn: 1 }],
     finals: heard === '' ? [] : [{ turn: 1, text: heard }], heard, ...fields });
@@ -247,6 +284,13 @@ test('voiceprint curve: enroll each child from three sentences, score everyone e
   assert.match(report, /没人说话.*1 段/);
   assert.match(report, /旧版服务器存的/);
   assert.match(report, /一致度：kid1 /);
+  // A reader named __proto__ is a reader like any other.
+  const protoRoot = lab(t, [1, 2, 3].map(n => ({ speaker: '__proto__', role: 'child', prompt: `voice-0${n}`, kind: 'voice', pcm: sentence(8) }))
+    .concat([{ speaker: 'mom', role: 'adult', prompt: 'voice-01', kind: 'voice', pcm: sentence(20) }]));
+  const proto = await scoreTrials(labSamples(protoRoot), embed);
+  assert.deepEqual(proto.children, ['__proto__']);
+  assert.equal(proto.trials.length, 1);
+  assert.match(curveReport(proto), /一致度：__proto__ /);
   // Nobody else recorded: no FAR, and the report asks for other voices instead of blaming enrollment.
   const alone = curveReport({ ...result, trials: result.trials.filter(t => t.genuine) });
   assert.match(alone, /没有别人的录音/);

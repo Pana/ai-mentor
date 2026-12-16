@@ -65,7 +65,8 @@ function checkedOf(sample) {
  */
 export async function scoreTrials(samples, embed, map = {}) {
   const readers = [...new Set(samples.filter(s => s.source === 'prompted' && s.role === 'child').map(s => s.speaker))];
-  const trials = [], enrolled = {}, skipped = {}, undetected = new Set(), silent = new Set();
+  // Keyed by reader names from the lab: null-prototype objects, so a name like __proto__ is an entry like any other.
+  const trials = [], enrolled = Object.create(null), skipped = Object.create(null), undetected = new Set(), silent = new Set();
   const cache = new Map();
   const vectorsOf = async sample => {
     if (!cache.has(sample.file)) {
@@ -94,7 +95,7 @@ export async function scoreTrials(samples, embed, map = {}) {
       if (sample.source === 'captured' && !String(sample.said ?? '').trim()) { silent.add(sample.file); continue; }
       let genuine;
       if (sample.source === 'prompted') genuine = sample.speaker === child;
-      else if (map[child] && sample.child === map[child]) genuine = sample.speaker === 'child';
+      else if (Object.hasOwn(map, child) && sample.child === map[child]) genuine = sample.speaker === 'child';
       else continue;
       const { vectors, approximate } = await vectorsOf(sample);
       vectors.forEach((vector, i) => trials.push({ child, file: sample.file, piece: i + 1, pieces: vectors.length, genuine,
@@ -174,7 +175,7 @@ if (isMain(import.meta)) {
   const current = Number(values.threshold);
   if (!(current > 0 && current < 1)) { console.error('--threshold must be between 0 and 1.'); process.exit(2); }
   const root = resolve((values.lab ?? join(homedir(), 'littlebear-voice-lab')).replace(/^~(?=$|\/)/, homedir()));
-  const map = Object.fromEntries(values.map.map(pair => pair.split('=')));
+  const map = Object.assign(Object.create(null), Object.fromEntries(values.map.map(pair => pair.split('='))));
   // The key only encrypts stored voiceprints; nothing is stored here, so any key will do.
   const voiceprint = await createVoiceprint({ modelPath: values.model, key: randomBytes(32), numThreads: 2 });
   if (!voiceprint) { console.error(`Cannot load the speaker model at ${values.model} (scripts/fetch-speaker-model.sh downloads it).`); process.exit(1); }

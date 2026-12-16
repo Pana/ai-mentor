@@ -1274,7 +1274,8 @@ struct RecordingSection: View {
             }
         }
         .task { await load() }
-        .onDisappear { request?.cancel(); request = nil; saving = nil; busy = false }
+        // A change already sent is not cancelled when the editor closes: turning recording off or deleting must reach
+        // the server, and a failure still shows in the app-wide alert (`store.errorMessage`).
     }
 
     /// A server without this feature answers 404: then there is nothing to show. Any other failure offers a retry.
@@ -1296,16 +1297,11 @@ struct RecordingSection: View {
         busy = true
         request = Task {
             do {
-                let answer = try await call()
-                try Task.checkCancellation()
-                state = answer
-            } catch is CancellationError {
-                return
+                state = try await call()
             } catch {
                 store.errorMessage = error.localizedDescription
                 do { state = try await store.recordings(childID) } catch { state = nil; loadFailed = true; unsure = true }
             }
-            guard !Task.isCancelled else { return }
             saving = nil
             busy = false
             request = nil

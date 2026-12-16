@@ -134,10 +134,14 @@ function sendAudio(req, res, path) {
   res.end(file.subarray(start, end + 1));
 }
 
+/**
+ * The request body, or null when it is over `max`: the rest is read and dropped rather than the stream destroyed, so
+ * the page gets the 413 instead of a dropped connection.
+ */
 async function body(req, max) {
   const chunks = []; let size = 0;
-  for await (const chunk of req) { size += chunk.length; if (size > max) throw new Error('too large'); chunks.push(chunk); }
-  return Buffer.concat(chunks);
+  for await (const chunk of req) { size += chunk.length; if (size <= max) chunks.push(chunk); }
+  return size > max ? null : Buffer.concat(chunks);
 }
 
 /**
@@ -168,6 +172,7 @@ export const server = createServer(async (req, res) => {
       const prompt = PROMPTS.find(p => p.id === url.searchParams.get('prompt'));
       if (!SPEAKER.test(speaker) || !prompt) return send(res, 400, { error: 'bad speaker or prompt' });
       const pcm = await body(req, MAX_UPLOAD);
+      if (!pcm) return send(res, 413, { error: `一句最长 ${MAX_UPLOAD / 32_000} 秒` });
       if (pcm.length < 3200 || pcm.length % 2) return send(res, 400, { error: 'too short' });
       const file = join('prompted', speaker, `${prompt.id}.wav`);
       privateDir(dirname(join(root, file)));
@@ -181,7 +186,9 @@ export const server = createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/captured') return send(res, 200, { root, sentences: capturedList() });
     if (req.method === 'POST' && url.pathname === '/api/label') {
       if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return send(res, 415, { error: 'json only' });
-      const { file: asked, said, speaker, tags, skip } = JSON.parse((await body(req, 20_000)).toString('utf8'));
+      const text = await body(req, 20_000);
+      if (!text) return send(res, 413, { error: 'too large' });
+      const { file: asked, said, speaker, tags, skip } = JSON.parse(text.toString('utf8'));
       // A captured sentence the lab lists: a WAV with its notes beside it, under its one canonical name.
       const found = labFile(asked, 'captured', '.wav');
       if (!found || !labFile(found.file.replace(/\.wav$/, '.json'), 'captured', '.json')) return send(res, 400, { error: 'bad file' });

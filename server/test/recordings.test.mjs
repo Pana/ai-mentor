@@ -285,12 +285,32 @@ test('recordings: turning it off drops sentences being heard; tiny messages; a c
   assert.equal(pcm.length, 80_000);
   assert.deepEqual([pcm.readUInt16LE(0), pcm.readUInt16LE(2 * 12_345), pcm.readUInt16LE(79_998)], [0, 12_345, 39_999]);
 
-  for (const n of [3, 4, 5]) {
+  for (const n of [3, 4]) {
     const more = recordings.start(child, { session: 's', n });
     more.push(new Uint8Array(640));
-    assert.equal(await more.finish({ result: 'cancelled' }), n < 5, `sentence ${n}`);
+    assert.equal(await more.finish({ result: 'cancelled' }), true, `sentence ${n}`);
   }
+  assert.equal(recordings.start(child, { session: 's', n: 5 }), null, 'at the cap nothing is even held');
   assert.equal(recordings.stats(child).sentences, 3, 'no more than the cap, however small');
+});
+
+test('recordings: audio held in memory is bounded across all sentences', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-pending-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const recordings = createRecordings({ dir, days: 14, maxPending: 3 * 64 * 1024 });
+  const [one, two] = [randomUUID(), randomUUID()];
+  const big = recordings.start(one, { session: 's', n: 1 });
+  big.push(new Uint8Array(2 * 64 * 1024)); // two blocks held
+  const small = recordings.start(two, { session: 's', n: 1 });
+  small.push(new Uint8Array(3200)); // the third
+  assert.equal(recordings.start(two, { session: 's', n: 2 }), null, 'nothing left to hold another sentence');
+  big.push(new Uint8Array(3200)); // needs a fourth block: this sentence is given up
+  assert.equal(await big.finish({ result: 'heard' }), false);
+  assert.equal(await small.finish({ result: 'heard' }), true);
+  const again = recordings.start(one, { session: 's', n: 2 });
+  assert.notEqual(again, null, 'held audio is let go once written or given up');
+  again.push(new Uint8Array(3200));
+  assert.equal(await again.finish({ result: 'heard' }), true);
 });
 
 test('recordings: each day keeps the deadline it was made with', async t => {

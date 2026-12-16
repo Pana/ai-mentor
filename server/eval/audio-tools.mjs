@@ -1,8 +1,8 @@
 // Shared by the replay and voiceprint evaluations: reading the voice lab's WAVs, and cutting them the way the
 // client's mic would (web/teacher/vad.mjs and audio.mjs), so the server is sent what a tablet would send.
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PROMPTS } from './voice-prompts.mjs';
 import { VoiceActivityDetector, levelOf } from '../../web/teacher/vad.mjs';
@@ -14,17 +14,25 @@ export { CHUNK_MS, PREROLL_CHUNKS };
 const BYTES_PER_MS = 32; // 16 kHz mono PCM16, the teacher's input format
 export const CHUNK_BYTES = CHUNK_MS * BYTES_PER_MS;
 
-/** The PCM16LE samples of a 16 kHz mono 16-bit WAV (the voice lab and the server write these). */
+/**
+ * The PCM16LE samples of a 16 kHz mono 16-bit PCM WAV (the voice lab and the server write these). Anything else, or
+ * a file cut short, is an error rather than noise scored as speech.
+ */
 export function readWav(path) {
   const file = readFileSync(path);
-  if (file.toString('ascii', 0, 4) !== 'RIFF' || file.toString('ascii', 8, 12) !== 'WAVE') throw new Error(`not a WAV: ${path}`);
+  if (file.length < 12 || file.toString('ascii', 0, 4) !== 'RIFF' || file.toString('ascii', 8, 12) !== 'WAVE') throw new Error(`not a WAV: ${path}`);
   let at = 12, format = null;
   while (at + 8 <= file.length) {
     const id = file.toString('ascii', at, at + 4), size = file.readUInt32LE(at + 4);
-    if (id === 'fmt ') format = { channels: file.readUInt16LE(at + 10), rate: file.readUInt32LE(at + 12), bits: file.readUInt16LE(at + 22) };
+    if (at + 8 + size > file.length) throw new Error(`cut short: ${path}`);
+    if (id === 'fmt ') {
+      if (size < 16) throw new Error(`bad format chunk: ${path}`);
+      format = { tag: file.readUInt16LE(at + 8), channels: file.readUInt16LE(at + 10), rate: file.readUInt32LE(at + 12), bits: file.readUInt16LE(at + 22) };
+    }
     if (id === 'data') {
-      if (!format || format.channels !== 1 || format.rate !== 16_000 || format.bits !== 16) throw new Error(`not 16 kHz mono 16-bit: ${path}`);
-      return file.subarray(at + 8, Math.min(file.length, at + 8 + size));
+      if (!format || format.tag !== 1 || format.channels !== 1 || format.rate !== 16_000 || format.bits !== 16) throw new Error(`not 16 kHz mono 16-bit PCM: ${path}`);
+      if (size % 2) throw new Error(`half a sample at the end: ${path}`);
+      return file.subarray(at + 8, at + 8 + size);
     }
     at += 8 + size + (size & 1);
   }
@@ -74,12 +82,12 @@ export function speechBounds(pcm) {
  */
 export function vadSegments(pcm, detector = new VoiceActivityDetector()) {
   const chunks = chunksOf(pcm), out = [];
-  let open = null;
+  let open = null, quietFrom = 0; // the preroll refills only from chunks after the last sentence ended
   chunks.forEach((chunk, i) => {
     const event = detector.process(levelOfChunk(chunk), CHUNK_MS);
-    if (event === 'start') open = Math.max(0, i - PREROLL_CHUNKS) * CHUNK_BYTES;
-    // The chunk that ends the sentence is not sent (audio.mjs `#chunk`).
-    else if (event === 'end' && open !== null) { out.push({ from: open, to: i * CHUNK_BYTES }); open = null; }
+    if (event === 'start') open = Math.max(quietFrom, i - PREROLL_CHUNKS) * CHUNK_BYTES;
+    // The chunk that ends the sentence is not sent (audio.mjs `#chunk`), nor kept for the next preroll.
+    else if (event === 'end' && open !== null) { out.push({ from: open, to: i * CHUNK_BYTES }); open = null; quietFrom = i + 1; }
   });
   if (open !== null) out.push({ from: open, to: pcm.length });
   return out;
@@ -92,6 +100,21 @@ const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path
  * sentences a person labelled. `speaker` is the lab's name for a prompted reader, or `child`/`other` for captured.
  * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], before?: string[], after?: string[], prompt?: string, child?: string, checkedBytes?: number}[]}
  */
+/**
+ * A lab recording that may be read: a regular WAV (not a link) under `<root>/<folder>/`, also once links in the path
+ * are resolved. An index or a label naming anything else (../, an absolute path, a link out) is skipped.
+ */
+function labWav(root, file, folder) {
+  if (typeof file !== 'string') return null;
+  const base = join(root, folder) + sep, full = resolve(root, file);
+  if (!full.startsWith(base) || !full.endsWith('.wav')) return null;
+  try {
+    if (!lstatSync(full).isFile()) return null;
+    if (!realpathSync(full).startsWith(join(realpathSync(root), folder) + sep)) return null;
+  } catch { return null; }
+  return full;
+}
+
 export function labSamples(root) {
   const out = [];
   const index = join(root, 'prompted', 'index.jsonl');
@@ -99,7 +122,7 @@ export function labSamples(root) {
     const byFile = new Map();
     for (const line of readFileSync(index, 'utf8').split('\n')) { if (line.trim()) try { const row = JSON.parse(line); byFile.set(row.file, row); } catch { /* torn */ } }
     for (const row of byFile.values()) {
-      if (!existsSync(join(root, row.file))) continue;
+      if (!labWav(root, row.file, 'prompted')) continue;
       // The index says what was read; the prompt list fills in what an older index did not record.
       const prompt = PROMPTS.find(p => p.id === row.prompt);
       out.push({ file: row.file, path: join(root, row.file), source: 'prompted', kind: row.kind, speaker: row.speaker, role: row.role,
@@ -109,7 +132,7 @@ export function labSamples(root) {
   }
   const labels = readJson(join(root, 'labels.json'), {});
   for (const [file, label] of Object.entries(labels)) {
-    if (label.skip || !existsSync(join(root, file))) continue;
+    if (label.skip || !labWav(root, file, 'captured')) continue;
     const child = file.split(/[\\/]/)[1];
     // How much of it the server's voiceprint check used, when it ran (saved by the server since phase 1).
     const { checkedBytes } = readJson(join(root, file.replace(/\.wav$/, '.json')), {});
