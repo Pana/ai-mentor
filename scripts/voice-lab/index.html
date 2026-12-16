@@ -82,12 +82,15 @@
       <div class="row">
         <label><input type="checkbox" id="only-todo" checked> 只看没标的</label>
         <span class="hint" id="label-count"></span>
+        <button id="reload-captured">刷新</button>
       </div>
+      <p class="error" id="label-error"></p>
     </div>
     <div class="card"><table>
       <thead><tr><th style="width:150px">录音</th><th>识别结果 / 服务器怎么处理的</th><th style="width:38%">实际说的话</th><th style="width:130px">是谁</th></tr></thead>
       <tbody id="rows"></tbody>
-    </table></div>
+    </table>
+    <div class="row"><button id="more" hidden></button></div></div>
   </section>
 </main>
 <script type="module" src="/app.mjs"></script>
