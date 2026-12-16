@@ -17,11 +17,13 @@
 
 ## 一、服务端部署（你来做）
 
-数据库从第 11 版自动升到第 12 版（只多了一张家长开关表），升级不能回退，**先备份**。
+数据库从第 11 版自动升到第 12 版（只多了一张家长开关表），升级不能回退，**先备份**。录音默认存在 `$DATA_DIR/recordings`，备份时要把它排除在外（孩子的声音不该跟着备份到处复制，也会很大）：
 
 ```bash
-cp -a "$DATA_DIR" "$DATA_DIR.bak-20261216"
+rsync -a --exclude /recordings/ "$DATA_DIR/" "$DATA_DIR.bak-20261216/"
 ```
+
+以后的定期备份也一样排除 `recordings/`。想把录音放到别的盘，在 `.env` 里设 `TEACHER_RECORDINGS_DIR=<目录>`（服务会建好，只有服务的用户能读）。
 
 ```bash
 git pull origin main && cd server && npm ci && npm test
@@ -54,7 +56,9 @@ grep 'Teacher recordings' <服务日志> | tail -1
 find "$DATA_DIR/recordings" -type f | head -6
 ```
 
-**回滚**：停服务，`git checkout` 回上一个版本，把备份拷回 `$DATA_DIR`。只想停掉录音的话，删掉 `TEACHER_RECORDINGS_DAYS` 重启就行：不再存新的，已存的按 14 天清理（清理跟着服务每 6 小时跑一次）；想马上清掉就先在 iPhone 上点“删除全部录音”。
+**回滚**：停服务，`git checkout` 回上一个版本，把备份拷回 `$DATA_DIR`（备份里没有录音，要清掉的话先在 iPhone 上点“删除全部录音”，或者直接删 `$DATA_DIR/recordings`）。
+
+只想停掉录音的话，删掉 `TEACHER_RECORDINGS_DAYS` 重启就行：不再存新的。已经存的照样到期删：每天的录音在存的时候就记下了自己的到期日（存的那天加当时的天数），之后把天数改大或关掉都不会让它多留；改小则马上按新的天数算。清理跟着服务每 6 小时跑一次。关掉以后 iPhone 上这一栏还在（只是没有开关），能看到还剩几句，也能马上“删除全部录音”。
 
 ### 空间
 
@@ -74,6 +78,7 @@ USB 连上 Mac，我装这个版本。打开“修改孩子”，在“声纹识
 
 ```bash
 ssh <服务器> 'cd <server 目录> && tar czf - -C data recordings' > ~/recordings.tgz
+# 设了 TEACHER_RECORDINGS_DIR 的话：tar czf - -C <它的上一级> <它的目录名>
 ```
 
 ```bash
@@ -122,6 +127,8 @@ cd server && npm run eval:replay
 ```bash
 cd server && npm run eval:voiceprint
 ```
+
+服务器上改过 `SPEAKER_THRESHOLD` 的话加 `-- --threshold <那个值>`，报告里会标出“现在”的那一行。录入用的是每个孩子前三条够长（至少 1.5 秒、一句话）的声纹句；报告会写出这三句彼此有多像，阈值比它高的那几行标“录入会失败”，不会被推荐。
 
 它用每个孩子的前 3 句声纹句做录入，再拿这个孩子的其他句子和所有别人的句子去比。真实对话里标注过的句子也想算进去的话，加 `-- --map kid1=<孩子 id>`（孩子 id 就是 `captured/` 下的文件夹名）。
 
