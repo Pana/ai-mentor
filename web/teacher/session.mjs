@@ -43,7 +43,10 @@ export class TeacherSession {
    * `looking`: the photo has been sent and the teacher is reading it. */
   state = { phase: 'idle', failure: '', caption: '', heard: '', awaiting: false, voiceInput: false, notice: '', muted: false, looking: false,
     /** While `enrolling`: {sentences, needed, count, reading, checking, hint}. */
-    enrollment: null };
+    enrollment: null,
+    /** Only populated when started with `debug: true` (`/teacher/?debug=1`). */
+    build: null,
+    micError: '' };
   /** Called after every state change. */
   onChange = null;
   /** Called with a segment's whiteboard ops when that segment starts. */
@@ -54,6 +57,8 @@ export class TeacherSession {
   onEnded = null;
   /** Called when the teacher asked to see the child's paper (phase `camera`): take a photo, then `sendPhoto` or `cancelPhoto`. */
   onPhotoRequest = null;
+  /** Called with a turn's server-side timing record when `debug: true` (`/teacher/?debug=1`). */
+  onTiming = null;
 
   audio = new TeacherAudio();
   #ws = null;
@@ -97,12 +102,12 @@ export class TeacherSession {
   // ---------- lifecycle ----------
 
   /** Call from a tap, so the browser lets the page make sound. */
-  start({ token, childId, canPhoto = false }) {
+  start({ token, childId, canPhoto = false, debug = false }) {
     this.stop();
     this.audio.unlock();
     this.#wantsEnrollment = false;
     this.#awaitEnrollment(false);
-    this.#set({ phase: 'connecting', failure: '', caption: '', heard: '', notice: '', awaiting: false, looking: false, enrollment: null });
+    this.#set({ phase: 'connecting', failure: '', caption: '', heard: '', notice: '', awaiting: false, looking: false, enrollment: null, build: null, micError: '' });
     const url = new URL('/v1/teacher', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws;
@@ -110,7 +115,7 @@ export class TeacherSession {
     catch { this.#fail('连不上小熊老师，请检查网络。'); return; }
     ws.binaryType = 'arraybuffer';
     this.#ws = ws;
-    ws.onopen = () => this.#send({ type: 'session.start', childId, ...(canPhoto ? { capabilities: ['photo'] } : {}) });
+    ws.onopen = () => this.#send({ type: 'session.start', childId, ...(canPhoto ? { capabilities: ['photo'] } : {}), ...(debug ? { debug: true } : {}) });
     ws.onmessage = event => {
       if (this.#ws !== ws) return;
       if (typeof event.data === 'string') { let value; try { value = JSON.parse(event.data); } catch { return; } this.#handle(value); }
@@ -313,8 +318,12 @@ export class TeacherSession {
       || (this.#held !== null && event.turn === this.#held.turn); // the reply on hold keeps arriving
     switch (event.type) {
       case 'session.ready':
+        if (event.build && typeof event.build === 'object') this.#set({ build: event.build });
         this.#wantsEnrollment = event.voiceprint?.enabled === true && event.voiceprint?.enrolled !== true;
         this.#startAudio(Boolean(event.audio?.input), event.audio?.output?.sample_rate ?? 24000);
+        break;
+      case 'turn.timing':
+        if (event.timing && typeof event.timing === 'object') this.onTiming?.(event.timing);
         break;
       case 'voiceprint.enroll.ready':
         if (phase !== 'enrolling') break;
@@ -471,10 +480,12 @@ export class TeacherSession {
       voiceInput = false;
       notice = window.isSecureContext ? '这个浏览器不支持麦克风，可以先打字。' : '这个地址不是 HTTPS，浏览器不让用麦克风，可以先打字。';
     }
+    let micError = '';
     try {
       await this.audio.start({ capture: voiceInput, outputRate });
     } catch (error) {
       voiceInput = false;
+      micError = `${error?.name || 'Error'}: ${error?.message || ''}`.trim();
       notice = error?.name === 'NotAllowedError' ? '没有麦克风权限，可以先打字。家长可以在浏览器的网站设置里打开。' : '麦克风启动失败，可以先打字和小熊说话。';
     }
     if (this.#ws !== ws || !ws) return; // closed while the permission prompt was up
@@ -482,7 +493,7 @@ export class TeacherSession {
     const connecting = this.state.phase === 'connecting';
     // The parent turned voiceprint on but the child cannot enroll without a mic: say so rather than skip it silently.
     if (connecting && serverHears && !voiceInput && this.#wantsEnrollment) notice = pendingEnrollment(notice);
-    this.#set({ voiceInput, notice, phase: connecting ? 'listening' : this.state.phase });
+    this.#set({ voiceInput, notice, micError, phase: connecting ? 'listening' : this.state.phase });
     if (connecting && voiceInput && this.#wantsEnrollment) this.#beginEnrollment();
   }
 

@@ -93,6 +93,35 @@
       <input id="draft" type="text" enterkeyhint="send" maxlength="200" placeholder="打字问小熊" aria-label="打字问小熊">
       <button class="primary" type="submit">发送</button>
     </form>
+
+    <!-- Preview/testing bar, shown only with ?debug=1 so children never see it. -->
+    <section class="debug-bar" id="debug-bar" aria-label="测试调试栏" hidden>
+      <div class="debug-main">
+        <span class="debug-badge" id="debug-build">等待连接…</span>
+        <span class="debug-mic" id="debug-mic">麦: 未启动</span>
+        <span class="debug-timing" id="debug-timing">等待第一轮对话…</span>
+        <div class="debug-controls">
+          <label class="debug-field">麦
+            <select id="debug-mic-select" aria-label="选择麦克风">
+              <option value="">默认麦</option>
+            </select>
+          </label>
+          <label class="debug-field">判停
+            <select id="debug-end-ms" aria-label="静音判停毫秒">
+              <option value="300">300ms</option>
+              <option value="500">500ms</option>
+              <option value="800" selected>800ms</option>
+              <option value="1200">1200ms</option>
+            </select>
+          </label>
+          <button class="debug-btn" id="debug-aec" type="button">AEC: 开</button>
+          <button class="debug-btn" id="debug-history-toggle" type="button" hidden>历史 (0)</button>
+          <button class="debug-btn" id="debug-restart" type="button">重开会话</button>
+          <button class="debug-btn" id="debug-copy" type="button">复制诊断</button>
+        </div>
+      </div>
+      <ol class="debug-history" id="debug-history" hidden></ol>
+    </section>
   </div>
 
   <!-- Before the conversation: connect this device, pick the child, then one tap to start (browsers need it for sound). -->

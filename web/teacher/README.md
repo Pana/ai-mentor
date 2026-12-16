@@ -10,7 +10,10 @@
 
 ```sh
 cd server && npm start             # 本机：http://127.0.0.1:8787/teacher/
+scripts/teacher-dev.sh             # 热重启体验台：http://127.0.0.1:8787/teacher/?debug=1
 ```
+
+日常快速迭代体验（本机热重启、`?debug=1` 调试条、线上 Nginx + tmux 独立测试服一键更新）见 [快速体验与测试环境](../../docs/dev-preview.md)。
 
 iPad 上用 Safari 打开 `https://<服务器地址>/teacher/`。**麦克风需要 HTTPS**（本机 `127.0.0.1` 除外）：用局域网的 `http://` 地址打开时浏览器不给麦克风，页面会提示并退到只打字。分享菜单里“添加到主屏幕”后可以像 App 一样全屏打开。
 

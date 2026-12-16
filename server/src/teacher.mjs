@@ -79,7 +79,7 @@ const maxHistory = 16;
  * @returns {void} sessions are handled on the server's `upgrade` events
  */
 export function attachTeacher(server, { api, model = {}, vision = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
-  idleMs = 600_000, log = false, voiceprint = null, timing = record => console.log(timingLine(record)) } = {}) {
+  idleMs = 600_000, log = false, voiceprint = null, build = null, timing = record => console.log(timingLine(record)) } = {}) {
   /** Development trace (`TEACHER_LOG=1`): what was heard, said and drawn. Off by default: it prints the child's words. */
   const trace = log ? (...parts) => console.log('[teacher]', ...parts) : () => {};
   /**
@@ -87,14 +87,28 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
    * A clock starts when the server has the child's whole turn (`input.audio.end`, `input.text` or `input.image`).
    */
   const turnClock = (kind, at = Date.now()) => ({ kind, at, retries: 0, ttsErrors: 0, segments: 0 });
-  const report = (clock, result) => {
-    if (!timing || clock.reported) return;
+  const finishClock = (clock, result) => {
+    if (clock.reported) return null;
     clock.reported = true;
     const { at, reported, ...record } = clock;
-    try { timing({ ...record, total: Date.now() - at, result }); } catch (error) { console.error('teacher timing error', error?.message); }
+    const entry = { ...record, total: Date.now() - at, result };
+    if (timing) {
+      try { timing(entry); } catch (error) { console.error('teacher timing error', error?.message); }
+    }
+    return entry;
   };
   const modelReady = Boolean(model.apiUrl && model.apiKey && model.model);
   const visionReady = Boolean(vision.apiUrl && vision.apiKey && vision.model);
+  const buildInfo = {
+    commit: build?.commit || '',
+    branch: build?.branch || '',
+    model: modelReady ? model.model : (mock ? 'mock' : ''),
+    thinking: model.thinking || '',
+    asr: Boolean(asr),
+    tts: Boolean(tts),
+    ttsVoice: tts?.voice || '',
+    voiceprint: Boolean(voiceprint)
+  };
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (url.pathname !== TEACHER_PATH) return;
@@ -112,7 +126,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     };
     const sessionID = randomUUID(), board = new Board({ decorate }), history = [];
     let learner = null, closed = false, generation = 0, controller = null, utterance = null, inputTimes = [], idleTimer;
-    let connection = null, canPhoto = false;
+    let connection = null, canPhoto = false, debug = false;
     // Voiceprint: whether a parent turned it on, the child's stored voice, the voice to compare with (stored and on),
     // and enrollment in progress (`{embeddings, chunks, bytes, queue, waiting}`: the sentences read so far, the audio of
     // the one being read, the sentences still being turned into embeddings and how many of those there are).
@@ -123,6 +137,10 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     const misses = new Map();
     const touch = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => connection?.close(true, 1000, 'idle'), idleMs); };
     const send = value => { if (!closed) connection?.sendJSON(value); };
+    const report = (clock, result) => {
+      const entry = finishClock(clock, result);
+      if (entry && debug && !closed) send({ type: 'turn.timing', timing: entry });
+    };
 
     const cancelResponse = () => { generation += 1; controller?.abort(); controller = null; };
     // Per reply: each segment as the model wrote it (words and drawing) and the board after it, so an interrupted
@@ -442,11 +460,13 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         if (!learner) return send({ type: 'error', code: 'child_not_found' });
         startedAt = new Date().toISOString();
         canPhoto = Array.isArray(event.capabilities) && event.capabilities.includes('photo');
+        debug = event.debug === true;
         refreshVoiceprint();
         trace(`会话开始：${learner.child.name}${canPhoto ? '（能拍照）' : ''}${speaker ? '（只听孩子的声音）' : voiceprintOn ? '（要先录声纹）' : ''}`);
         // `enrolled`: a voiceprint is stored that opens, whether or not it is on (as the parent API reports it).
         return send({ type: 'session.ready', session_id: sessionID, child: { name: learner.child.name, grade: learner.child.grade },
           voiceprint: voiceprint ? { enabled: voiceprintOn, enrolled: Boolean(enrolled) } : null,
+          ...(debug ? { build: buildInfo } : {}),
           audio: { input: asr ? { format: 'pcm_s16le', sample_rate: 16_000, channels: 1 } : null,
             output: tts ? { format: 'pcm_s16le', sample_rate: tts.sampleRate, channels: 1 } : null } });
       }

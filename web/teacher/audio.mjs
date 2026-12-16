@@ -12,9 +12,15 @@ const PREROLL_CHUNKS = 8; // ~320 ms: the first syllable starts before the detec
  */
 export class TeacherAudio {
   onSpeechStart = null; onAudio = null; onSpeechEnd = null; onLevel = null;
+  /** Debug telemetry: `{dbfs, floor, threshold, speaking, ctxState, device, muted, ctxRate, trackRate, aec}` while capturing. */
+  onMicStats = null;
   /** The mic went away (permission revoked, device unplugged) and could not be reopened. */
   onCaptureLost = null;
   strict = false;
+  /** Browser audio processing (AEC/NS/AGC); can be toggled in `?debug=1` to diagnose silent macOS/Chrome streams. */
+  processing = true;
+  /** Preferred input deviceId (`''` means browser default); selectable in `?debug=1`. */
+  deviceId = '';
 
   #ctx = null; #stream = null; #node = null; #source = null; #sink = null;
   #vad = new VoiceActivityDetector();
@@ -25,6 +31,7 @@ export class TeacherAudio {
   #playing = new Set();
   #capture = false;
   #workletReady = false;
+  #statTick = 0;
   #onVisible = () => { if (document.visibilityState === 'visible') this.#recover(); };
 
   /** Whether this browser can capture the mic here at all (needs HTTPS or localhost). */
@@ -47,6 +54,42 @@ export class TeacherAudio {
     if (value) this.resetDetection();
   }
 
+  get endAfterMs() { return this.#vad.endAfterMs; }
+  set endAfterMs(value) {
+    const ms = Number(value);
+    if (Number.isFinite(ms)) this.#vad.endAfterMs = Math.min(2500, Math.max(200, Math.round(ms)));
+  }
+
+  get micDevice() { return this.#stream?.getAudioTracks()?.[0]?.label ?? ''; }
+  get ctxState() { return this.#ctx?.state ?? 'none'; }
+
+  /** Reopens the mic with the current `processing` / `deviceId` setting (used by `?debug=1`). */
+  async reopenMic() {
+    if (!this.#capture || !this.#ctx) return;
+    await this.#openMic();
+  }
+
+  /** Lists available audio input devices (labels are populated once mic permission has been granted). */
+  async listMicrophones() {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.filter(d => d.kind === 'audioinput').map(d => ({ deviceId: d.deviceId, label: d.label || '麦克风' }));
+  }
+
+  #micMeta() {
+    const track = this.#stream?.getAudioTracks()?.[0];
+    const settings = track?.getSettings?.() ?? {};
+    return {
+      ctxState: this.ctxState,
+      device: track?.label ?? '',
+      deviceId: settings.deviceId ?? '',
+      muted: Boolean(track?.muted),
+      ctxRate: this.#ctx?.sampleRate ?? 0,
+      trackRate: settings.sampleRate ?? 0,
+      aec: settings.echoCancellation
+    };
+  }
+
   /** Forget a sentence in progress (it was cancelled); the next sound starts a new one. */
   resetDetection() { this.#vad.reset(); this.#preroll = []; }
 
@@ -61,8 +104,17 @@ export class TeacherAudio {
 
   async #openMic() {
     this.#closeMic();
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    const base = this.processing
+      ? { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      : { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: this.deviceId ? { ...base, deviceId: { exact: this.deviceId } } : base });
+    } catch (error) {
+      if (!this.deviceId || !['OverconstrainedError', 'NotFoundError'].includes(error?.name)) throw error;
+      this.deviceId = '';
+      stream = await navigator.mediaDevices.getUserMedia({ audio: base });
+    }
     const ctx = this.#ctx;
     try {
       if (!this.#workletReady) await ctx.audioWorklet.addModule('capture-worklet.mjs');
@@ -79,10 +131,13 @@ export class TeacherAudio {
     this.#sink = ctx.createGain();
     this.#sink.gain.value = 0;
     this.#source.connect(this.#node).connect(this.#sink).connect(ctx.destination);
+    if (ctx.state !== 'running') await ctx.resume().catch(() => {});
     for (const track of stream.getAudioTracks()) {
       track.enabled = !this.#muted;
       track.addEventListener('ended', () => { if (this.#stream === stream) this.#recover(); });
     }
+    this.onMicStats?.({ dbfs: null, floor: this.#vad.noiseFloor, threshold: Math.max(this.#vad.noiseFloor + this.#vad.startMargin, -48),
+      speaking: false, ...this.#micMeta() });
   }
 
   #closeMic() {
@@ -118,6 +173,10 @@ export class TeacherAudio {
     const wasSpeaking = this.#vad.speaking;
     const event = this.#vad.process(level, CHUNK_MS, this.strict);
     this.onLevel?.(Math.max(0, Math.min(1, (level + 60) / 45)));
+    if (this.onMicStats && (++this.#statTick % 4 === 0 || event)) {
+      const threshold = Math.max(this.#vad.noiseFloor + this.#vad.startMargin, -48) + (this.strict ? this.#vad.strictExtra : 0);
+      this.onMicStats({ dbfs: level, floor: this.#vad.noiseFloor, threshold, speaking: this.#vad.speaking, ...this.#micMeta() });
+    }
     const bytes = new Uint8Array(samples.buffer);
     if (event === 'start') {
       this.onSpeechStart?.();

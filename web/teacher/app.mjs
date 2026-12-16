@@ -141,7 +141,65 @@ $('child-form').addEventListener('submit', async event => {
 
 const session = new TeacherSession();
 const board = new Whiteboard($('board'), $('board-content'));
+const debugMode = !host && new URLSearchParams(location.search).get('debug') === '1';
+const debugTimings = [];
+let debugMicText = '麦: 未启动';
 let typing = false, wakeLock = null;
+
+const debugKinds = { voice: '语音', text: '打字', photo: '拍照' };
+const fmtSec = ms => `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s`;
+function formatTiming(record) {
+  const parts = [debugKinds[record.kind] ?? record.kind];
+  if (record.first !== undefined) parts.push(`开口 ${fmtSec(record.first)}`);
+  const steps = [];
+  if (record.voiceprint !== undefined) steps.push(`声纹 ${fmtSec(record.voiceprint)}`);
+  if (record.asr !== undefined) steps.push(`识别 ${fmtSec(record.asr)}`);
+  if (record.vision !== undefined) steps.push(`看图 ${fmtSec(record.vision)}`);
+  if (record.model !== undefined) steps.push(`模型 ${fmtSec(record.model)}`);
+  if (record.tts !== undefined) steps.push(`合成 ${fmtSec(record.tts)}`);
+  if (steps.length) parts.push(`(${steps.join(' / ')})`);
+  if (record.total !== undefined) parts.push(`共 ${fmtSec(record.total)}`);
+  if (record.segments !== undefined) parts.push(`${record.segments}段`);
+  if (record.retries) parts.push(`重试 ${record.retries}`);
+  if (record.result) parts.push(record.result);
+  return parts.join(' · ');
+}
+function formatBuild(build) {
+  if (!build) return '已连接（未报告版本）';
+  const ref = build.commit ? (build.branch ? `${build.branch}@${build.commit}` : build.commit) : 'local';
+  const caps = [build.model || 'no-model', build.asr ? 'ASR' : 'no-ASR', build.tts ? 'TTS' : 'no-TTS'];
+  if (build.voiceprint) caps.push('声纹');
+  return `${ref} · ${caps.join(' / ')}`;
+}
+function renderDebug(state) {
+  if (!debugMode) return;
+  $('debug-build').textContent = state.build ? formatBuild(state.build) : `${state.phase}`;
+  if (state.micError) {
+    debugMicText = `麦异常: ${state.micError}`;
+    $('debug-mic').textContent = debugMicText;
+    $('debug-mic').dataset.error = 'true';
+    $('debug-mic').dataset.active = 'false';
+  } else if (!state.voiceInput && ['listening', 'thinking', 'speaking'].includes(state.phase)) {
+    debugMicText = `麦未开启 (secure=${window.isSecureContext}, ctx=${session.audio.ctxState})`;
+    $('debug-mic').textContent = debugMicText;
+    $('debug-mic').dataset.error = 'true';
+    $('debug-mic').dataset.active = 'false';
+  }
+}
+function recordDebugTiming(timing) {
+  if (!debugMode) return;
+  const line = formatTiming(timing);
+  debugTimings.unshift({ at: new Date().toTimeString().slice(0, 8), line, raw: timing });
+  if (debugTimings.length > 10) debugTimings.pop();
+  $('debug-timing').textContent = line;
+  $('debug-history-toggle').hidden = false;
+  $('debug-history-toggle').textContent = `历史 (${debugTimings.length})`;
+  $('debug-history').replaceChildren(...debugTimings.map(item => {
+    const li = document.createElement('li');
+    li.textContent = `[${item.at}] ${item.line}`;
+    return li;
+  }));
+}
 
 const statusText = state => ({
   idle: '', connecting: '正在叫小熊老师…',
@@ -195,10 +253,12 @@ function render(state) {
   const ready = session.canTalk;
   for (const button of document.querySelectorAll('.suggestion')) button.disabled = !ready;
   $('input-bar').querySelector('button').disabled = !ready;
+  renderDebug(state);
 }
 session.onChange = render;
 session.onBoard = ops => board.apply(ops);
 session.onLevel = level => $('orb').style.setProperty('--level', level.toFixed(2));
+session.onTiming = recordDebugTiming;
 // The child said goodbye: leave the last words up for a moment, then go back to “开始”.
 session.onEnded = () => setTimeout(() => {
   if (session.state.phase !== 'ended') return;
@@ -265,11 +325,95 @@ function start() {
   if (!token || !child) return boot();
   board.clear();
   $('overlay').hidden = true;
-  session.start({ token, childId: child.id, canPhoto: hostCanPhoto() }); // inside the tap: unlocks sound
+  if (debugMode) {
+    session.audio.endAfterMs = Number($('debug-end-ms').value);
+    $('debug-timing').textContent = '等待第一轮对话…';
+  }
+  session.start({ token, childId: child.id, canPhoto: hostCanPhoto(), debug: debugMode }); // inside the tap: unlocks sound
   keepAwake();
 }
 $('start').addEventListener('click', start);
 $('retry').addEventListener('click', start);
+
+if (debugMode) {
+  $('app').classList.add('debug-on');
+  $('debug-bar').hidden = false;
+  let micListLoaded = false;
+  async function refreshMicList(activeId = '') {
+    try {
+      const mics = await session.audio.listMicrophones();
+      const select = $('debug-mic-select');
+      const current = session.audio.deviceId || activeId || '';
+      select.replaceChildren(new Option('默认麦', ''), ...mics.map(m => new Option(m.label, m.deviceId)));
+      if (current && [...select.options].some(o => o.value === current)) select.value = current;
+      micListLoaded = mics.some(m => m.label && m.label !== '麦克风');
+    } catch { /* ignore */ }
+  }
+  const savedMic = store.get('debug.micDeviceId');
+  if (savedMic) session.audio.deviceId = savedMic;
+  session.audio.onMicStats = stats => {
+    if (!micListLoaded && stats.device) refreshMicList(stats.deviceId);
+    const dev = stats.device ? `${stats.device.slice(0, 18)} · ` : '';
+    const lvl = stats.dbfs == null ? '等待音频帧' : `${Math.round(stats.dbfs)}dB / 门槛${Math.round(stats.threshold)}dB`;
+    const flags = [stats.ctxState, stats.muted ? 'muted!' : '', stats.trackRate ? `${stats.trackRate}Hz` : '',
+      stats.aec === false ? 'AEC关' : ''].filter(Boolean).join(',');
+    debugMicText = `麦: ${dev}${lvl} (${flags})`;
+    $('debug-mic').textContent = debugMicText;
+    $('debug-mic').dataset.error = (stats.ctxState !== 'running' || stats.muted) ? 'true' : 'false';
+    $('debug-mic').dataset.active = stats.speaking ? 'true' : 'false';
+  };
+  $('debug-mic-select').addEventListener('change', async () => {
+    const id = $('debug-mic-select').value;
+    session.audio.deviceId = id;
+    store.set('debug.micDeviceId', id || null);
+    if (!session.state.voiceInput) return;
+    try { await session.audio.reopenMic(); } catch (error) {
+      debugMicText = `麦异常: ${error?.name || 'Error'}: ${error?.message || ''}`;
+      $('debug-mic').textContent = debugMicText;
+      $('debug-mic').dataset.error = 'true';
+    }
+  });
+  const savedEnd = store.get('debug.endAfterMs');
+  if (savedEnd && [...$('debug-end-ms').options].some(option => option.value === savedEnd)) $('debug-end-ms').value = savedEnd;
+  session.audio.endAfterMs = Number($('debug-end-ms').value);
+  $('debug-end-ms').addEventListener('change', () => {
+    const value = $('debug-end-ms').value;
+    session.audio.endAfterMs = Number(value);
+    store.set('debug.endAfterMs', value);
+  });
+  $('debug-aec').addEventListener('click', async () => {
+    session.audio.processing = !session.audio.processing;
+    $('debug-aec').textContent = session.audio.processing ? 'AEC: 开' : 'AEC: 关';
+    try { await session.audio.reopenMic(); } catch (error) {
+      debugMicText = `麦异常: ${error?.name || 'Error'}: ${error?.message || ''}`;
+      $('debug-mic').textContent = debugMicText;
+      $('debug-mic').dataset.error = 'true';
+    }
+  });
+  $('debug-history-toggle').addEventListener('click', () => {
+    $('debug-history').hidden = !$('debug-history').hidden;
+  });
+  $('debug-restart').addEventListener('click', () => {
+    if (token && child) start();
+  });
+  $('debug-copy').addEventListener('click', async () => {
+    const lines = [
+      `小熊老师调试诊断 (${location.origin})`,
+      `版本: ${formatBuild(session.state.build)}`,
+      `${debugMicText}`,
+      `前端判停 endAfterMs: ${session.audio.endAfterMs}ms | 状态: ${session.state.phase}`,
+      ...(debugTimings.length ? ['最近轮次:', ...debugTimings.slice(0, 5).map(item => `- [${item.at}] ${item.line}`)] : ['最近轮次: 无'])
+    ];
+    const button = $('debug-copy');
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      button.textContent = '已复制';
+    } catch {
+      button.textContent = '复制失败';
+    }
+    setTimeout(() => { button.textContent = '复制诊断'; }, 1500);
+  });
+}
 
 // Inside the Android app nothing but the system back gesture would leave the page: “结束” in the top bar (where the
 // iPad app has it) and “返回” on the start screen close it.

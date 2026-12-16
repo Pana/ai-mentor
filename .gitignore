@@ -13,6 +13,7 @@ artifacts/
 !.env.example
 node_modules/
 server/data/
+server/data-dev/
 *.keystore
 DerivedData/
 *.xcuserstate
