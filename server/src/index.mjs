@@ -45,7 +45,10 @@ const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (pro
   visionModel: process.env.MODEL_VISION_NAME || '', imagesSupported: process.env.MODEL_SUPPORTS_IMAGES !== 'false',
   voice: { token: process.env.TUTOR_DEVICE_TOKEN, mock: process.env.VOICE_MOCK === 'true' }, api, hanzi, poems,
   teacher: { asr, tts, model: { apiUrl: model.apiUrl, apiKey: model.apiKey, model: process.env.TEACHER_MODEL_NAME || model.model,
-    thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(), log: process.env.TEACHER_LOG === '1', voiceprint } });
+    thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(),
+    asrEndWindowMs: Number(process.env.VOLC_ASR_END_WINDOW_MS || 800),
+    fillerDelayMs: process.env.TEACHER_FILLER_DELAY_MS === undefined ? 1000 : Number(process.env.TEACHER_FILLER_DELAY_MS),
+    log: process.env.TEACHER_LOG === '1', voiceprint } });
 // Uploads nothing refers to (pictures of a save that failed half way) are removed after FILE_SWEEP_GRACE_HOURS, checked
 // a minute after start and then every 6 hours. At least an hour, so a slow save is never cut short.
 const graceHours = Number(process.env.FILE_SWEEP_GRACE_HOURS);

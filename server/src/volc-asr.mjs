@@ -1,6 +1,7 @@
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import { normalizeLowVolumePcm } from './audio-utils.mjs';
 
 const DEFAULT_URL = 'wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream';
 const DEFAULT_STREAM_URL = 'wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async';
@@ -82,11 +83,15 @@ export function createVolcAsr({ apiKey, resourceId = DEFAULT_RESOURCE_ID, url = 
      * `onEndpoint` runs once when the service decides a sentence is finished (`endWindowMs` of silence after words):
      * a better signal than the mic level, which a noisy room or a quiet child can keep from ever dropping.
      */
-    stream({ onText, onEndpoint, signal, endWindowMs = 800 } = {}) {
+    stream({ onText, onEndpoint, signal, endWindowMs = 800, hotwords = [], normalizeVolume = true } = {}) {
       const requestId = randomUUID();
       const ws = new WebSocketImpl(streamUrl, { headers: {
         'X-Api-Key': apiKey, 'X-Api-Resource-Id': resourceId, 'X-Api-Request-Id': requestId, 'X-Api-Connect-Id': requestId
       } });
+      const clampedWindow = Number.isFinite(Number(endWindowMs)) ? Math.min(2000, Math.max(200, Math.round(Number(endWindowMs)))) : 800;
+      const cleanHotwords = Array.isArray(hotwords)
+        ? [...new Set(hotwords.map(w => String(w ?? '').trim()).filter(w => w.length >= 1 && w.length <= 20))].slice(0, 30)
+        : [];
       let sequence = 1, open = false, ended = false, settled = false, latestText = '', bytes = 0, timer, endpointed = false;
       const queue = [];
       let resolveFinal, rejectFinal;
@@ -123,7 +128,8 @@ export function createVolcAsr({ apiKey, resourceId = DEFAULT_RESOURCE_ID, url = 
             user: { uid: 'littlebear-teacher' },
             audio: { language: 'zh-CN', format: 'pcm', codec: 'raw', rate: 16_000, bits: 16, channel: 1 },
             request: { model_name: 'bigmodel', enable_itn: true, enable_punc: true, enable_ddc: false, show_utterances: true, result_type: 'full',
-              ...(endWindowMs ? { end_window_size: endWindowMs } : {}) }
+              ...(clampedWindow ? { end_window_size: clampedWindow } : {}),
+              ...(cleanHotwords.length ? { corpus: { context: JSON.stringify({ hotwords: cleanHotwords.map(word => ({ word })) }) } } : {}) }
           }, sequence++));
           open = true;
           for (const [chunk, last] of queue.splice(0)) sendAudio(chunk, last);
@@ -132,8 +138,10 @@ export function createVolcAsr({ apiKey, resourceId = DEFAULT_RESOURCE_ID, url = 
       return {
         write(pcm) {
           if (settled || ended || !pcm?.length || bytes + pcm.length > 3_200_000) return; // 100 s; the caller ends the turn
-          bytes += pcm.length;
-          open ? sendAudio(pcm, false) : queue.push([Buffer.from(pcm), false]);
+          const raw = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm);
+          const ready = normalizeVolume ? normalizeLowVolumePcm(raw) : raw;
+          bytes += ready.length;
+          open ? sendAudio(ready, false) : queue.push([Buffer.from(ready), false]);
         },
         end() {
           if (!settled && !ended) {

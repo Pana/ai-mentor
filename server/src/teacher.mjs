@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { acceptWebSocket } from './websocket.mjs';
-import { Board, describeLearner, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
+import { Board, describeLearner, extractHotwords, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
+import { activeSpeechBytes } from './audio-utils.mjs';
+import { createFillerBank } from './filler.mjs';
 import { isPhoto, lookAt } from './look.mjs';
 import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
 import { answerGuard } from './answers.mjs';
@@ -79,9 +81,14 @@ const maxHistory = 16;
  * @returns {void} sessions are handled on the server's `upgrade` events
  */
 export function attachTeacher(server, { api, model = {}, vision = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
-  idleMs = 600_000, log = false, voiceprint = null, timing = record => console.log(timingLine(record)) } = {}) {
+  idleMs = 600_000, log = false, voiceprint = null, asrEndWindowMs = 800, fillerDelayMs = 1000, resumeTtlMs = 180_000,
+  fillers = null, timing = record => console.log(timingLine(record)) } = {}) {
   /** Development trace (`TEACHER_LOG=1`): what was heard, said and drawn. Off by default: it prints the child's words. */
   const trace = log ? (...parts) => console.log('[teacher]', ...parts) : () => {};
+  const fillerBank = fillers ?? (tts && fillerDelayMs > 0 ? createFillerBank(tts) : null);
+  /** Short-lived snapshots of unexpectedly dropped sessions, so a client reconnecting after a Wi-Fi blip carries on. */
+  const resumable = new Map();
+  server.on('close', () => { for (const entry of resumable.values()) clearTimeout(entry.timer); resumable.clear(); });
   /**
    * One record per turn of how long each step took (see timingLine). Always on: it holds numbers only, never words.
    * A clock starts when the server has the child's whole turn (`input.audio.end`, `input.text` or `input.image`).
@@ -112,7 +119,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     };
     const sessionID = randomUUID(), board = new Board({ decorate }), history = [];
     let learner = null, closed = false, generation = 0, controller = null, utterance = null, inputTimes = [], idleTimer;
-    let connection = null, canPhoto = false;
+    let connection = null, canPhoto = false, endedCleanly = false, silentNudges = 0;
     // Voiceprint: whether a parent turned it on, the child's stored voice, the voice to compare with (stored and on),
     // and enrollment in progress (`{embeddings, chunks, bytes, queue, waiting}`: the sentences read so far, the audio of
     // the one being read, the sentences still being turned into embeddings and how many of those there are).
@@ -301,8 +308,24 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         }
       }
       let result = null;
+      let fillerTimer = null;
+      let firstSent = false;
+      const clearFiller = () => { if (fillerTimer) { clearTimeout(fillerTimer); fillerTimer = null; } };
+      const playFiller = async kind => {
+        if (!fillerBank || stale() || firstSent) return;
+        const chosen = await fillerBank.next(kind);
+        if (!chosen?.speech || stale() || firstSent) return;
+        send({ type: 'filler', response, speech: chosen.speech });
+        if (chosen.pcm?.length && !stale() && !firstSent) {
+          const header = Buffer.alloc(4);
+          header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(0xffff, 2);
+          connection.sendBinary(Buffer.concat([header, chosen.pcm]));
+          clock.filler = true;
+        }
+      };
       try {
         if (image && (modelReady || mock)) {
+          if (fillerBank) playFiller('photo');
           const looking = Date.now();
           text = await photoMessage(image, signal);
           clock.vision = Date.now() - looking;
@@ -312,8 +335,13 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         const guard = answerGuard({ history, board, child: text, ask: asked, allow, stuck });
         const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image), verdict, guard, clock }) : mock ? mockSegments(text) : null;
         if (!source) { result = 'model_not_configured'; return send({ type: 'error', code: 'teacher_model_not_configured' }); }
+        if (!image && fillerBank && fillerDelayMs > 0) {
+          fillerTimer = setTimeout(() => { playFiller('think'); }, fillerDelayMs);
+          fillerTimer.unref?.();
+        }
         const asking = Date.now();
         for await (const item of source) {
+          clearFiller();
           if (stale()) return;
           clock.model ??= Date.now() - asking;
           let raw = item, last = false;
@@ -329,6 +357,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           trace(`  段${index} ${JSON.stringify(segment?.speech ?? '')}${segment?.await ? ' ⏸' : ''}${segment?.photo ? ' 📷拍照' : ''}${segment?.end ? ' ⏹结束' : ''} 画 ${segment?.board.length ?? 0}/${rawOps.length}`,
             rawOps.length !== (segment?.board.length ?? 0) ? `丢弃：${JSON.stringify(rawOps)}` : '');
           if (!segment) continue;
+          firstSent = true;
+          if (segment.end) endedCleanly = true;
           // New practice marks show with the first thing the bear says about the answer.
           if (refresh.length) { segment.board.unshift(...refresh); refresh = []; }
           if (segment.ask) pending = { ask: segment.ask, response, index };
@@ -374,6 +404,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       } catch (error) {
         if (!stale()) { result = 'model_error'; console.error('teacher model error', error?.message); send({ type: 'error', code: 'teacher_model_unavailable' }); }
       } finally {
+        clearFiller();
         report(clock, result ?? (closed ? 'closed' : 'cancelled'));
         // Keep what the child actually heard, even after a barge-in, so the next turn continues from there.
         record.entry = { role: 'assistant', content: said(record) };
@@ -415,7 +446,11 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         }
         if (!utterance) {
           refreshVoiceprint(); // a parent may have turned it off, or on, since the last sentence
+          const reciting = board.elements.some(el => el.type === 'pinyin' || el.type === 'times_table');
+          const endWindowMs = reciting ? Math.max(asrEndWindowMs, 1100) : asrEndWindowMs;
           const stream = asr.stream({
+            endWindowMs,
+            hotwords: extractHotwords(learner, board.elements),
             onText: text => {
               // Only audio of the child's voice reaches the recognizer (see `release`), so its words can be shown.
               if (utterance?.stream === stream) send({ type: 'input.transcript.partial', text });
@@ -442,11 +477,24 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         if (!learner) return send({ type: 'error', code: 'child_not_found' });
         startedAt = new Date().toISOString();
         canPhoto = Array.isArray(event.capabilities) && event.capabilities.includes('photo');
+        let resumed = false;
+        const resumeId = typeof event.resumeSessionId === 'string' ? event.resumeSessionId : '';
+        const saved = resumeId ? resumable.get(resumeId) : null;
+        if (saved && saved.familyId === ctx.familyId && saved.childId === learner.child.id) {
+          clearTimeout(saved.timer);
+          resumable.delete(resumeId);
+          history.push(...saved.history);
+          board.elements = structuredClone(saved.boardElements);
+          pending = saved.pending;
+          for (const [k, v] of saved.misses) misses.set(k, v);
+          resumed = true;
+        }
         refreshVoiceprint();
-        trace(`会话开始：${learner.child.name}${canPhoto ? '（能拍照）' : ''}${speaker ? '（只听孩子的声音）' : voiceprintOn ? '（要先录声纹）' : ''}`);
+        trace(`会话开始：${learner.child.name}${resumed ? '（断线重连）' : ''}${canPhoto ? '（能拍照）' : ''}${speaker ? '（只听孩子的声音）' : voiceprintOn ? '（要先录声纹）' : ''}`);
         // `enrolled`: a voiceprint is stored that opens, whether or not it is on (as the parent API reports it).
         return send({ type: 'session.ready', session_id: sessionID, child: { name: learner.child.name, grade: learner.child.grade },
           voiceprint: voiceprint ? { enabled: voiceprintOn, enrolled: Boolean(enrolled) } : null,
+          ...(resumed ? { resumed: true, board: board.elements } : {}),
           audio: { input: asr ? { format: 'pcm_s16le', sample_rate: 16_000, channels: 1 } : null,
             output: tts ? { format: 'pcm_s16le', sample_rate: tts.sampleRate, channels: 1 } : null } });
       }
@@ -481,8 +529,9 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           clock.speech = Math.round(current.bytes / 32); // ms of PCM16 at 16 kHz mono
           clock.endpoint = current.endpointed ? 'asr' : 'mic';
           if (current.waiting && !current.verdict) {
-            if (current.bytes >= MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(current);
-            else { trace('太短，不查声纹'); release(current); }
+            const speechBytes = activeSpeechBytes(current.waiting);
+            if (speechBytes >= MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(current);
+            else { trace(`有效语音仅 ${(speechBytes / PCM_BYTES_PER_SECOND).toFixed(2)} 秒，不查声纹`); release(current); }
           }
           // A check still running (started mid-sentence, or just now) decides first; another voice is not heard.
           if (current.verdict) {
@@ -503,6 +552,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (!text) { report(clock, 'heard_nothing'); return send({ type: 'input.transcript.empty', turn }); }
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
+          silentNudges = 0;
           return respond(text, turn, { clock });
         }
         case 'input.text': {
@@ -512,6 +562,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           const turn = turnOf(event);
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
+          silentNudges = 0;
           return respond(text, turn);
         }
         case 'input.image': {
@@ -519,11 +570,51 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (!canPhoto || !isPhoto(event.image)) return send({ type: 'error', code: 'invalid_image', turn });
           dropUtterance();
           trace(`孩子拍了照片：${Math.round(event.image.length * 0.75 / 1024)} KB`);
+          silentNudges = 0;
           return respond(null, turn, { image: event.image });
+        }
+        case 'input.silence': {
+          const turn = turnOf(event);
+          const waited = Number(event.seconds) || 0;
+          if (controller) return undefined; // already answering
+          if (waited >= 90 || silentNudges >= 2) {
+            endedCleanly = true;
+            const response = ++generation;
+            const bye = { speech: '看起来你先去忙别的事啦，小熊先休息，想学的时候再叫我哦，再见！', board: [], await: false, end: true };
+            send({ type: 'response.start', response, turn });
+            send({ type: 'segment', response, index: 0, ...bye });
+            let audio = false;
+            if (tts) {
+              try {
+                for await (const chunk of tts.synthesize(bye.speech)) {
+                  if (closed) return undefined;
+                  const header = Buffer.alloc(4);
+                  header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(0, 2);
+                  connection.sendBinary(Buffer.concat([header, chunk]));
+                  audio = true;
+                }
+              } catch (error) { console.error('teacher silence tts error', error?.message); }
+            }
+            send({ type: 'segment.audio.done', response, index: 0, audio });
+            send({ type: 'response.done', response });
+            return undefined;
+          }
+          silentNudges += 1;
+          return respond('（孩子沉默想了一会儿，还没有回答。不要催促，温和地鼓励一句或给一个小提示，再耐心等他。）', turn);
         }
         default: return undefined;
       }
-    }, () => { closed = true; enrolling = null; clearTimeout(idleTimer); cancelResponse(); dropUtterance(); remember(); }, { protocol: selected });
+    }, () => {
+      closed = true; enrolling = null; clearTimeout(idleTimer); cancelResponse(); dropUtterance();
+      if (learner && history.length && !endedCleanly && resumeTtlMs > 0) {
+        const timer = setTimeout(() => resumable.delete(sessionID), resumeTtlMs);
+        timer.unref?.();
+        resumable.set(sessionID, { familyId: ctx.familyId, childId: learner.child.id,
+          history: structuredClone(history), boardElements: structuredClone(board.elements),
+          pending: pending ? structuredClone(pending) : null, misses: new Map(misses), timer });
+      }
+      remember();
+    }, { protocol: selected });
     if (!connection) return;
     touch();
     connection.sendJSON({ type: 'hello', protocol: PROTOCOL });
