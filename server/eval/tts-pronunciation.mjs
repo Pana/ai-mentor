@@ -10,6 +10,7 @@ import { writeFileSync } from 'node:fs';
 import { createVolcTts } from '../src/volc-tts.mjs';
 import { createVolcAsr } from '../src/volc-asr.mjs';
 import { POLYPHONE_CASES, normalizeMathForTts, prepareForTts, stripTtsTags } from '../src/tts-text.mjs';
+import { normalizeArithmetic } from '../src/verify.mjs';
 
 export const pronunciationCases = [
   // 多音字
@@ -35,7 +36,7 @@ export const pronunciationCases = [
 ];
 
 function cleanCompare(s) {
-  return String(s ?? '').toLowerCase().replace(/[\s，。！？、；：,.!?;:'"“”‘’()（）]/g, '');
+  return normalizeArithmetic(String(s ?? '').toLowerCase()).replace(/[\s，。！？、；：,.!?;:'"“”‘’()（）]/g, '');
 }
 
 function editDistance(a, b) {
