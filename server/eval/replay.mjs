@@ -119,7 +119,8 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
     try { event = JSON.parse(data); } catch { return broken('not JSON'); }
     if (event === null || typeof event !== 'object' || typeof event.type !== 'string') return broken('no type');
     switch (event.type) {
-      case 'session.ready': ready = true; break;
+      // A server without a speech recognizer says so (no audio input): nothing it does with the audio means anything.
+      case 'session.ready': if (event.audio?.input) ready = true; else sessionError = 'no speech recognizer on the server (audio.input is null)'; break;
       case 'input.transcript.partial': if (speaking && hasWords(event.text)) wordsInSentence = true; break;
       // The recognizer heard the end: the tablet ends the sentence at once, not at its next mic chunk.
       case 'input.speech_end': if (speaking) { detector.reset(); preroll.length = 0; endSentence('asr'); } break;
@@ -267,8 +268,10 @@ export function required(result) {
 const shortAnswer = result => result.kind === 'short' && result.source === 'prompted';
 const heardShort = result => {
   const spoken = result.finals.filter(f => hasWords(f.text));
-  return spoken.length === 1 && normalize(spoken[0].text) === normalize(result.said);
+  return result.ends.length === 1 && spoken.length === 1 && normalize(spoken[0].text) === normalize(result.said);
 };
+/** A recognition prompt without keywords (an older lab index) passes on its character error rate instead. */
+export const MAX_CER = 0.3;
 
 /** Whether a recording did what its kind is for; one that did not finish (error, timeout) never passes. */
 export function passes(result) {
@@ -280,6 +283,7 @@ export function passes(result) {
   if (shortAnswer(result)) return heardShort(result);
   // A pause must stay one turn, holding words from both sides of it.
   if (result.kind === 'pause' && (result.ends.length !== 1 || words !== 1)) return false;
+  if (result.kind === 'asr' && result.source === 'prompted' && !required(result).length) return result.cer <= MAX_CER;
   return keywordHits(required(result), result.heard).missed.length === 0;
 }
 
@@ -293,7 +297,7 @@ function failureNote(result) {
   if (result.incomplete.length) return result.incomplete.join('；');
   if (result.rejected) return '声纹拒绝';
   if (result.cancels) return '没有字被丢掉';
-  if (result.kind === 'pause' && result.ends.length > 1) return `一句被切成了 ${result.ends.length} 句`;
+  if ((result.kind === 'pause' || shortAnswer(result)) && result.ends.length > 1) return `一句被切成了 ${result.ends.length} 句`;
   if (silent(result)) {
     if (result.finals.some(f => hasWords(f.text))) return '没人说话却识别出了字';
     if (result.ends.length) return `没人说话却送出了 ${result.ends.length} 句`;
@@ -303,7 +307,23 @@ function failureNote(result) {
   if (shortAnswer(result) && !heardShort(result)) return `答案不对：应为“${result.said}”`;
   const missed = keywordHits(required(result), result.heard).missed;
   if (missed.length) return `缺了：${missed.join('、')}`;
+  if (result.kind === 'asr' && result.source === 'prompted' && !required(result).length) return `字错误率 ${(result.cer * 100).toFixed(0)}%`;
   return '';
+}
+
+/**
+ * The same, as a fixed category for the terminal: what was said and what was expected stay in the private report.
+ */
+function failureKind(result) {
+  if (result.error || result.errors.length) return '出错';
+  if (result.incomplete.length) return '没等到结果';
+  if (result.rejected) return '声纹拒绝';
+  if (result.cancels) return '没有字被丢掉';
+  if (result.ends.length > 1 && !silent(result) && (result.kind === 'pause' || shortAnswer(result))) return '被切成几句';
+  if (silent(result)) return '没人说话却有句子';
+  if (!result.finals.some(f => hasWords(f.text))) return '没识别出字';
+  if (shortAnswer(result)) return '答案不对';
+  return '缺了要的字';
 }
 
 const ms = value => (value === null || value === undefined ? '—' : `${(value / 1000).toFixed(2)} s`);
@@ -400,7 +420,7 @@ if (isMain(import.meta)) {
     try { result = await replayOne(sample, { url: values.url, token, childId, full: values.full }); }
     catch (error) { result = failedRow(sample, error.message); } // one bad recording does not lose the others
     results.push(result);
-    console.log(`${i + 1}/${samples.length} ${result.pass ? 'ok  ' : 'FAIL'} ${sample.kind.padEnd(8)} cer ${(result.cer * 100).toFixed(0).padStart(3)}%  felt ${ms(result.feltMs)}${result.pass ? '' : `  ${failureNote(result)}`}`);
+    console.log(`${i + 1}/${samples.length} ${result.pass ? 'ok  ' : 'FAIL'} ${sample.kind.padEnd(8)} cer ${(result.cer * 100).toFixed(0).padStart(3)}%  felt ${ms(result.feltMs)}${result.pass ? '' : `  ${failureKind(result)}`}`);
   }
   const report = summarize(results);
   const written = writePrivateReport(root, 'replay', { md: `${report}\n`, jsonl: results.map(r => JSON.stringify(r)).join('\n') + '\n' });

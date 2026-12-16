@@ -147,13 +147,16 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     const keep = (current, result, extra = {}) => {
       if (!current?.capture) return;
       const { capture } = current; current.capture = null;
+      // Whether the voiceprint looked at it: it did (`checkedBytes` says on how much), it was on but the sentence
+      // ended first (too short: it goes through unchecked), or it was off for this conversation.
+      let speakerCheck = 'off';
+      if (current.checkedBytes !== undefined) speakerCheck = 'checked';
+      else if (current.speakerOn) speakerCheck = 'not_reached';
       capture.finish({ result, endpoint: current.endpointed ? 'asr' : 'mic', replyInProgress: current.replyInProgress,
         ...(current.score !== undefined ? { voiceprint: Number(current.score.toFixed(3)) } : {}),
         ...(current.voiceprintFailed ? { voiceprintFailed: true } : {}),
         ...(current.checkedBytes !== undefined ? { checkedBytes: current.checkedBytes } : {}),
-        // Whether the voiceprint looked at it: it did (`checkedBytes` says on how much), it was on but the sentence
-        // ended first (too short: it goes through unchecked), or it was off for this conversation.
-        speakerCheck: current.checkedBytes !== undefined ? 'checked' : current.speakerOn ? 'not_reached' : 'off',
+        speakerCheck,
         ...(current.partial ? { partial: current.partial } : {}), ...extra });
     };
     const dropUtterance = (reason = 'dropped') => {

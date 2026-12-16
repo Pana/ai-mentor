@@ -156,7 +156,15 @@ export function curveReport({ children, enrolled, skipped = {}, undetected = [],
     const here = p.threshold === current ? '（现在）' : '';
     lines.push(`| ${shown(p.threshold)}${here} | ${pct(p.frr)} | ${pct(p.far)} | ${p.threshold > enrollLimit ? '会失败' : '能通过'} |`);
   }
-  const passing = points.filter(p => p.threshold <= enrollLimit);
+  // The advice looks at every threshold that changes an outcome, not only the table's steps: one between each two
+  // neighbouring scores (a 0.51 impostor and a 0.54 child are told apart at 0.525, which no 0.05 step does).
+  const scores = [...new Set(trials.filter(t => t.checked).map(t => t.score))].sort((a, b) => a - b);
+  const between = scores.slice(1).map((score, i) => {
+    const low = scores[i], middle = (low + score) / 2, rounded = +middle.toFixed(4);
+    return rounded > low && rounded <= score ? rounded : middle;
+  });
+  const candidates = curve(trials, [...new Set([...grid, ...between])].sort((a, b) => a - b));
+  const passing = candidates.filter(p => p.threshold <= enrollLimit);
   if (!impostor.length || !genuine.length) {
     lines.push('', !impostor.length
       ? '没有别人的录音，算不出误收：请家里的大人、兄弟姐妹也读一遍声纹句，或者在对话录音里标出别人的声音。'

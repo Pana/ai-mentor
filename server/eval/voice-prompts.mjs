@@ -2,7 +2,8 @@
 //   asr      recognition of what a grade-2/3 child says to the teacher: numbers, characters, poems, English words
 //   pause    a sentence with a thinking pause in it: must stay ONE turn (the client's 0.8 s silence cuts it today)
 //   short    one- or two-word answers: must be heard, and fast
-//   noise    no words at all (cough, clap, door): must not become a turn or interrupt the teacher
+//   noise    no words at all (cough, clap, door): must not become a turn. Replay tests this with the teacher idle;
+//            interrupting a reply being played is not tested yet (docs/releases/phase1.md defers it)
 //   voice    free speech for the voiceprint: the child, and other family members who must not be heard
 // `said` is the reference transcript (what a person typing it out would write); `keywords` must come through
 // recognition; `show` is what the screen shows when it differs from `said` (stage directions for pauses and noise);
@@ -26,7 +27,7 @@ export const PROMPTS = [
   { id: 'asr-09', kind: 'asr', said: '一米等于多少厘米', keywords: ['一米', '厘米'] },
   { id: 'asr-10', kind: 'asr', said: '现在是三点十五分', keywords: ['3', '15'] },
   { id: 'asr-11', kind: 'asr', said: '小明有十八个苹果给了小红五个还剩几个', keywords: ['18', '5'] },
-  { id: 'asr-12', kind: 'asr', said: '这道题我不会做你能教我吗' },
+  { id: 'asr-12', kind: 'asr', said: '这道题我不会做你能教我吗', keywords: ['不会', '教我'] },
   // Chinese: characters by their words, poems, homophones.
   { id: 'asr-13', kind: 'asr', said: '燕子的燕怎么写', keywords: ['燕'] },
   { id: 'asr-14', kind: 'asr', said: '我想背静夜思', keywords: ['静夜思'] },
@@ -44,8 +45,8 @@ export const PROMPTS = [
   // Talking to the teacher.
   { id: 'asr-25', kind: 'asr', said: '小熊老师我写完作业了', keywords: ['写完'] },
   { id: 'asr-26', kind: 'asr', said: '我们来练口算吧', keywords: ['口算'] },
-  { id: 'asr-27', kind: 'asr', said: '为什么天是蓝色的' },
-  { id: 'asr-28', kind: 'asr', said: '你再说一遍我没听清' },
+  { id: 'asr-27', kind: 'asr', said: '为什么天是蓝色的', keywords: ['为什么', '蓝色'] },
+  { id: 'asr-28', kind: 'asr', said: '你再说一遍我没听清', keywords: ['再说一遍', '没听清'] },
   // Thinking pauses inside one sentence: hold for about two seconds at the dots.
   { id: 'pause-01', kind: 'pause', said: '三十八加二十七等于六十五', show: '三十八加二十七等于……（停两秒）……六十五', keywords: ['65'], before: ['38', '27'], after: ['65'] },
   { id: 'pause-02', kind: 'pause', said: '这个字是燕子的燕', show: '这个字是……（停两秒）……燕子的燕', keywords: ['燕'], before: ['这个字'], after: ['燕子的燕'] },

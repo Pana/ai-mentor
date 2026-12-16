@@ -268,11 +268,13 @@ let saves = 0;
 const savedHere = new Map();
 let listing = 0; // the newest list request; an older answer is dropped
 
-/** Rows the server still counts in the queue it pages through: unlabelled, or with an unsaved edit (sent as `keep`). */
-const inQueue = sentence => !$('only-todo').checked || !sentence.label || drafts.has(sentence.file);
-async function fetchPage(offset) {
+/** Whether the first page for the filter now chosen is shown: until then, “more” would page through the old list. */
+let pageReady = false, remaining = 0;
+async function fetchPage({ after = '', refresh = false } = {}) {
   const mine = ++listing, since = saves;
-  const query = new URLSearchParams({ offset: String(offset), limit: String(PAGE), todo: $('only-todo').checked ? '1' : '0' });
+  const query = new URLSearchParams({ limit: String(PAGE), todo: $('only-todo').checked ? '1' : '0' });
+  if (after) query.set('after', after); // a cursor: labelling rows meanwhile does not shift it
+  if (refresh) query.set('refresh', '1');
   for (const file of [...drafts.keys()].slice(0, 200)) query.append('keep', file); // an edit not saved yet stays listed
   const answer = await api(`/api/captured?${query}`);
   if (mine !== listing) return null;
@@ -285,30 +287,36 @@ async function fetchPage(offset) {
 
 async function loadCaptured() {
   $('label-error').textContent = '';
+  pageReady = false; $('more').disabled = true;
   let answer;
-  try { answer = await fetchPage(0); } catch (error) { $('label-error').textContent = `${error.message} 点“刷新”再试。`; return; }
+  try { answer = await fetchPage({ refresh: true }); } catch (error) { $('label-error').textContent = `${error.message} 点“刷新”再试。`; return; }
   if (!answer) return;
-  captured = answer.sentences; totals = answer;
-  renderCaptured();
+  captured = answer.sentences; totals = answer; remaining = answer.remaining;
+  $('rows').replaceChildren(...captured.map(row));
+  pageReady = true;
+  renderMore();
 }
 $('only-todo').onchange = loadCaptured;
 $('reload-captured').onclick = loadCaptured;
 $('more').onclick = async () => {
+  if (!pageReady) return;
+  $('more').disabled = true;
   let answer;
-  try { answer = await fetchPage(captured.filter(inQueue).length); } catch (error) { $('label-error').textContent = error.message; return; }
+  try { answer = await fetchPage({ after: captured.at(-1)?.file ?? '' }); } catch (error) { $('label-error').textContent = error.message; renderMore(); return; }
   if (!answer) return;
   const have = new Set(captured.map(s => s.file));
-  captured.push(...answer.sentences.filter(s => !have.has(s.file)));
-  totals = answer;
-  renderCaptured();
+  const added = answer.sentences.filter(s => !have.has(s.file));
+  captured.push(...added);
+  totals = answer; remaining = answer.remaining;
+  $('rows').append(...added.map(row)); // the rows already there keep their players and the text being typed
+  renderMore();
 };
 
-function renderCaptured() {
+function renderMore() {
   renderCount();
-  const left = totals.queued - captured.filter(inQueue).length;
-  $('more').hidden = left <= 0;
-  $('more').textContent = `再显示 ${Math.min(PAGE, left)} 句（还有 ${left} 句）`;
-  $('rows').replaceChildren(...captured.map(row));
+  $('more').hidden = remaining <= 0;
+  $('more').disabled = !pageReady;
+  $('more').textContent = `再显示 ${Math.min(PAGE, remaining)} 句（还有 ${remaining} 句）`;
 }
 
 function row(sentence) {

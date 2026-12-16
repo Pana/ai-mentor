@@ -13,14 +13,14 @@
 //   labels.json                               what was really said in each captured sentence, and who said it
 //   reports/                                  replay and voiceprint reports (they quote the children: keep them here)
 import { createServer } from 'node:http';
-import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { PROMPTS, promptsFor } from '../../server/eval/voice-prompts.mjs';
+import { promptsFor } from '../../server/eval/voice-prompts.mjs';
 import { wavHeader } from '../../server/src/recordings.mjs';
 
 const { values } = parseArgs({ options: { data: { type: 'string' }, port: { type: 'string', default: '8791' } } });
@@ -105,7 +105,33 @@ function labFile(relative_, folder, extension) {
   } catch { return null; }
   return { file: relative(root, full), full };
 }
-const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
+/**
+ * A file of the lab's own, read only if it is a regular file (never through a link, never a FIFO that would block):
+ * its text, or null when it is not there.
+ */
+function readOwn(path) {
+  let fd;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error(`${relative(root, path)} 不能读（${error.code === 'ELOOP' ? '是一个链接' : error.code}）`);
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${relative(root, path)} 不是普通文件`);
+    return readFileSync(fd, 'utf8');
+  } finally { closeSync(fd); }
+}
+/**
+ * The labels: {} only when there are none yet. A labels.json that cannot be read or is not an object stops the page
+ * with an error instead, so saving one label never replaces all the others.
+ */
+function readLabels() {
+  const text = readOwn(labelsPath);
+  if (text === null) return {};
+  let labels;
+  try { labels = JSON.parse(text); } catch { throw new Error('labels.json 不是有效的 JSON（手改过？）：先修好它，标注不会被覆盖'); }
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) throw new Error('labels.json 的内容不对：先修好它，标注不会被覆盖');
+  return labels;
+}
 const writeJson = (path, value) => replaceFile(path, `${JSON.stringify(value, null, 2)}\n`);
 const labelsPath = join(root, 'labels.json');
 
@@ -120,10 +146,10 @@ function roleClash(speaker, role) {
 
 /** Every prompted recording, from prompted/index.jsonl (later lines for the same file win). */
 export function promptedIndex(base = root) {
-  const path = join(base, 'prompted', 'index.jsonl');
-  if (!existsSync(path)) return [];
+  const text = readOwn(join(base, 'prompted', 'index.jsonl'));
+  if (text === null) return [];
   const byFile = new Map();
-  for (const line of readFileSync(path, 'utf8').split('\n')) { if (!line.trim()) continue; try { const row = JSON.parse(line); byFile.set(row.file.toLowerCase(), row); } catch { /* a torn line */ } }
+  for (const line of text.split('\n')) { if (!line.trim()) continue; try { const row = JSON.parse(line); byFile.set(row.file.toLowerCase(), row); } catch { /* a torn line */ } }
   return [...byFile.values()].filter(row => existsSync(join(base, row.file)));
 }
 
@@ -160,13 +186,22 @@ export async function capturedList(base = root) {
   for (const file of sidecars.keys()) if (!seen.has(file)) sidecars.delete(file);
   return out.sort((a, b) => a.file.localeCompare(b.file));
 }
-/** One page of the captured list, with labels: `todo` leaves out labelled ones, except files in `keep` (unsaved edits). */
-async function capturedPage({ offset, limit, todo, keep }) {
-  const labels = readJson(labelsPath, {});
-  const all = (await capturedList()).map(s => ({ ...s, label: labels[s.file] ?? null }));
+/** The captured list, sorted, kept between pages: read again from disk only when the page asks (its first page, 刷新). */
+let listed = null;
+const byName = (a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+/**
+ * One page of the captured list, with labels, after the cursor `after` (the last file the page has; empty for the
+ * first page): labelling rows meanwhile never shifts it. `todo` leaves out labelled ones, except files in `keep`
+ * (unsaved edits). `remaining` counts what the queue still holds after this page.
+ */
+async function capturedPage({ after, limit, todo, keep, refresh }) {
+  if (refresh || !listed) listed = (await capturedList()).sort(byName);
+  const labels = readLabels();
+  const all = listed.map(s => ({ ...s, label: labels[s.file] ?? null }));
   const queue = todo ? all.filter(s => !s.label || keep.has(s.file)) : all;
+  const rest = after ? queue.filter(s => s.file > after) : queue;
   return { root, total: all.length, labelled: all.filter(s => s.label).length, queued: queue.length,
-    sentences: queue.slice(offset, offset + limit) };
+    sentences: rest.slice(0, limit), remaining: Math.max(0, rest.length - limit) };
 }
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
@@ -246,10 +281,10 @@ export const server = createServer(async (req, res) => {
       return send(res, 200, row);
     }
     if (req.method === 'GET' && url.pathname === '/api/captured') {
-      const number = (name, fallback, max) => Math.min(max, Math.max(0, Math.floor(Number(url.searchParams.get(name) ?? fallback)) || 0));
+      const limit = Math.min(200, Math.max(1, Math.floor(Number(url.searchParams.get('limit') ?? 50)) || 50));
       const keep = new Set(url.searchParams.getAll('keep').slice(0, 200));
-      return send(res, 200, await capturedPage({ offset: number('offset', 0, 1e7), limit: number('limit', 50, 200) || 50,
-        todo: url.searchParams.get('todo') === '1', keep }));
+      return send(res, 200, await capturedPage({ after: url.searchParams.get('after') ?? '', limit, todo: url.searchParams.get('todo') === '1',
+        keep, refresh: url.searchParams.get('refresh') === '1' }));
     }
     if (req.method === 'POST' && url.pathname === '/api/label') {
       if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return send(res, 415, { error: 'json only' });
@@ -262,7 +297,7 @@ export const server = createServer(async (req, res) => {
       const found = labFile(asked, 'captured', '.wav');
       if (!found || !labFile(found.file.replace(/\.wav$/, '.json'), 'captured', '.json')) return send(res, 400, { error: 'bad file' });
       const { file } = found;
-      const labels = readJson(labelsPath, {});
+      const labels = readLabels();
       labels[file] = { said: String(said ?? ''), speaker: ['child', 'other'].includes(speaker) ? speaker : 'child',
         tags: Array.isArray(tags) ? tags.filter(t => typeof t === 'string').slice(0, 10) : [], skip: Boolean(skip), labelledAt: new Date().toISOString() };
       writeJson(labelsPath, labels);

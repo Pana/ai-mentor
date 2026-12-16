@@ -100,7 +100,7 @@ import kotlinx.serialization.Serializable
             }
         }
         memory?.conversations?.let { conversations ->
-            FormSection("最近的对话", "每次聊完，小熊老师用自己的话记一句聊了什么、下次接着做什么，只留最近 10 次。录音和孩子的原话不会保存。") {
+            FormSection("最近的对话", "每次聊完，小熊老师用自己的话记一句聊了什么、下次接着做什么，只留最近 10 次。这些小结里没有录音，也没有孩子的原话。如果在 iPhone 上给孩子打开了“对话录音（测试用）”，每句话的录音和识别出的文字另外存在服务器上，要在那里关掉或删除。") {
                 if (conversations.isEmpty()) Text("还没有对话记录。${child.name}和小熊老师聊完一次，这里会记下聊了什么。", color = Palette.ink2)
                 conversations.forEach { c ->
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {

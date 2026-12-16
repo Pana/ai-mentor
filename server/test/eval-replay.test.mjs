@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createApi } from '../src/api.mjs';
 import { createGateway } from '../src/gateway.mjs';
@@ -175,7 +175,7 @@ test('audio tools: only whole PCM WAVs inside the lab are read; the preroll neve
   mkdirSync(join(root, 'prompted', 'kid2'));
   symlinkSync(join(outside, 'x.wav'), join(root, 'prompted', 'kid2', 'asr-01.wav'));
   appendFileSync(join(root, 'prompted', 'index.jsonl'), [
-    { file: join('..', '..', outside, 'x.wav'), speaker: 'kid3', prompt: 'asr-01', kind: 'asr' },
+    { file: relative(root, join(outside, 'x.wav')), speaker: 'kid3', prompt: 'asr-01', kind: 'asr' }, // ../… really reaching it
     { file: join(outside, 'x.wav'), speaker: 'kid4', prompt: 'asr-01', kind: 'asr' },
     { file: join('prompted', 'kid2', 'asr-01.wav'), speaker: 'kid2', prompt: 'asr-01', kind: 'asr' },
   ].map(row => `${JSON.stringify(row)}\n`).join(''));
@@ -219,6 +219,11 @@ test('replay: what each kind must contain to pass', () => {
   assert.equal(passes(result({ kind: 'short', said: '对' }, '不对')), false, '不对 is not 对');
   assert.equal(passes({ ...result({ kind: 'short', said: '十五' }, '十五'), finals: [{ turn: 1, text: '十' }, { turn: 2, text: '五' }], heard: '十五' }), false,
     'an answer split over two sentences');
+  assert.equal(passes({ ...result({ kind: 'short', said: '十五' }, '十五'), ends: [{ turn: 1 }, { turn: 2 }] }), false,
+    'split, the other piece heard as nothing');
+  assert.equal(passes({ ...result({ kind: 'asr', said: '为什么天是蓝色的', keywordList: [] }, '为什么天是蓝色的'), cer: 0 }), true);
+  assert.equal(passes({ ...result({ kind: 'asr', said: '为什么天是蓝色的', keywordList: [] }, '今天吃什么'), cer: 0.9 }), false,
+    'no keywords: judged on the error rate, not on hearing anything');
   assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '' }, '嗯')), false);
   assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '嗯' }, '嗯')), true, 'a spoken 嗯 is speech');
 });
@@ -344,10 +349,30 @@ test('replay: a malformed frame fails that recording only', async t => {
   t.after(() => wss.close());
   await once(wss, 'listening');
   wss.on('connection', socket => socket.on('message', data => {
-    if (String(data).includes('session.start')) { socket.send(JSON.stringify({ type: 'session.ready' })); setTimeout(() => socket.send(Buffer.from([1])), 50); }
+    if (String(data).includes('session.start')) { socket.send(JSON.stringify({ type: 'session.ready', audio: { input: { format: 'pcm_s16le' } } })); setTimeout(() => socket.send(Buffer.from([1])), 50); }
   }));
   const root = lab(t, [{ speaker: 'kid1', prompt: 'noise-01', kind: 'noise', pcm: audio([[600, false]]) }]);
   const result = await replayOne(labSamples(root)[0], { url: `ws://127.0.0.1:${wss.address().port}`, token: 't', childId: 'c', speed: 8 });
   assert.match(result.error ?? '', /bad frame/);
   assert.equal(result.pass, false);
+});
+
+test('replay: a server without a speech recognizer fails the recording, even a noise one', async t => {
+  const { WebSocketServer } = await import('ws');
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  t.after(() => wss.close());
+  await once(wss, 'listening');
+  wss.on('connection', socket => socket.on('message', data => {
+    if (String(data).includes('session.start')) socket.send(JSON.stringify({ type: 'session.ready', audio: { input: null } }));
+  }));
+  const root = lab(t, [{ speaker: 'kid1', prompt: 'noise-01', kind: 'noise', pcm: audio([[600, false]]) }]);
+  const result = await replayOne(labSamples(root)[0], { url: `ws://127.0.0.1:${wss.address().port}`, token: 't', childId: 'c', speed: 8 });
+  assert.match(result.error ?? '', /no speech recognizer/);
+  assert.equal(result.pass, false);
+});
+
+test('voiceprint curve: the advice can pick a threshold between the table steps', () => {
+  const trial = (genuine, score, file) => ({ child: 'k', file, piece: 1, pieces: 1, genuine, checked: true, approximate: false, score });
+  const report = curveReport({ children: ['k'], enrolled: { k: { files: [], consistency: 0.9 } }, trials: [trial(true, 0.54, 'a'), trial(false, 0.51, 'b')] }, 0.5);
+  assert.match(report, /SPEAKER_THRESHOLD=0\.525/);
 });

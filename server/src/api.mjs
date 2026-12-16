@@ -561,10 +561,12 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   }
 
   route('DELETE', '/v1/children/:id', PARENT, async ({ familyId, params }) => {
-    const answer = transaction(db, () => {
+    let removal = null, answer;
+    try {
+      answer = transaction(db, () => {
     const child = childIn(familyId, params.id);
-    // First, before any file that a rollback could not bring back: if this fails, nothing else has changed.
-    recordings?.remove(child.id);
+    // Moved aside first (a rename): put back if anything below fails, deleted for good only once this commits.
+    removal = recordings?.remove(child.id) ?? null;
     for (const hw of q('SELECT * FROM homework WHERE child_id = ?').all(child.id)) deleteHomeworkRows(familyId, hw);
     for (const r of q('SELECT id FROM routines WHERE child_id = ?').all(child.id)) record(familyId, 'routine', r.id, 'DELETE');
     q('DELETE FROM routines WHERE child_id = ?').run(child.id);
@@ -577,8 +579,9 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
-    });
-    await recordings?.settled(uuid(params.id)); // a recording being written when it was deleted is gone too
+      });
+    } catch (error) { removal?.restore(); throw error; }
+    await removal?.done(); // a recording being written when it was deleted is gone too
     return answer;
   });
 
@@ -683,8 +686,7 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   });
   route('DELETE', '/v1/children/:id/recordings', PARENT, async ({ familyId, params }) => {
     const child = childIn(familyId, params.id);
-    recordings?.remove(child.id);
-    await recordings?.settled(child.id); // answered only once a write that was under way has removed what it staged
+    await recordings?.remove(child.id).done(); // answered only once it is all gone, a write that was under way included
     return recordingState(child.id);
   });
 

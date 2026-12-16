@@ -77,7 +77,9 @@ test('recordings: off without days; kept, counted, cut at the limit, swept by da
   const again = restarted.start(child, { session: 's', n: 5 });
   again.push(new Uint8Array(3200));
   await again.finish({ result: 'heard' });
-  assert.equal(restarted.remove(child), 1);
+  const gone = restarted.remove(child);
+  assert.equal(gone.sentences, 1);
+  await gone.done();
   assert.equal(existsSync(join(dir, child)), false);
   assert.deepEqual(await restarted.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
 });
@@ -143,7 +145,10 @@ async function setup(t, { days = 14 } = {}) {
     return { ws, events, until, send };
   }
   const settle = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
-  const saved = async () => {
+  /** The saved notes, once at least `expected` sentences were finished (each `finish` is counted as it is called). */
+  const saved = async (expected = 0) => {
+    const end = Date.now() + 3000;
+    while (writes.length < expected && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 5));
     await Promise.all(writes);
     return files(join(dataDir, 'recordings', childId)).filter(name => name.endsWith('.json'))
       .map(name => JSON.parse(readFileSync(join(dataDir, 'recordings', childId, name), 'utf8')));
@@ -173,8 +178,7 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   ws.send(voice(4, 0.4)); send({ type: 'input.audio.end', turn: 3 }); // a cough: no words
   await until(e => e.type === 'input.transcript.empty' && e.turn === 3);
   ws.send(voice(2, 0.5)); send({ type: 'input.audio.cancel' }); // dropped by the client
-  await settle();
-  const kept = (await saved()).sort((a, b) => a.n - b.n);
+  const kept = (await saved(3)).sort((a, b) => a.n - b.n); // waits for the cancelled sentence to be finished too
   assert.deepEqual(kept.map(m => [m.result, m.text ?? null, m.turn ?? null]), [['heard', '我会了', 2], ['heard_nothing', null, 3], ['cancelled', null, null]]);
   assert.deepEqual(kept.map(m => m.seconds), [1, 0.4, 0.5]);
   assert.equal(kept[0].endpoint, 'mic');
@@ -253,7 +257,9 @@ test('recordings: a big chunk is cut at the limit, empty chunks are ignored, del
   const pending = recordings.start(child, { session: 's', n: 2 });
   pending.push(new Uint8Array(3200));
   const written = pending.finish({ result: 'heard' });
-  assert.ok(recordings.remove(child) >= 1);
+  const removal = recordings.remove(child);
+  assert.ok(removal.sentences >= 1);
+  await removal.done();
   assert.equal(await written, false);
   assert.deepEqual(files(join(dir, child)), [], 'nothing written after the parent deleted everything');
   assert.deepEqual(await recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
@@ -469,9 +475,27 @@ test('recordings: off records nothing; half-written files go at startup; a swept
   racing.push(new Uint8Array(3200));
   const pending = racing.finish({ result: 'heard' });
   await new Promise(resolve => setImmediate(resolve));
-  recordings.remove(child);
-  await recordings.settled(child);
+  await recordings.remove(child).done();
   assert.equal(await pending, false);
   assert.equal(existsSync(join(dir, child)) ? readdirSync(join(dir, child)).length : 0, 0);
   assert.deepEqual(await recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
+});
+
+test('recordings: a deletion is put back when the child is not deleted after all; a finished child is forgotten', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-restore-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const recordings = createRecordings({ dir, days: 14 });
+  const child = randomUUID();
+  const one = recordings.start(child, { session: 's', n: 1 });
+  one.push(new Uint8Array(3200));
+  assert.equal(await one.finish({ result: 'heard' }), true);
+  const removal = recordings.remove(child);
+  assert.equal(existsSync(join(dir, child)), false, 'moved aside at once');
+  assert.equal((await recordings.stats(child)).sentences, 0);
+  removal.restore();
+  assert.equal((await recordings.stats(child)).sentences, 1, 'back, and counted again');
+  assert.deepEqual(readdirSync(dir).filter(name => name.startsWith('.')), [], 'nothing left aside');
+
+  await recordings.remove(child).done();
+  assert.deepEqual(readdirSync(dir), [], 'gone for good, and the child is forgotten');
 });

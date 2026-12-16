@@ -1237,6 +1237,9 @@ struct RecordingSection: View {
     @State private var request: Task<Void, Never>?
     @State private var confirmingDelete = false
     @State private var confirmingOn = false
+    /// Counts reads and changes: an answer is shown only if nothing newer was started since, so a slow read never
+    /// overwrites what a later change or read says.
+    @State private var generation = 0
 
     var body: some View {
         Group {
@@ -1289,13 +1292,22 @@ struct RecordingSection: View {
     /// A server without this feature answers 404: then there is nothing to show. Any other failure offers a retry.
     private func load() async {
         loadFailed = false
+        guard !busy else { return } // one read or change at a time; the controls are off meanwhile
+        generation += 1
+        let mine = generation
+        busy = true
+        defer { if generation == mine { busy = false } }
         // A change sent from an editor closed meanwhile is still on its way: show what it leaves, not what was before.
-        if store.recordingsChanging(childID) {
-            busy = true
-            await store.recordingsSettled(childID)
-            busy = false
+        await store.recordingsSettled(childID)
+        do {
+            let read = try await store.recordings(childID)
+            guard generation == mine else { return }
+            state = read; unsure = false
+        } catch APIError.notFound {
+            if generation == mine { state = nil }
+        } catch {
+            if generation == mine { loadFailed = state == nil }
         }
-        do { state = try await store.recordings(childID); unsure = false } catch APIError.notFound { state = nil } catch { loadFailed = state == nil }
     }
 
     private func save(_ on: Bool) {
@@ -1309,6 +1321,7 @@ struct RecordingSection: View {
     private func run(_ call: @escaping @MainActor () async throws -> RecordingState) {
         guard !busy else { saving = nil; return }
         busy = true
+        generation += 1 // a read still on its way does not overwrite what this change leaves
         request = Task {
             do {
                 state = try await store.changeRecordings(childID, call)

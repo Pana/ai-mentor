@@ -1,4 +1,4 @@
-import { readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -42,6 +42,8 @@ const CHILD_ID = /^[0-9a-f-]{36}$/;
 const DEFAULT_DAYS = 14;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const KEEP_UNTIL = '.keep-until';
+/** A child's folder being deleted is first renamed to this prefix (hidden, never a child id). */
+const REMOVING = '.removing-';
 const PRIVATE_DIR = 0o700, PRIVATE_FILE = 0o600;
 
 /** A 44-byte WAV header for 16 kHz mono 16-bit PCM of `bytes` bytes. */
@@ -87,14 +89,13 @@ function sizeOfDay(path) {
  *   start: (childId: string, where: {session: string, n: number}) => null | {push: (chunk: Uint8Array) => void,
  *     finish: (outcome: Record<string, unknown>) => Promise<boolean>},
  *   stats: (childId: string) => Promise<{sentences: number, bytes: number, oldestDay: string | null}>,
- *   remove: (childId: string) => number,
+ *   remove: (childId: string) => {sentences: number, restore: () => void, done: () => Promise<void>},
  *   revoke: (childId: string) => void,
  *   settled: (childId: string) => Promise<void>,
  *   sweep: () => Promise<{files: number, bytes: number}>
  * }} `enabled`: the server keeps recordings (days > 0); `days`: for how long. `start` keeps one sentence: `push` its
  *   audio, then `finish` once with what became of it (resolves whether it was saved); it is null when a limit is
- *   reached already, and then nothing is recorded. `stats` is what is kept for a child, `remove` deletes it (returns
- *   how many sentences), `revoke` drops the sentences being heard when the parent turns recording off, `settled`
+ *   reached already, and then nothing is recorded. `stats` is what is kept for a child, `remove` deletes it (see there), `revoke` drops the sentences being heard when the parent turns recording off, `settled`
  *   waits for the writes under way for a child (await it after either), `sweep` removes the days whose deadline has come.
  */
 export function createRecordings({ dir, days, now = Date.now, onError = error => console.error('teacher recording error', error?.message),
@@ -176,6 +177,8 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
   };
   const ready = (async () => {
     await leftovers();
+    // Recordings a stopped server was deleting (moved aside, not yet removed).
+    for (const name of (await readdir(dir).catch(() => [])).filter(name => name.startsWith(REMOVING))) await rm(join(dir, name), { recursive: true, force: true }).catch(onError);
     for (const child of (await readdir(dir).catch(() => [])).filter(name => CHILD_ID.test(name))) await loaded(child);
   })();
   ready.catch(onError);
@@ -323,18 +326,50 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
   }
 
   /**
-   * Synchronous, so a child's deletion can do it inside its database transaction; then await `settled` before
-   * answering: a write that was already under way finishes by removing what it had staged.
+   * Takes a child's recordings away. Synchronous, so a child's deletion can do it inside its database transaction:
+   * the folder is moved aside at once (a rename), so nothing in it is used or counted any more, and deleted later.
+   * Returns how many sentences went, `restore()` to put them back if that transaction rolls back, and `done()` to
+   * delete them for good (after the transaction) and wait for writes that were under way: once it resolves, nothing of
+   * this child's earlier recordings is on disk.
    */
   function remove(childId) {
     childDir(childId);
     withdraw(childId);
     const entry = index.get(childId);
     const sentences = entry ? entry.total.sentences : sizeOfChild(childDir(childId));
-    rmSync(childDir(childId), { recursive: true, force: true });
+    const aside = join(dir, `${REMOVING}${childId}-${randomBytes(4).toString('hex')}`);
+    let moved = false;
+    try { renameSync(childDir(childId), aside); moved = true; } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (entry) add(entry, -entry.total.sentences, -entry.total.bytes);
     index.set(childId, emptyEntry()); // a load under way is ignored
-    return sentences;
+    let settledOnce = null;
+    return {
+      sentences,
+      /** Puts the recordings back (the deletion did not happen); they are read and counted again. */
+      restore() {
+        if (!moved) return;
+        mkdirSync(childDir(childId), { recursive: true, mode: PRIVATE_DIR });
+        for (const day of listDir(aside)) {
+          const target = join(childDir(childId), day);
+          if (!existsSyncQuiet(target)) { renameSync(join(aside, day), target); continue; }
+          // Something was saved for that day since: the earlier files go back beside it.
+          for (const name of listDir(join(aside, day))) if (!existsSyncQuiet(join(target, name))) renameSync(join(aside, day, name), join(target, name));
+        }
+        rmSync(aside, { recursive: true, force: true });
+        moved = false;
+        const current = index.get(childId);
+        if (current) add(current, -current.total.sentences, -current.total.bytes);
+        index.delete(childId); // read from disk again
+        loaded(childId).catch(onError);
+      },
+      done() {
+        settledOnce ??= (async () => {
+          if (moved) await rm(aside, { recursive: true, force: true });
+          await settled(childId);
+        })();
+        return settledOnce;
+      },
+    };
   }
 
   function revoke(childId) {
@@ -344,22 +379,36 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
 
   /**
    * Resolves once the writes that were under way for a child are over. After `remove` or `revoke` none of them
-   * publishes anything, and what they staged is gone; a folder one of them made again holds no recording.
+   * publishes anything, and what they staged is gone. A day folder one of them made again after a deletion holds no
+   * recording: it is removed in one synchronous step, at a moment no write of this child is under way, so a new
+   * sentence is never taken with it. A child with nothing kept and nothing under way is then forgotten.
    */
   async function settled(childId) {
-    await Promise.allSettled([...(writing.get(childId) ?? [])]);
-    // A write that made the day's folder again after the deletion leaves at most an empty folder with its deadline.
-    if (!index.get(childId)?.total.sentences) {
-      for (const day of (await readdir(childDir(childId)).catch(() => [])).filter(name => DAY.test(name))) {
-        const names = await readdir(join(childDir(childId), day)).catch(() => []);
-        if (names.every(name => name.startsWith('.'))) await rm(join(childDir(childId), day), { recursive: true, force: true }).catch(() => {});
+    for (;;) {
+      const under = [...(writing.get(childId) ?? [])];
+      if (!under.length) break;
+      await Promise.allSettled(under);
+    }
+    for (const day of listDir(childDir(childId)).filter(name => DAY.test(name))) {
+      const folder = join(childDir(childId), day);
+      if (listDir(folder).every(name => name.startsWith('.')) && !index.get(childId)?.days.get(day)?.sentences) {
+        rmSync(folder, { recursive: true, force: true });
+        index.get(childId)?.days.delete(day);
       }
+    }
+    // Nothing left to tell apart: no sentence being heard or written, nothing kept, no read under way.
+    const entry = index.get(childId);
+    if (!active.get(childId)?.size && !writing.get(childId)?.size && !loading.has(childId) && entry && !entry.total.sentences && !entry.total.bytes
+      && !listDir(childDir(childId)).length) {
+      index.delete(childId); epochs.delete(childId); active.delete(childId); writing.delete(childId);
+      rmSync(childDir(childId), { recursive: true, force: true });
     }
   }
 
   /**
    * Runs with the feature off too, so recordings kept before it was turned off still go on their day. Asynchronous and
-   * one folder at a time, so a large sweep does not hold up conversations; a sweep already running is shared.
+   * one folder at a time, so a large sweep does not hold up conversations; a sweep already running is shared. A folder
+   * that cannot be removed is reported and left for the next sweep; the others still go.
    */
   let sweeping = null;
   function sweep() {
@@ -379,14 +428,15 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
               bytes += await stat(join(folder, name)).then(info => info.size, () => 0);
               if (name.endsWith('.wav')) sentences += 1;
             }
-            await rm(folder, { recursive: true, force: true });
+            try { await rm(folder, { recursive: true, force: true }); } catch (error) { onError(error); continue; }
+            sweeps += 1; // a count of this child being read now is read again
             removed.files += sentences * 2;
             removed.bytes += bytes;
             const entry = index.get(child), slot = entry?.days.get(day);
             if (slot) { entry.days.delete(day); add(entry, -slot.sentences, -slot.bytes); }
           }
         }
-      } finally { sweeps += 1; sweeping = null; } // a count read while this ran is read again
+      } finally { sweeps += 1; sweeping = null; }
       return removed;
     })();
     return sweeping;

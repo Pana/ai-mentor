@@ -578,8 +578,6 @@ private struct Cache: Codable {
         defer { if recordingWrites[child] == marker { recordingWrites[child] = nil } }
         return try await work.value
     }
-    /// Whether a recording change for the child is still on its way.
-    func recordingsChanging(_ child: UUID) -> Bool { recordingWrites[child] != nil }
     /// Waits for the recording changes on their way for the child, if any.
     func recordingsSettled(_ child: UUID) async { await recordingWrites[child]?.value }
     func pairingCode() async throws -> PairingCode { try await call("POST", "v1/devices/pairing-codes") }
