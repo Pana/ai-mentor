@@ -28,40 +28,55 @@ for (const [tab, section] of [['tab-record', 'record'], ['tab-label', 'label']])
       $(other).setAttribute('aria-pressed', String(other === tab));
       $(otherSection).hidden = otherSection !== section;
     }
-    if (section === 'label') { cancelTake(); closeMic(); loadCaptured(); } // the mic is off while labelling
+    if (section === 'label') { cancelTake(); if (!finishing) closeMic(); loadCaptured(); } // the mic is off while labelling
   };
 }
 
 // ---- Mic: 16 kHz PCM16 through the web teacher's worklet, with the same processing the teacher's mic uses.
-let ctx = null, stream = null, node = null, chunks = null, finishing = false;
-async function openMic() {
-  if (node) return;
-  try {
-    ctx = new AudioContext({ latencyHint: 'interactive' });
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-    await ctx.audioWorklet.addModule('/capture-worklet.mjs');
-    const source = ctx.createMediaStreamSource(stream);
-    node = new AudioWorkletNode(ctx, 'capture');
-    const sink = ctx.createGain(); sink.gain.value = 0;
-    source.connect(node).connect(sink).connect(ctx.destination);
-    node.port.onmessage = ({ data }) => {
-      const samples = new Int16Array(data);
-      let sum = 0; for (const v of samples) sum += v * v;
-      const db = 10 * Math.log10(sum / samples.length / 32768 ** 2 + 1e-12);
-      $('level').style.width = `${Math.max(0, Math.min(100, (db + 60) / 45 * 100))}%`;
-      chunks?.push(samples);
-    };
-  } catch (error) {
-    closeMic(); // a half-open mic would keep the recording light on
-    throw error;
-  }
+// One mic at a time: an open still under way is shared, and one that finishes after the mic was closed (leaving the
+// tab) stops what it opened instead of keeping it.
+let mic = null, opening = null, micGeneration = 0, chunks = null, finishing = false;
+function openMic() {
+  if (mic) return Promise.resolve(mic);
+  if (opening) return opening;
+  const generation = micGeneration;
+  let ctx = null, stream = null;
+  const release = () => { for (const track of stream?.getTracks() ?? []) track.stop(); ctx?.close().catch(() => {}); };
+  opening = (async () => {
+    try {
+      ctx = new AudioContext({ latencyHint: 'interactive' });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      await ctx.audioWorklet.addModule('/capture-worklet.mjs');
+      if (generation !== micGeneration) throw new Error('麦克风已经关了');
+      const source = ctx.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(ctx, 'capture');
+      const sink = ctx.createGain(); sink.gain.value = 0;
+      source.connect(node).connect(sink).connect(ctx.destination);
+      node.port.onmessage = ({ data }) => {
+        const samples = new Int16Array(data);
+        let sum = 0; for (const v of samples) sum += v * v;
+        const db = 10 * Math.log10(sum / samples.length / 32768 ** 2 + 1e-12);
+        $('level').style.width = `${Math.max(0, Math.min(100, (db + 60) / 45 * 100))}%`;
+        chunks?.push(samples);
+      };
+      mic = { ctx, stream, node };
+      return mic;
+    } catch (error) {
+      release(); // a half-open mic would keep the recording light on
+      throw error;
+    } finally { opening = null; }
+  })();
+  return opening;
 }
 
 function closeMic() {
-  node?.port.close(); node?.disconnect(); node = null;
-  for (const track of stream?.getTracks() ?? []) track.stop();
-  stream = null;
-  ctx?.close().catch(() => {}); ctx = null;
+  micGeneration += 1; // an open under way gives up when it finishes
+  if (mic) {
+    mic.node.port.close(); mic.node.disconnect();
+    for (const track of mic.stream.getTracks()) track.stop();
+    mic.ctx.close().catch(() => {});
+    mic = null;
+  }
   $('level').style.width = '0';
 }
 
@@ -80,21 +95,30 @@ let prompts = [], index = 0, speaker = '', role = 'child';
 /** The take just saved, to listen back to: only for the same reader and prompt. */
 let lastTake = null;
 const forgetTake = () => { if (lastTake) URL.revokeObjectURL(lastTake.url); lastTake = null; };
+/** Who is reading what, fixed when the button goes down: switching reader meanwhile cannot relabel the take. */
+let take = null;
+/** The button or Space is down; cleared on release, so a release while the mic is still opening is not lost. */
+let pressed = false;
+const busy = () => Boolean(chunks || finishing || pressed);
 
 $('load').onclick = async () => {
   $('record-error').textContent = '';
+  if (busy()) return;
   const name = $('speaker').value.trim().toLowerCase(); // the server files Kid1 and kid1 together
+  const asRole = $('role').value; // read once: the prompts asked for are the ones recorded under this role
   if (!/^[\p{Letter}\p{Number}_-]{1,24}$/u.test(name)) { $('record-error').textContent = '先写一个名字（字母、数字或中文，不要空格）。'; return; }
   try { await openMic(); } catch (error) { $('record-error').textContent = `打不开麦克风：${error.message}`; return; }
-  try {
-    const answer = await api(`/api/prompts?speaker=${encodeURIComponent(name)}&role=${$('role').value}`);
-    if (name !== speaker) forgetTake();
-    speaker = name; role = $('role').value; $('speaker').value = name;
-    prompts = answer.prompts;
-  } catch (error) { $('record-error').textContent = `${error.message} 再点一次“开始”。`; return; }
+  let answer;
+  try { answer = await api(`/api/prompts?speaker=${encodeURIComponent(name)}&role=${asRole}`); }
+  catch (error) { $('record-error').textContent = `${error.message} 再点一次“开始”。`; return; }
+  if (busy()) { $('record-error').textContent = '正在录音，录完再点“开始”换人。'; return; }
+  if (name !== speaker) forgetTake();
+  speaker = name; role = asRole; $('speaker').value = name; $('role').value = asRole;
+  prompts = answer.prompts;
   index = Math.max(0, prompts.findIndex(p => !p.done));
   $('prompt-card').hidden = false;
   show();
+  $('rec').focus(); // so Space records straight away
 };
 
 function show() {
@@ -109,7 +133,7 @@ function show() {
     const button = document.createElement('button');
     button.textContent = `${p.done ? '✓ ' : ''}${p.show ?? p.said}`;
     button.className = `${p.done ? 'done' : ''} ${i === index ? 'current' : ''}`;
-    button.onclick = () => { if (!chunks) { index = i; show(); } };
+    button.onclick = () => { if (!busy()) { index = i; show(); $('rec').focus(); } };
     return button;
   }));
 }
@@ -117,8 +141,11 @@ function show() {
 function resetButton() { $('rec').classList.remove('on'); $('rec').textContent = '按住说'; }
 
 async function startTake() {
-  if (chunks || finishing || !prompts[index]) return;
-  try { await openMic(); await ctx.resume(); } catch (error) { $('rec-state').textContent = `打不开麦克风：${error.message}`; return; }
+  if (busy() || !prompts[index]) return;
+  pressed = true;
+  take = { speaker, role, prompt: prompts[index] };
+  try { await openMic(); await mic.ctx.resume(); } catch (error) { pressed = false; take = null; $('rec-state').textContent = `打不开麦克风：${error.message}`; return; }
+  if (!pressed) { take = null; return; } // let go (or the window lost focus) while the mic was opening
   chunks = [];
   $('rec').classList.add('on'); $('rec').textContent = '在录…';
   $('rec-state').textContent = '说完松开。';
@@ -126,30 +153,33 @@ async function startTake() {
 
 /** Drops the take in progress: the window lost focus, the pointer was taken away, or the page was hidden. */
 function cancelTake() {
-  if (!chunks || finishing) return;
-  chunks = null; resetButton();
+  if (finishing) return;
+  const wasRecording = Boolean(chunks);
+  pressed = false;
+  if (!wasRecording) return;
+  chunks = null; take = null; resetButton();
   $('rec-state').textContent = '没录完（窗口切走了），这句没保存，再按住说一次。';
 }
 
 async function endTake() {
+  pressed = false;
   if (!chunks || finishing) return;
   finishing = true;
   $('rec').textContent = '收尾…';
   await new Promise(resolve => setTimeout(resolve, POST_ROLL_MS));
-  const taken = chunks; chunks = null; finishing = false;
+  const taken = chunks, which = take; chunks = null; take = null; finishing = false;
   resetButton();
-  if (!taken) return;
+  if (!taken || !which) return;
   const bytes = taken.reduce((n, c) => n + c.byteLength, 0);
   const pcm = new Uint8Array(bytes); let at = 0;
   for (const c of taken) { pcm.set(new Uint8Array(c.buffer), at); at += c.byteLength; }
   if (bytes < 32000 * 0.3) { $('rec-state').textContent = '太短了，再按住说一次。'; return; }
-  const prompt = prompts[index], who = speaker;
   try {
-    await api(`/api/prompted?speaker=${encodeURIComponent(who)}&role=${role}&prompt=${prompt.id}`, { method: 'POST', body: pcm });
+    await api(`/api/prompted?speaker=${encodeURIComponent(which.speaker)}&role=${which.role}&prompt=${which.prompt.id}`, { method: 'POST', body: pcm });
   } catch (error) { $('rec-state').textContent = `没保存上：${error.message} 再录一次。`; return; }
-  prompt.done = true;
+  which.prompt.done = true;
   forgetTake();
-  lastTake = { speaker: who, id: prompt.id, url: wavUrl(pcm) };
+  lastTake = { speaker: which.speaker, id: which.prompt.id, url: wavUrl(pcm) };
   $('rec-state').textContent = `保存了（${(bytes / 32000).toFixed(1)} 秒）。不满意就再录一次，会覆盖。`;
   show();
 }
@@ -169,12 +199,12 @@ function spaceRecords(event) {
 document.addEventListener('keydown', event => { if (spaceRecords(event)) { event.preventDefault(); if (!event.repeat) startTake(); } });
 document.addEventListener('keyup', event => { if (spaceRecords(event)) { event.preventDefault(); endTake(); } });
 $('play').onclick = () => { if (lastTake) new Audio(lastTake.url).play(); };
-$('next').onclick = () => { if (!chunks) { index = Math.min(prompts.length - 1, index + 1); show(); } };
+$('next').onclick = () => { if (!busy()) { index = Math.min(prompts.length - 1, index + 1); show(); $('rec').focus(); } };
 
 // ---- Labelling captured conversation audio
 const RESULT = { heard: '识别了', heard_nothing: '没听到字', cancelled: '客户端丢掉', other_voice: '不是孩子的声音', asr_error: '识别出错', dropped: '被打断' };
 let captured = [], shown = PAGE;
-/** What was typed but not saved yet, by file: kept when the list is reloaded or paged. */
+/** What was typed but not saved yet, by file, with a revision number: kept when the list is reloaded or paged. */
 const drafts = new Map();
 
 async function loadCaptured() {
@@ -222,15 +252,22 @@ function row(sentence) {
   select.innerHTML = '<option value="child">孩子本人</option><option value="other">别人 / 电视</option>';
   select.value = draft?.speaker ?? sentence.label?.speaker ?? (meta.result === 'other_voice' ? 'other' : 'child');
   const save = Object.assign(document.createElement('button'), { textContent: sentence.label ? '已保存' : '保存' });
-  const edited = () => { drafts.set(sentence.file, { said: input.value, speaker: select.value }); save.textContent = '保存'; };
+  const edited = () => {
+    drafts.set(sentence.file, { said: input.value, speaker: select.value, revision: (drafts.get(sentence.file)?.revision ?? 0) + 1 });
+    save.textContent = '保存';
+  };
   input.oninput = edited; select.onchange = edited;
   save.onclick = async () => {
     save.disabled = true;
+    const revision = drafts.get(sentence.file)?.revision; // what is being saved; an edit meanwhile stays unsaved
     try {
       sentence.label = await api('/api/label', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ file: sentence.file, said: input.value.trim(), speaker: select.value }) });
-      drafts.delete(sentence.file);
-      save.textContent = '已保存'; tr.className = 'labelled'; save.title = '';
+      if (drafts.get(sentence.file)?.revision === revision) {
+        drafts.delete(sentence.file);
+        save.textContent = '已保存'; tr.className = 'labelled';
+      } else save.textContent = '保存'; // changed while saving: the newer words still need saving
+      save.title = '';
       renderCount();
       // The row stays where it is (the list does not jump while labelling); 刷新 or 只看没标的 takes it away.
     } catch (error) {
@@ -238,7 +275,8 @@ function row(sentence) {
       $('label-error').textContent = `没保存上：${error.message}`;
     } finally { save.disabled = false; }
   };
-  input.onkeydown = event => { if (event.key === 'Enter') save.click(); };
+  // Enter also picks a candidate in a Chinese input method: that one is not a save (Safari reports it as keyCode 229).
+  input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) save.click(); };
   who.append(select, document.createElement('br'), save);
   tr.append(when, heard, said, who);
   return tr;
