@@ -51,7 +51,7 @@ export const PROMPTS = [
   { id: 'pause-01', kind: 'pause', said: '三十八加二十七等于六十五', show: '三十八加二十七等于……（停两秒）……六十五', keywords: ['65'], before: ['38', '27'], after: ['65'] },
   { id: 'pause-02', kind: 'pause', said: '这个字是燕子的燕', show: '这个字是……（停两秒）……燕子的燕', keywords: ['燕'], before: ['这个字'], after: ['燕子的燕'] },
   { id: 'pause-03', kind: 'pause', said: '我觉得应该是先算个位再算十位', show: '我觉得应该是……（停两秒）……先算个位再算十位', before: ['我觉得'], after: ['十位'] },
-  { id: 'pause-04', kind: 'pause', said: '七八五十六', show: '七八……（停一秒）……五十六', keywords: ['56'], before: ['7', '8'], after: ['56'] },
+  { id: 'pause-04', kind: 'pause', said: '七八五十六', show: '七八……（停一秒）……五十六', keywords: ['56'], before: ['7·8|78'], after: ['56'] },
   { id: 'pause-05', kind: 'pause', said: '床前明月光疑是地上霜', show: '床前明月光……（停一秒半）……疑是地上霜', before: ['明月光'], after: ['地上霜'] },
   { id: 'pause-06', kind: 'pause', said: '嗯我想想是四十二', show: '嗯……我想想……（停两秒）……是四十二', keywords: ['42'], before: ['想想'], after: ['42'] },
   { id: 'pause-07', kind: 'pause', said: '一、二、三、四、五、六、七、八、九、十', show: '一、二、三……（慢慢数，每个数停半秒）……十', before: ['1', '2', '3'], after: ['9', '10'] },

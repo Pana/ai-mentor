@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -9,7 +10,7 @@ import { createApi } from '../src/api.mjs';
 import { createGateway } from '../src/gateway.mjs';
 import { wavHeader } from '../src/recordings.mjs';
 import { labSamples, readWav, speechBounds, vadSegments, writePrivateReport } from '../eval/audio-tools.mjs';
-import { cell, failedRow, passes, replayOne, safeTarget, summarize } from '../eval/replay.mjs';
+import { REPLAY_CHILD, cell, failedRow, passes, replayOne, safeTarget, summarize } from '../eval/replay.mjs';
 import { checkedPart, curve, curveReport, scoreTrials, sentencesOf } from '../eval/voiceprint-curve.mjs';
 
 const bootstrapToken = 'bootstrap-token-for-tests-0123456789';
@@ -69,6 +70,20 @@ test('audio tools: speech bounds and the sentences the client detector would sen
     'checked once 1.5 s has arrived, in whole 40 ms messages');
   assert.equal(checkedPart(Buffer.alloc(0.7 * 32_000)), null, 'under 0.8 s the server lets it through');
   assert.deepEqual(sentencesOf(audio([[1000, false]])), [], 'nothing for the detector: nothing sent');
+
+  // Metadata is read only from regular files in the lab: a link or a pipe stops it instead of reading elsewhere or hanging.
+  const outside = mkdtempSync(join(tmpdir(), 'littlebear-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  writeFileSync(join(outside, 'labels.json'), '{}');
+  symlinkSync(join(outside, 'labels.json'), join(root, 'labels.json'));
+  assert.throws(() => labSamples(root), /a link/);
+  rmSync(join(root, 'labels.json'));
+  execFileSync('mkfifo', [join(root, 'labels.json')]);
+  assert.throws(() => labSamples(root), /not a regular file/);
+  rmSync(join(root, 'labels.json'));
+  renameSync(join(root, 'prompted', 'index.jsonl'), join(outside, 'index.jsonl'));
+  symlinkSync(join(outside, 'index.jsonl'), join(root, 'prompted', 'index.jsonl'));
+  assert.throws(() => labSamples(root), /a link/);
 });
 
 test('replay: a sentence is sent as a tablet would, scored, and timed from the real end of speech', async t => {
@@ -280,7 +295,7 @@ test('voiceprint curve: enroll each child from three sentences, score everyone e
   assert.deepEqual(result.undetected.map(file => file.split(/[\\/]/).at(-1)), ['noise-01.wav']);
   assert.deepEqual(result.silent, [labelOf('c')]);
   const unchecked = impostor.find(t => t.file === labelOf('a'));
-  assert.deepEqual([unchecked.checked, unchecked.score, unchecked.approximate], [false, null, true], 'the server let it through unchecked');
+  assert.deepEqual([unchecked.checked, unchecked.score, unchecked.approximate], [false, null, 'legacy'], 'the server let it through unchecked');
   const saved = genuine.find(t => t.file === labelOf('b'));
   assert.ok(saved.score > 0.99 && !saved.approximate, "exactly the second the server checked: the child's, not mom's after it");
   const points = curve(result.trials);
@@ -371,8 +386,27 @@ test('replay: a server without a speech recognizer fails the recording, even a n
   assert.equal(result.pass, false);
 });
 
+test('replay: talks only to the test child; a session for anyone else stops before any audio is sent', async t => {
+  const { WebSocketServer } = await import('ws');
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  t.after(() => wss.close());
+  await once(wss, 'listening');
+  let audioSent = 0;
+  wss.on('connection', socket => socket.on('message', (data, binary) => {
+    if (binary) audioSent += 1;
+    else if (String(data).includes('session.start')) socket.send(JSON.stringify({ type: 'session.ready', child: { name: '林林', grade: 2 }, audio: { input: { format: 'pcm_s16le' } } }));
+  }));
+  const root = lab(t, [{ speaker: 'kid1', prompt: 'noise-01', kind: 'noise', pcm: audio([[600, false]]) }]);
+  const result = await replayOne(labSamples(root)[0], { url: `ws://127.0.0.1:${wss.address().port}`, token: 't', childId: 'c', childName: REPLAY_CHILD, speed: 8 });
+  assert.match(result.error ?? '', /not for the test child/);
+  assert.equal(audioSent, 0);
+});
+
 test('voiceprint curve: the advice can pick a threshold between the table steps', () => {
   const trial = (genuine, score, file) => ({ child: 'k', file, piece: 1, pieces: 1, genuine, checked: true, approximate: false, score });
   const report = curveReport({ children: ['k'], enrolled: { k: { files: [], consistency: 0.9 } }, trials: [trial(true, 0.54, 'a'), trial(false, 0.51, 'b')] }, 0.5);
   assert.match(report, /SPEAKER_THRESHOLD=0\.525/);
+  const advice = (consistency, ...trials) => curveReport({ children: ['k'], enrolled: { k: { files: [], consistency } }, trials }, 0.5).match(/SPEAKER_THRESHOLD=([-\d.]+)/)?.[1];
+  assert.equal(advice(0.9, trial(true, 0.10, 'a'), trial(false, -0.60, 'b')), '0.05', 'only thresholds the server accepts (0 < t < 1)');
+  assert.equal(advice(0.32, trial(true, 0.40, 'a'), trial(false, 0.30, 'b')), '0.32', 'the enrollment limit itself is a candidate');
 });

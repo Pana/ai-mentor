@@ -147,6 +147,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     const keep = (current, result, extra = {}) => {
       if (!current?.capture) return;
       const { capture } = current; current.capture = null;
+      // A parent disconnected this device while the child was talking: what it sent is not kept.
+      if (api?.deviceActive && !api.deviceActive(ctx.device.id)) { capture.cancel(); return; }
       // Whether the voiceprint looked at it: it did (`checkedBytes` says on how much), it was on but the sentence
       // ended first (too short: it goes through unchecked), or it was off for this conversation.
       let speakerCheck = 'off';
@@ -455,7 +457,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           // A reply was being made or sent when the sentence began: from its model call to its last audio sent. The
           // tablet may still be playing it after that, and has not started to before; the server cannot tell.
           utterance = { stream, started: Date.now(), bytes: 0, waiting: speaker ? [] : null, speakerOn: Boolean(speaker), replyInProgress: controller !== null,
-            capture: api?.recordingFor?.(ctx.familyId, learner.child.id) ? api.recordings.start(learner.child.id, { session: sessionID, n: ++recorded }) : null };
+            capture: api?.recordingFor?.(ctx.familyId, learner.child, ctx.device.id) ? api.recordings.start(learner.child.id, { session: sessionID, n: ++recorded }) : null };
         }
         utterance.bytes += message.length;
         utterance.capture?.push(message);

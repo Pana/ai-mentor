@@ -24,6 +24,8 @@ const recordings = createRecordings({ dir: process.env.TEACHER_RECORDINGS_DIR ||
   ...(Number(process.env.TEACHER_RECORDINGS_MAX_GB) > 0 ? { maxTotalBytes: Number(process.env.TEACHER_RECORDINGS_MAX_GB) * 1024 ** 3 } : {}) });
 if (recordings.enabled) console.log(`Teacher recordings: allowed per child, kept ${recordings.days} days`);
 const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model, voiceprint, recordings });
+// Child deletions a stopped server left half done: finished, or undone if the database says the child is still there.
+recordings.recover(api.childExists).catch(error => console.error('Teacher recording recovery failed:', error.message));
 const asr = createVolcAsr({ apiKey: process.env.VOLC_ASR_API_KEY, resourceId: process.env.VOLC_ASR_RESOURCE_ID,
   url: process.env.VOLC_ASR_URL, streamUrl: process.env.VOLC_ASR_STREAM_URL });
 const tts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process.env.VOLC_ASR_API_KEY,

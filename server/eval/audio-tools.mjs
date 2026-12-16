@@ -1,6 +1,6 @@
 // Shared by the replay and voiceprint evaluations: reading the voice lab's WAVs, and cutting them the way the
 // client's mic would (web/teacher/vad.mjs and audio.mjs), so the server is sent what a tablet would send.
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -93,7 +93,29 @@ export function vadSegments(pcm, detector = new VoiceActivityDetector()) {
   return out;
 }
 
-const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
+/**
+ * A lab metadata file's text: null when it is missing; an error when it is a link, a pipe or anything else that is not
+ * a regular file (opened without following links and without waiting, then checked), so nothing outside the lab is read
+ * and a pipe cannot hang the evaluation.
+ */
+function readRegular(path) {
+  let fd;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error(`${path}: cannot read (${error.code === 'ELOOP' ? 'a link' : error.code})`);
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${path}: not a regular file`);
+    return readFileSync(fd, 'utf8');
+  } finally { closeSync(fd); }
+}
+const readJson = (path, fallback) => {
+  const text = readRegular(path);
+  if (text === null) return fallback;
+  try { return JSON.parse(text); } catch { return fallback; }
+};
+/** A lab folder (`prompted`, `captured`) must be a real folder inside the lab, not a link to elsewhere. */
+const realFolder = (root, folder) => { try { return lstatSync(join(root, folder)).isDirectory(); } catch { return false; } };
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const strings = value => (Array.isArray(value) ? value.filter(item => typeof item === 'string') : null);
 
@@ -120,10 +142,10 @@ function labFile(root, file, folder, extension) {
  */
 export function labSamples(root) {
   const out = [];
-  const index = join(root, 'prompted', 'index.jsonl');
-  if (existsSync(index)) {
+  const indexText = realFolder(root, 'prompted') ? readRegular(join(root, 'prompted', 'index.jsonl')) : null;
+  if (indexText !== null) {
     const byFile = new Map();
-    for (const line of readFileSync(index, 'utf8').split('\n')) {
+    for (const line of indexText.split('\n')) {
       if (!line.trim()) continue;
       try { const row = JSON.parse(line); if (isObject(row) && typeof row.file === 'string') byFile.set(row.file, row); } catch { /* torn */ }
     }
@@ -138,7 +160,7 @@ export function labSamples(root) {
         before: strings(row.before) ?? prompt?.before ?? [], after: strings(row.after) ?? prompt?.after ?? [] });
     }
   }
-  const labels = readJson(join(root, 'labels.json'), {});
+  const labels = readJson(join(root, 'labels.json'), {}); // the lab root itself is what the person named
   for (const [file, label] of Object.entries(isObject(labels) ? labels : {})) {
     if (!isObject(label) || label.skip) continue;
     const path = labFile(root, file, 'captured', '.wav');

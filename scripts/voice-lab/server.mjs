@@ -13,7 +13,7 @@
 //   labels.json                               what was really said in each captured sentence, and who said it
 //   reports/                                  replay and voiceprint reports (they quote the children: keep them here)
 import { createServer } from 'node:http';
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -170,7 +170,10 @@ export async function capturedList(base = root) {
         const wav = await lstat(full.replace(/\.json$/, '.wav')).catch(() => null);
         if (!wav?.isFile()) continue; // no audio, or a link
         const file = relative(base, full.replace(/\.json$/, '.wav'));
-        const { mtimeMs } = await lstat(full);
+        // Removed since it was listed (a child's recordings deleted meanwhile): left out like a missing WAV.
+        const notes = await lstat(full).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+        if (!notes) continue;
+        const { mtimeMs } = notes;
         let cached = sidecars.get(file);
         if (!cached || cached.mtime !== mtimeMs) {
           const meta = await readFile(full, 'utf8').then(JSON.parse).catch(() => ({}));
@@ -184,18 +187,24 @@ export async function capturedList(base = root) {
   };
   await walk(join(base, 'captured'));
   for (const file of sidecars.keys()) if (!seen.has(file)) sidecars.delete(file);
-  return out.sort((a, b) => a.file.localeCompare(b.file));
+  return out.sort(byName);
 }
-/** The captured list, sorted, kept between pages: read again from disk only when the page asks (its first page, 刷新). */
+/**
+ * By name, in code-unit order: the same order as the paging cursor's `s.file > after` (localeCompare is not).
+ */
+function byName(a, b) {
+  if (a.file === b.file) return 0;
+  return a.file < b.file ? -1 : 1;
+}
+/** The captured list, sorted, kept between pages: read again from disk only when the page asks (entering the tab, 刷新). */
 let listed = null;
-const byName = (a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
 /**
  * One page of the captured list, with labels, after the cursor `after` (the last file the page has; empty for the
  * first page): labelling rows meanwhile never shifts it. `todo` leaves out labelled ones, except files in `keep`
  * (unsaved edits). `remaining` counts what the queue still holds after this page.
  */
 async function capturedPage({ after, limit, todo, keep, refresh }) {
-  if (refresh || !listed) listed = (await capturedList()).sort(byName);
+  if (refresh || !listed) listed = await capturedList();
   const labels = readLabels();
   const all = listed.map(s => ({ ...s, label: labels[s.file] ?? null }));
   const queue = todo ? all.filter(s => !s.label || keep.has(s.file)) : all;
@@ -210,21 +219,38 @@ function send(res, status, body, type = 'application/json; charset=utf-8') {
   res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
 }
 
-/** A WAV, whole or the byte range asked for: Safari's player asks for ranges and gives up on a plain 200. */
+/**
+ * A WAV, whole or the byte range asked for: Safari's player asks for ranges and gives up on a plain 200. Only the bytes
+ * asked for are read, streamed from the file opened once (without following links), so a probe of a few bytes never
+ * reads a whole recording and other requests are not held up.
+ */
 function sendAudio(req, res, path) {
-  const file = readFileSync(path), size = file.length;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let size;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('not a regular file');
+    size = stat.size;
+  } catch (error) { closeSync(fd); throw error; }
+  const stream = (start, end) => {
+    const reader = createReadStream(null, { fd, start, end, autoClose: true });
+    reader.on('error', () => res.destroy());
+    res.on('close', () => reader.destroy());
+    reader.pipe(res);
+  };
   const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '');
   if (!range || (!range[1] && !range[2])) {
     res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': size, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' });
-    return res.end(file);
+    if (!size) { closeSync(fd); return res.end(); }
+    return stream(0, size - 1);
   }
   let start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
   let end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
-  if (start >= size || start > end) { res.writeHead(416, { 'Content-Range': `bytes */${size}` }); return res.end(); }
+  if (start >= size || start > end) { closeSync(fd); res.writeHead(416, { 'Content-Range': `bytes */${size}` }); return res.end(); }
   start = Math.max(0, start); end = Math.max(start, end);
   res.writeHead(206, { 'Content-Type': 'audio/wav', 'Content-Length': end - start + 1, 'Content-Range': `bytes ${start}-${end}/${size}`,
     'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' });
-  res.end(file.subarray(start, end + 1));
+  stream(start, end);
 }
 
 /**
@@ -298,8 +324,13 @@ export const server = createServer(async (req, res) => {
       if (!found || !labFile(found.file.replace(/\.wav$/, '.json'), 'captured', '.json')) return send(res, 400, { error: 'bad file' });
       const { file } = found;
       const labels = readLabels();
-      labels[file] = { said: String(said ?? ''), speaker: ['child', 'other'].includes(speaker) ? speaker : 'child',
-        tags: Array.isArray(tags) ? tags.filter(t => typeof t === 'string').slice(0, 10) : [], skip: Boolean(skip), labelledAt: new Date().toISOString() };
+      // What the request leaves out stays as it was: correcting a transcript keeps its tags and its skip.
+      const before = labels[file] && typeof labels[file] === 'object' ? labels[file] : {};
+      let kept = Array.isArray(before.tags) ? before.tags : [];
+      if (Array.isArray(tags)) kept = tags;
+      labels[file] = { said: String(said ?? before.said ?? ''), speaker: ['child', 'other'].includes(speaker) ? speaker : (before.speaker ?? 'child'),
+        tags: kept.filter(t => typeof t === 'string').slice(0, 10), skip: skip === undefined ? Boolean(before.skip) : Boolean(skip),
+        labelledAt: new Date().toISOString() };
       writeJson(labelsPath, labels);
       return send(res, 200, labels[file]);
     }

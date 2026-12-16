@@ -1226,6 +1226,7 @@ struct RecordingState: Decodable, Sendable {
 /// it to test recognition and voiceprint. Once the server stops allowing it, what was kept can still be deleted here.
 struct RecordingSection: View {
     @EnvironmentObject private var store: HomeworkStore
+    @Environment(\.scenePhase) private var scenePhase
     let childID: UUID
     let name: String
     @State private var state: RecordingState?
@@ -1240,6 +1241,9 @@ struct RecordingSection: View {
     /// Counts reads and changes: an answer is shown only if nothing newer was started since, so a slow read never
     /// overwrites what a later change or read says.
     @State private var generation = 0
+    /// A deletion that failed or got no answer: shown until a deletion is confirmed. Reading the count does not clear
+    /// it, since the server takes recordings out of that count before it has finished deleting them.
+    @State private var deleteUnconfirmed = false
 
     var body: some View {
         Group {
@@ -1262,11 +1266,14 @@ struct RecordingSection: View {
                         Text("服务器已经关掉了录音功能，现在不会保存新的录音。").foregroundStyle(Color.ink2)
                     }
                     LabeledContent("已保存", value: state.sentences > 0 ? "\(state.sentences) 句，\(megabytes(state.bytes))" : "没有")
+                    if deleteUnconfirmed {
+                        Text("上次删除没有确认完成，服务器上可能还留着录音。请再点一次“删除全部录音”。").foregroundStyle(.red)
+                    }
                     // Not gated on the count: a sentence may have been saved since it was read, and deleting nothing is harmless.
                     Button("删除全部录音", role: .destructive) { confirmingDelete = true }
                         .disabled(busy)
                         .confirmationDialog("删除服务器上保存的\(name)的全部录音？删除后不能恢复。", isPresented: $confirmingDelete, titleVisibility: .visible) {
-                            Button("删除", role: .destructive) { run { try await store.clearRecordings(childID) } }
+                            Button("删除", role: .destructive) { run(deleting: true) { try await store.clearRecordings(childID) } }
                             Button("取消", role: .cancel) {}
                         }
                 } header: { Text("对话录音（测试用）") } footer: {
@@ -1278,13 +1285,21 @@ struct RecordingSection: View {
                         Text("之前存的录音到期那天自动删除，也可以现在就删掉。")
                     }
                 }
-            } else if loadFailed {
+            } else if loadFailed || deleteUnconfirmed {
                 Section {
-                    Button(unsure ? "不确定刚才的修改有没有生效，点这里重新读取" : "没有读到录音设置，点这里再试一次") { Task { await load() } }
+                    if deleteUnconfirmed {
+                        Text("上次删除没有确认完成，服务器上可能还留着\(name)的录音。").foregroundStyle(.red)
+                        Button("再删一次", role: .destructive) { run(deleting: true) { try await store.clearRecordings(childID) } }.disabled(busy)
+                    }
+                    if loadFailed {
+                        Button(unsure ? "不确定刚才的修改有没有生效，点这里重新读取" : "没有读到录音设置，点这里再试一次") { Task { await load() } }
+                    }
                 } header: { Text("对话录音（测试用）") }
             }
         }
         .task { await load() }
+        // Another parent may have changed it while this phone was in the background: read it again on return.
+        .onChange(of: scenePhase) { _, phase in if phase == .active { Task { await load() } } }
         // A change already sent is not cancelled when the editor closes: turning recording off or deleting must reach
         // the server, and a failure still shows in the app-wide alert (`store.errorMessage`).
     }
@@ -1304,7 +1319,9 @@ struct RecordingSection: View {
             guard generation == mine else { return }
             state = read; unsure = false
         } catch APIError.notFound {
-            if generation == mine { state = nil }
+            // Hidden only when nothing was changed here: after an unconfirmed change a 404 (say, the child is being
+            // deleted) confirms nothing, so the retry stays.
+            if generation == mine { state = nil; loadFailed = unsure }
         } catch {
             if generation == mine { loadFailed = state == nil }
         }
@@ -1318,15 +1335,19 @@ struct RecordingSection: View {
 
     /// A failed call may still have changed the server (the answer can be lost after it was saved): the switch then
     /// shows what the server says now, or, when that cannot be read either, that it is unknown.
-    private func run(_ call: @escaping @MainActor () async throws -> RecordingState) {
+    /// `deleting`: only the deletion's own answer clears `deleteUnconfirmed`; a read afterwards updates the setting and
+    /// the count but says nothing about files still being deleted.
+    private func run(deleting: Bool = false, _ call: @escaping @MainActor () async throws -> RecordingState) {
         guard !busy else { saving = nil; return }
         busy = true
         generation += 1 // a read still on its way does not overwrite what this change leaves
         request = Task {
             do {
                 state = try await store.changeRecordings(childID, call)
+                if deleting { deleteUnconfirmed = false }
             } catch {
                 store.errorMessage = error.localizedDescription
+                if deleting { deleteUnconfirmed = true }
                 do { state = try await store.recordings(childID) } catch { state = nil; loadFailed = true; unsure = true }
             }
             saving = nil
@@ -1369,7 +1390,8 @@ struct ChildEditor: View {
                         Text("每次语音对话结束后，小熊老师会把学了什么、哪里卡住记成几行小结，下次接着教；这份记忆不存对话原文。打开下面的“对话录音（测试用）”后，每句话的录音和识别出的文字会另外存在服务器上，到期自动删除。")
                     }
                     VoiceprintSection(childID: draft.id, name: draft.name)
-                    RecordingSection(childID: draft.id, name: draft.name)
+                    // The saved name: consent and deletion act at once on this child, whatever the field says now.
+                    RecordingSection(childID: draft.id, name: store.children.first { $0.id == draft.id }?.name ?? draft.name)
                 }
             }
             .task { if !draft.isNew { memory = (try? await store.teacherMemory(draft.id)) ?? TeacherMemory(card: "", sessions: 0, updatedAt: nil) } }

@@ -206,8 +206,7 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   await next.until(e => e.type === 'input.rejected');
   next.ws.send(voice(2, 0.5));
   next.send({ type: 'input.audio.cancel' });
-  await settle();
-  const other = (await saved()).find(m => m.result === 'other_voice');
+  const other = (await saved(4)).find(m => m.result === 'other_voice');
   assert.ok(other, 'the other voice is kept for testing the voiceprint');
   assert.equal(other.voiceprint, 0);
   assert.equal(other.seconds, 2.5, 'the whole sentence, also after it was rejected');
@@ -217,14 +216,17 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   assert.deepEqual([cleared.enabled, cleared.sentences], [true, 0]);
   ws.send(voice(1, 1)); send({ type: 'input.audio.end', turn: 4 });
   await until(e => e.type === 'input.transcript.final' && e.turn === 4);
-  await settle();
-  assert.equal((await saved()).length, 1);
-  const { family_id: familyId } = api.db.prepare('SELECT family_id FROM children WHERE id = ?').get(childId);
-  assert.equal(api.recordingFor(familyId, childId), true);
-  assert.equal(api.recordingFor(randomUUID(), childId), false, 'only for the family the child belongs to');
+  assert.equal((await saved(5)).length, 1);
+  const { family_id: familyId, created_at: createdAt } = api.db.prepare('SELECT family_id, created_at FROM children WHERE id = ?').get(childId);
+  const { id: deviceId } = api.db.prepare("SELECT id FROM devices WHERE revoked_at IS NULL LIMIT 1").get();
+  const child = { id: childId, createdAt };
+  assert.equal(api.recordingFor(familyId, child, deviceId), true);
+  assert.equal(api.recordingFor(randomUUID(), child, deviceId), false, 'only for the family the child belongs to');
+  assert.equal(api.recordingFor(familyId, { id: childId, createdAt: '2000-01-01T00:00:00.000Z' }, deviceId), false, 'not for another child under the same id');
+  assert.equal(api.recordingFor(familyId, child, randomUUID()), false, 'not from a device that is not let in');
   await call('DELETE', `/v1/children/${childId}`, parent);
   assert.equal(existsSync(join(dataDir, 'recordings', childId)), false);
-  assert.equal(api.recordingFor(familyId, childId), false);
+  assert.equal(api.recordingFor(familyId, child, deviceId), false);
 });
 
 test('recordings: a server without TEACHER_RECORDINGS_DAYS keeps nothing even when a parent turned it on', async t => {
@@ -498,4 +500,33 @@ test('recordings: a deletion is put back when the child is not deleted after all
 
   await recordings.remove(child).done();
   assert.deepEqual(readdirSync(dir), [], 'gone for good, and the child is forgotten');
+});
+
+test('recordings: after a crash, a child deletion is finished or undone as the database says; half-published pairs go', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-recover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const [kept, gone] = [randomUUID(), randomUUID()];
+  const first = createRecordings({ dir, days: 14 });
+  for (const child of [kept, gone]) {
+    const sentence = first.start(child, { session: 's', n: 1 });
+    sentence.push(new Uint8Array(3200));
+    assert.equal(await sentence.finish({ result: 'heard' }), true);
+    first.remove(child, { forChild: true }); // the server stops here, before either deletion is committed or undone
+  }
+  // A WAV whose notes were never published: cut off between the two renames.
+  mkdirSync(join(dir, kept, '2026-12-01'), { recursive: true });
+  writeFileSync(join(dir, kept, '2026-12-01', '090000-000-s-9.wav'), 'x');
+
+  const restarted = createRecordings({ dir, days: 14 });
+  await restarted.recover(child => child === kept);
+  assert.equal((await restarted.stats(kept)).sentences, 1, 'its deletion rolled back: the recording is back');
+  assert.equal(existsSync(join(dir, gone)), false);
+  assert.deepEqual(readdirSync(dir).filter(name => name.startsWith('.')), [], 'nothing left aside');
+  assert.equal(existsSync(join(dir, kept, '2026-12-01', '090000-000-s-9.wav')), false, 'a WAV without its notes is removed');
+
+  const dropped = restarted.start(kept, { session: 's', n: 2 });
+  dropped.push(new Uint8Array(3200));
+  dropped.cancel();
+  assert.equal(await dropped.finish({ result: 'heard' }), false, 'cancelled: never saved');
+  assert.equal((await restarted.stats(kept)).sentences, 1);
 });

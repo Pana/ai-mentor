@@ -16,8 +16,9 @@
 //   PARENT_BOOTSTRAP_TOKEN=… node eval/replay.mjs --setup http://127.0.0.1:8787
 //     makes a device and a test child 回放测试 (voiceprint and recording off) and keeps them in <lab>/replay.json
 //   node eval/replay.mjs --upload [--lab ~/littlebear-voice-lab] [--kind pause] [--source prompted] [--limit 20] [--full]
-//     (or REPLAY_TOKEN=… --child <id> --url wss://…/v1/teacher for another server and child)
-// Tokens and audio go over plain http:// or ws:// only to this Mac; any other server needs https:// or wss://.
+// A replay talks only to that test child, and stops if the server names another one: a conversation can be recorded,
+// raise a parent alert and change the teacher's memory, which must never happen to a real child. --setup another
+// server only if it is a test server of its own (https:// then; plain http:// goes only to this Mac).
 //
 // The report quotes what was said, so it is written to <lab>/reports, never to the repo.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -33,6 +34,9 @@ import { CHUNK_MS, chunksOf, isMain, labSamples, levelOfChunk, percentile, plain
 import { cer, corpusCer, keywordHits, normalize } from './text-score.mjs';
 
 const LEAD_MS = 600, TRAIL_MS = 2500, OPEN_MS = 10_000;
+
+/** The test child --setup makes; replay talks to no other. */
+export const REPLAY_CHILD = '回放测试';
 
 /** Whether a URL may carry a token or a child's voice: encrypted, or to this machine only. */
 export function safeTarget(value) {
@@ -59,7 +63,7 @@ export function failedRow(sample, message) {
     ends: [], errors: [], incomplete: [], error: message, heard: '', cer: 1, keywords: keywordHits(sample.keywords, ''), pass: false };
 }
 
-export async function replayOne(sample, { url, token, childId, speed = 1, full = false, timeoutMs = 20_000 }) {
+export async function replayOne(sample, { url, token, childId, childName, speed = 1, full = false, timeoutMs = 20_000 }) {
   let pcm;
   try { pcm = readWav(sample.path); } catch (error) { return failedRow(sample, `读不了录音：${error.message}`); }
   const audio = Buffer.concat([roomNoise(LEAD_MS), pcm, roomNoise(TRAIL_MS, 7)]);
@@ -120,7 +124,11 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
     if (event === null || typeof event !== 'object' || typeof event.type !== 'string') return broken('no type');
     switch (event.type) {
       // A server without a speech recognizer says so (no audio input): nothing it does with the audio means anything.
-      case 'session.ready': if (event.audio?.input) ready = true; else sessionError = 'no speech recognizer on the server (audio.input is null)'; break;
+      case 'session.ready':
+        if (childName !== undefined && event.child?.name !== childName) sessionError = `the session is not for the test child ${childName}: replay talks to no other child`;
+        else if (event.audio?.input) ready = true;
+        else sessionError = 'no speech recognizer on the server (audio.input is null)';
+        break;
       case 'input.transcript.partial': if (speaking && hasWords(event.text)) wordsInSentence = true; break;
       // The recognizer heard the end: the tablet ends the sentence at once, not at its next mic chunk.
       case 'input.speech_end': if (speaking) { detector.reset(); preroll.length = 0; endSentence('asr'); } break;
@@ -365,8 +373,8 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
 }
 
 if (isMain(import.meta)) {
-  const { values } = parseArgs({ options: { lab: { type: 'string' }, url: { type: 'string' }, setup: { type: 'string' },
-    child: { type: 'string' }, kind: { type: 'string' }, source: { type: 'string' }, limit: { type: 'string' }, full: { type: 'boolean', default: false },
+  const { values } = parseArgs({ options: { lab: { type: 'string' }, setup: { type: 'string' },
+    kind: { type: 'string' }, source: { type: 'string' }, limit: { type: 'string' }, full: { type: 'boolean', default: false },
     upload: { type: 'boolean', default: false } } });
   const root = resolve((values.lab ?? join(homedir(), 'littlebear-voice-lab')).replace(/^~(?=$|\/)/, homedir()));
   const saved = join(root, 'replay.json');
@@ -382,7 +390,7 @@ if (isMain(import.meta)) {
     };
     const { deviceToken } = await call('POST', '/v1/devices/bootstrap', null, { token: process.env.PARENT_BOOTSTRAP_TOKEN ?? '', deviceId: randomUUID(), name: '回放评测' });
     const childId = randomUUID();
-    await call('PUT', `/v1/children/${childId}`, deviceToken, { name: '回放测试', grade: 2 });
+    await call('PUT', `/v1/children/${childId}`, deviceToken, { name: REPLAY_CHILD, grade: 2 });
     mkdirSync(root, { recursive: true, mode: 0o700 });
     // A new 0600 file renamed over the old one: an existing replay.json's looser permissions never get the token.
     const temporary = `${saved}.${randomBytes(4).toString('hex')}.tmp`;
@@ -399,16 +407,11 @@ if (isMain(import.meta)) {
     process.exit(2);
   }
   const stored = existsSync(saved) ? JSON.parse(readFileSync(saved, 'utf8')) : {};
-  // The saved token belongs to the server it was made on: another server gets it only from REPLAY_TOKEN.
-  const origin = value => { try { return new URL(value).origin; } catch { return null; } };
-  if (values.url && stored.url && origin(values.url) !== origin(stored.url) && !process.env.REPLAY_TOKEN) {
-    console.error(`${saved} is for ${origin(stored.url)}. For ${origin(values.url)}, set REPLAY_TOKEN (and --child).`);
-    process.exit(2);
-  }
-  const token = process.env.REPLAY_TOKEN ?? stored.token, childId = values.child ?? stored.childId;
-  values.url ??= stored.url ?? `ws://127.0.0.1:8787${TEACHER_PATH}`;
+  // Only the server and test child --setup made: their token, child and address are in replay.json.
+  const { token, childId } = stored;
+  values.url = stored.url;
+  if (!token || !childId || !values.url) { console.error('Run --setup http://127.0.0.1:8787 first: replay uses only the test child it makes.'); process.exit(2); }
   if (!safeTarget(values.url)) { console.error(`${values.url}: a child's voice and the token go over ws:// only to this Mac; use wss:// for another server.`); process.exit(2); }
-  if (!token || !childId) { console.error('Run --setup http://127.0.0.1:8787 first, or set REPLAY_TOKEN and --child.'); process.exit(2); }
   let samples = labSamples(root).filter(s => (!values.kind || s.kind === values.kind) && (!values.source || s.source === values.source));
   samples = samples.filter(s => s.source === 'prompted' || s.speaker === 'child'); // another person's captured sentence is for the voiceprint
   if (values.limit) samples = samples.slice(0, Number(values.limit));
@@ -417,7 +420,7 @@ if (isMain(import.meta)) {
   const results = [];
   for (const [i, sample] of samples.entries()) {
     let result;
-    try { result = await replayOne(sample, { url: values.url, token, childId, full: values.full }); }
+    try { result = await replayOne(sample, { url: values.url, token, childId, childName: REPLAY_CHILD, full: values.full }); }
     catch (error) { result = failedRow(sample, error.message); } // one bad recording does not lose the others
     results.push(result);
     console.log(`${i + 1}/${samples.length} ${result.pass ? 'ok  ' : 'FAIL'} ${sample.kind.padEnd(8)} cer ${(result.cer * 100).toFixed(0).padStart(3)}%  felt ${ms(result.feltMs)}${result.pass ? '' : `  ${failureKind(result)}`}`);

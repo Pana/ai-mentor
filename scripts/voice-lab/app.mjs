@@ -117,21 +117,26 @@ let spaceHeld = false;
 /** Stops every player on the labelling list. */
 const pauseRows = () => { for (const audio of document.querySelectorAll('#rows audio')) audio.pause(); };
 
+/** Counts presses of 开始: only the newest one's answer (or error) is shown, so a slow older one never takes the card. */
+let starting = 0;
 $('load').onclick = async () => {
   $('record-error').textContent = '';
   if (busy()) return;
+  const mine = ++starting;
   const name = $('speaker').value.trim().toLowerCase(); // the server files Kid1 and kid1 together
   const asRole = $('role').value; // read once: the prompts asked for are the ones recorded under this role
   if (!/^[\p{Letter}\p{Number}_-]{1,24}$/u.test(name)) { $('record-error').textContent = '先写一个名字（字母、数字或中文，不要空格）。'; return; }
-  try { await openMic(); } catch (error) { $('record-error').textContent = `打不开麦克风：${error.message}`; return; }
+  try { await openMic(); } catch (error) { if (mine === starting) $('record-error').textContent = `打不开麦克风：${error.message}`; return; }
   let answer;
   try { answer = await api(`/api/prompts?speaker=${encodeURIComponent(name)}&role=${asRole}`); }
   catch (error) {
+    if (mine !== starting) return;
     // The card still belongs to the reader loaded before: the form shows that reader again, so a take is never theirs by mistake.
     if (speaker) { $('speaker').value = speaker; $('role').value = role; }
     $('record-error').textContent = `${error.message}${speaker ? `（还是 ${speaker} 在录）` : ' 再点一次“开始”。'}`;
     return;
   }
+  if (mine !== starting) return; // a newer 开始 was pressed meanwhile: its answer decides
   if (busy()) { $('record-error').textContent = '正在录音，录完再点“开始”换人。'; return; }
   if (name !== speaker) forgetTake();
   speaker = name; role = asRole; $('speaker').value = name; $('role').value = asRole;
@@ -285,19 +290,21 @@ async function fetchPage({ after = '', refresh = false } = {}) {
   return answer;
 }
 
-async function loadCaptured() {
+/** The first page again. `refresh` reads the folder from disk again (entering the tab, 刷新); a filter change does not. */
+async function loadCaptured({ refresh = true } = {}) {
   $('label-error').textContent = '';
   pageReady = false; $('more').disabled = true;
   let answer;
-  try { answer = await fetchPage({ refresh: true }); } catch (error) { $('label-error').textContent = `${error.message} 点“刷新”再试。`; return; }
+  try { answer = await fetchPage({ refresh }); } catch (error) { $('label-error').textContent = `${error.message} 点“刷新”再试。`; return; }
   if (!answer) return;
   captured = answer.sentences; totals = answer; remaining = answer.remaining;
+  pauseRows(); // a player taken off the page would go on playing, out of reach
   $('rows').replaceChildren(...captured.map(row));
   pageReady = true;
   renderMore();
 }
-$('only-todo').onchange = loadCaptured;
-$('reload-captured').onclick = loadCaptured;
+$('only-todo').onchange = () => loadCaptured({ refresh: false });
+$('reload-captured').onclick = () => loadCaptured();
 $('more').onclick = async () => {
   if (!pageReady) return;
   $('more').disabled = true;

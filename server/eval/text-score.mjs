@@ -110,7 +110,9 @@ function contains(text, keyword) {
 export function keywordHits(keywords, heard) {
   const text = normalize(heard);
   const found = [], missed = [];
-  for (const keyword of keywords ?? []) (contains(text, keyword) ? found : missed).push(keyword);
+  // `a|b`: either form counts, for words whose number boundaries the speaker's pauses decide (七八五十六 is 7·8·56
+  // said in one breath, 78·56 when a comma comes after 七八).
+  for (const keyword of keywords ?? []) (String(keyword).split('|').some(form => contains(text, form)) ? found : missed).push(keyword);
   return { found, missed };
 }
 

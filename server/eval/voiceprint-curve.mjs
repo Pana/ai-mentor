@@ -54,7 +54,8 @@ function checkedOf(sample) {
   const pcm = readWav(sample.path);
   if (sample.checkedBytes !== undefined) return { parts: [pcm.subarray(0, sample.checkedBytes)], approximate: false };
   if (sample.speakerCheck === 'not_reached') return { parts: [null], approximate: false };
-  return { parts: [checkedPart(pcm)], approximate: true };
+  // Reconstructed: the voiceprint was off then (what it would have checked), or an older file did not say.
+  return { parts: [checkedPart(pcm)], approximate: sample.speakerCheck === 'off' ? 'off' : 'legacy' };
 }
 
 /**
@@ -64,7 +65,7 @@ function checkedOf(sample) {
  * @param {Record<string, string>} [map] lab speaker name → child id, to include that child's captured sentences
  * @returns {Promise<{children: string[], enrolled: Record<string, {files: string[], consistency: number}>,
  *   skipped: Record<string, string>, undetected: string[], silent: string[], unusable: {file: string, error: string}[],
- *   trials: {child: string, file: string, piece: number, pieces: number, genuine: boolean, checked: boolean, approximate: boolean, score: number | null}[]}>}
+ *   trials: {child: string, file: string, piece: number, pieces: number, genuine: boolean, checked: boolean, approximate: false | 'off' | 'legacy', score: number | null}[]}>}
  */
 export async function scoreTrials(samples, embed, map = {}) {
   const readers = [...new Set(samples.filter(s => s.source === 'prompted' && s.role === 'child').map(s => s.speaker))];
@@ -123,11 +124,18 @@ const GRID = Array.from({ length: 17 }, (_, i) => +(0.2 + i * 0.05).toFixed(2));
 /** FRR and FAR at each threshold; unchecked (short) sentences always pass, so they count as heard. */
 export function curve(trials, thresholds = GRID) {
   const genuine = trials.filter(t => t.genuine), impostor = trials.filter(t => !t.genuine);
-  const heard = (t, threshold) => !t.checked || t.score >= threshold;
+  // Scores sorted once; at each threshold, how many lie below it is a binary search (equal passes; unchecked pass).
+  const sorted = list => list.filter(t => t.checked).map(t => t.score).sort((a, b) => a - b);
+  const genuineScores = sorted(genuine), impostorScores = sorted(impostor);
+  const below = (scores, threshold) => {
+    let low = 0, high = scores.length;
+    while (low < high) { const middle = (low + high) >> 1; if (scores[middle] < threshold) low = middle + 1; else high = middle; }
+    return low;
+  };
   return thresholds.map(threshold => ({
     threshold,
-    frr: genuine.length ? genuine.filter(t => !heard(t, threshold)).length / genuine.length : null,
-    far: impostor.length ? impostor.filter(t => heard(t, threshold)).length / impostor.length : null,
+    frr: genuine.length ? below(genuineScores, threshold) / genuine.length : null,
+    far: impostor.length ? (impostor.length - below(impostorScores, threshold)) / impostor.length : null,
   }));
 }
 
@@ -143,12 +151,14 @@ export function curveReport({ children, enrolled, skipped = {}, undetected = [],
   const enrollLimit = Math.min(...Object.values(enrolled).map(e => e.consistency));
   const genuine = trials.filter(t => t.genuine), impostor = trials.filter(t => !t.genuine);
   const split = new Set(trials.filter(t => t.pieces > 1).map(t => t.file)).size;
-  const approximate = new Set(trials.filter(t => t.approximate).map(t => t.file)).size;
+  const reconstructed = reason => new Set(trials.filter(t => t.approximate === reason).map(t => t.file)).size;
+  const legacy = reconstructed('legacy'), off = reconstructed('off');
   const lines = ['# 声纹阈值曲线', '', `孩子 ${children.length} 个（${children.map(plain).join('、')}），本人的句子 ${genuine.length} 条，别人的句子 ${impostor.length} 条。`,
     `不足 ${MIN_CHECK_SECONDS} 秒、服务器不检查直接放行的：本人 ${genuine.filter(t => !t.checked).length} 条，别人 ${impostor.filter(t => !t.checked).length} 条（都算“听了”）。`,
     `一段录音被判停切成几句、每句分开算的：${split} 段。判停根本没起来、服务器收不到的录音（不计入）：${undetected.length} 段。标成“没人说话”的对话录音（不计入）：${silent.length} 段。`,
     '读句子的录音按固定切句估算：真实对话里，声纹拒绝或识别服务判断说完会让平板重新判停，切法可能不同（这部分看回放评测）。',
-    ...(approximate ? [`有 ${approximate} 段对话录音是旧版服务器存的，没记下检查了多长，按 1.5 秒重新切的，分数是近似值。`] : []),
+    ...(legacy ? [`有 ${legacy} 段对话录音是旧版服务器存的，没记下检查了多长，按 1.5 秒重新切的，分数是近似值。`] : []),
+    ...(off ? [`有 ${off} 段对话录音录的时候声纹没开，按 1.5 秒切出声纹本来会检查的部分来算：是“如果当时开着”的估计。`] : []),
     ...Object.entries(skipped).map(([child, why]) => `${plain(child)} 没算：${plain(why)}。`),
     `录入的三句一致度：${Object.entries(enrolled).map(([child, e]) => `${plain(child)} ${e.consistency.toFixed(3)}`).join('，')}；阈值高过它，这个孩子录入就会失败。`, '',
     '| 阈值 | 误拒（孩子的话被丢） | 误收（别人的话被听） | 录入 |', '|---|---|---|---|'];
@@ -158,12 +168,17 @@ export function curveReport({ children, enrolled, skipped = {}, undetected = [],
   }
   // The advice looks at every threshold that changes an outcome, not only the table's steps: one between each two
   // neighbouring scores (a 0.51 impostor and a 0.54 child are told apart at 0.525, which no 0.05 step does).
+  // Only what the server accepts (strictly between 0 and 1), each exactly as it will be printed: the middle of each gap
+  // between two scores, cut to that range first (a child at 0.10 and someone at -0.60 are told apart at 0.05), and the
+  // enrollment limit itself, rounded down so enrollment still passes at it.
   const scores = [...new Set(trials.filter(t => t.checked).map(t => t.score))].sort((a, b) => a - b);
   const between = scores.slice(1).map((score, i) => {
-    const low = scores[i], middle = (low + score) / 2, rounded = +middle.toFixed(4);
-    return rounded > low && rounded <= score ? rounded : middle;
+    const low = Math.max(scores[i], 0), high = Math.min(score, 1);
+    const middle = +((low + high) / 2).toFixed(6);
+    return high > low && middle > low && middle <= high ? middle : null;
   });
-  const candidates = curve(trials, [...new Set([...grid, ...between])].sort((a, b) => a - b));
+  const ceiling = Math.floor(enrollLimit * 1e6) / 1e6;
+  const candidates = curve(trials, [...new Set([...grid, ...between, ceiling])].filter(t => t !== null && t > 0 && t < 1).sort((a, b) => a - b));
   const passing = candidates.filter(p => p.threshold <= enrollLimit);
   if (!impostor.length || !genuine.length) {
     lines.push('', !impostor.length

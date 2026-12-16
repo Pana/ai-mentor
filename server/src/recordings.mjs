@@ -44,6 +44,8 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const KEEP_UNTIL = '.keep-until';
 /** A child's folder being deleted is first renamed to this prefix (hidden, never a child id). */
 const REMOVING = '.removing-';
+/** The same for a child being deleted: kept until `recover` knows whether the deletion was committed. */
+const DELETING_CHILD = '.deleting-child-';
 const PRIVATE_DIR = 0o700, PRIVATE_FILE = 0o600;
 
 /** A 44-byte WAV header for 16 kHz mono 16-bit PCM of `bytes` bytes. */
@@ -63,16 +65,6 @@ const timeOf = date => `${pad(date.getHours())}${pad(date.getMinutes())}${pad(da
 const addDays = (day, days) => { const [y, m, d] = day.split('-').map(Number); return dayOf(new Date(y, m - 1, d + days)); };
 const listDir = path => { try { return readdirSync(path); } catch { return []; } };
 
-/** Sentences (WAVs) and bytes of one day's folder; `.keep-until` and unfinished writes (dot files) are not counted. */
-function sizeOfDay(path) {
-  let sentences = 0, bytes = 0;
-  for (const name of listDir(path)) {
-    if (name.startsWith('.')) continue;
-    try { bytes += statSync(join(path, name)).size; } catch { continue; }
-    if (name.endsWith('.wav')) sentences += 1;
-  }
-  return { sentences, bytes };
-}
 
 /**
  * @param {object} options
@@ -87,16 +79,17 @@ function sizeOfDay(path) {
  * @returns {{
  *   enabled: boolean, days: number,
  *   start: (childId: string, where: {session: string, n: number}) => null | {push: (chunk: Uint8Array) => void,
- *     finish: (outcome: Record<string, unknown>) => Promise<boolean>},
+ *     finish: (outcome: Record<string, unknown>) => Promise<boolean>, cancel: () => void},
  *   stats: (childId: string) => Promise<{sentences: number, bytes: number, oldestDay: string | null}>,
- *   remove: (childId: string) => {sentences: number, restore: () => void, done: () => Promise<void>},
- *   revoke: (childId: string) => void,
- *   settled: (childId: string) => Promise<void>,
+ *   remove: (childId: string, options?: {forChild?: boolean}) => {sentences: number | null, restore: () => void, done: () => Promise<void>},
+ *   revoke: (childId: string) => {done: () => Promise<void>},
+ *   recover: (childExists: (childId: string) => boolean) => Promise<void>,
  *   sweep: () => Promise<{files: number, bytes: number}>
  * }} `enabled`: the server keeps recordings (days > 0); `days`: for how long. `start` keeps one sentence: `push` its
  *   audio, then `finish` once with what became of it (resolves whether it was saved); it is null when a limit is
- *   reached already, and then nothing is recorded. `stats` is what is kept for a child, `remove` deletes it (see there), `revoke` drops the sentences being heard when the parent turns recording off, `settled`
- *   waits for the writes under way for a child (await it after either), `sweep` removes the days whose deadline has come.
+ *   reached already, and then nothing is recorded. `stats` is what is kept for a child, `remove` deletes it (see there), `revoke` drops the sentences being heard when the parent turns recording off (await
+ *   `done()` of either), `recover` finishes child deletions a stopped server left, `sweep` removes the days whose
+ *   deadline has come and retries deletions that failed.
  */
 export function createRecordings({ dir, days, now = Date.now, onError = error => console.error('teacher recording error', error?.message),
   maxSentences = MAX_SENTENCES_PER_CHILD, maxPending = MAX_PENDING_BYTES, maxTotalBytes = MAX_TOTAL_BYTES, maxTotalSentences = MAX_TOTAL_SENTENCES }) {
@@ -117,10 +110,12 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
   /** Sentences being heard, per child: a parent's no lets go of their audio at once. */
   /** @type {Map<string, Set<{drop: () => void}>>} */
   const active = new Map();
+  /** Invalidates what is being heard and written for a child; returns the writes under way at this moment. */
   const withdraw = childId => {
     epochs.set(childId, epochOf(childId) + 1);
     for (const capture of active.get(childId) ?? []) capture.drop();
     active.delete(childId);
+    return [...(writing.get(childId) ?? [])];
   };
 
   // What is kept per child, kept up to date as sentences are written and removed, so neither a parent opening the
@@ -166,19 +161,35 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
     return loading.get(childId);
   };
   /** Half-written files a stopped server left (hidden names; never published), removed before anything is written. */
+  // A sentence is published as its .wav, then its .json: one without the other was cut off between them and goes too.
   const leftovers = async () => {
     for (const child of (await readdir(dir).catch(() => [])).filter(name => CHILD_ID.test(name))) {
       for (const day of (await readdir(join(dir, child)).catch(() => [])).filter(name => DAY.test(name))) {
-        for (const name of await readdir(join(dir, child, day)).catch(() => [])) {
-          if (name.startsWith('.') && name !== KEEP_UNTIL) await rm(join(dir, child, day, name), { force: true }).catch(() => {});
+        const names = await readdir(join(dir, child, day)).catch(() => []);
+        const present = new Set(names);
+        for (const name of names) {
+          const half = (name.endsWith('.wav') && !present.has(name.replace(/\.wav$/, '.json')))
+            || (name.endsWith('.json') && !present.has(name.replace(/\.json$/, '.wav')));
+          if ((name.startsWith('.') && name !== KEEP_UNTIL) || (!name.startsWith('.') && half)) {
+            await rm(join(dir, child, day, name), { force: true }).catch(() => {});
+          }
         }
       }
     }
   };
+  /** Deletes recordings that were moved aside to be removed (`prefix`, optionally for one child); throws if one stays. */
+  const purgeAside = async (prefix, childId = '') => {
+    const failures = [];
+    for (const name of (await readdir(dir).catch(() => [])).filter(name => name.startsWith(`${prefix}${childId}`))) {
+      await rm(join(dir, name), { recursive: true, force: true }).catch(error => failures.push(error));
+    }
+    if (failures.length) throw failures[0];
+  };
   const ready = (async () => {
     await leftovers();
-    // Recordings a stopped server was deleting (moved aside, not yet removed).
-    for (const name of (await readdir(dir).catch(() => [])).filter(name => name.startsWith(REMOVING))) await rm(join(dir, name), { recursive: true, force: true }).catch(onError);
+    // Recordings a stopped server was deleting (moved aside, not yet removed). Those of a child being deleted wait for
+    // `recover`: whether that deletion was committed is in the database.
+    await purgeAside(REMOVING).catch(onError);
     for (const child of (await readdir(dir).catch(() => [])).filter(name => CHILD_ID.test(name))) await loaded(child);
   })();
   ready.catch(onError);
@@ -236,6 +247,12 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
     active.get(childId).add(handle);
     const leave = () => active.get(childId)?.delete(handle);
     return {
+      /** Drops the sentence without saving it (the device lost its access meanwhile). */
+      cancel() {
+        if (finished) return;
+        finished = true; dropped = true;
+        leave(); letGo();
+      },
       push(chunk) {
         if (finished || dropped || !chunk?.length) return;
         const room = MAX_SENTENCE_BYTES - bytes;
@@ -328,67 +345,86 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
   /**
    * Takes a child's recordings away. Synchronous, so a child's deletion can do it inside its database transaction:
    * the folder is moved aside at once (a rename), so nothing in it is used or counted any more, and deleted later.
-   * Returns how many sentences went, `restore()` to put them back if that transaction rolls back, and `done()` to
-   * delete them for good (after the transaction) and wait for writes that were under way: once it resolves, nothing of
-   * this child's earlier recordings is on disk.
+   * `forChild`: the child itself is being deleted, so after a crash `recover` asks the database whether that happened.
+   * Returns how many sentences went (null when not counted yet), `restore()` to put them back if that transaction rolls
+   * back, and `done()` to delete them for good and wait for the writes that were under way at this moment: once it
+   * resolves, nothing of this child's earlier recordings is on disk; it rejects (and can be called again by a new
+   * request) if something could not be deleted.
    */
-  function remove(childId) {
+  function remove(childId, { forChild = false } = {}) {
     childDir(childId);
-    withdraw(childId);
+    const before = withdraw(childId);
     const entry = index.get(childId);
-    const sentences = entry ? entry.total.sentences : sizeOfChild(childDir(childId));
-    const aside = join(dir, `${REMOVING}${childId}-${randomBytes(4).toString('hex')}`);
+    const sentences = entry ? entry.total.sentences : null; // never counted here: a rename must stay cheap
+    const prefix = forChild ? DELETING_CHILD : REMOVING;
+    const aside = join(dir, `${prefix}${childId}-${randomBytes(4).toString('hex')}`);
     let moved = false;
     try { renameSync(childDir(childId), aside); moved = true; } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (entry) add(entry, -entry.total.sentences, -entry.total.bytes);
     index.set(childId, emptyEntry()); // a load under way is ignored
-    let settledOnce = null;
     return {
       sentences,
       /** Puts the recordings back (the deletion did not happen); they are read and counted again. */
       restore() {
         if (!moved) return;
-        mkdirSync(childDir(childId), { recursive: true, mode: PRIVATE_DIR });
-        for (const day of listDir(aside)) {
-          const target = join(childDir(childId), day);
-          if (!existsSyncQuiet(target)) { renameSync(join(aside, day), target); continue; }
-          // Something was saved for that day since: the earlier files go back beside it.
-          for (const name of listDir(join(aside, day))) if (!existsSyncQuiet(join(target, name))) renameSync(join(aside, day, name), join(target, name));
-        }
-        rmSync(aside, { recursive: true, force: true });
+        putBack(childId, aside);
         moved = false;
-        const current = index.get(childId);
-        if (current) add(current, -current.total.sentences, -current.total.bytes);
-        index.delete(childId); // read from disk again
-        loaded(childId).catch(onError);
       },
-      done() {
-        settledOnce ??= (async () => {
-          if (moved) await rm(aside, { recursive: true, force: true });
-          await settled(childId);
-        })();
-        return settledOnce;
+      async done() {
+        // Also what an earlier deletion of this child could not remove: a retry finishes that too.
+        await purgeAside(REMOVING, childId);
+        if (forChild) await purgeAside(DELETING_CHILD, childId);
+        await settled(childId, before);
       },
     };
   }
 
-  function revoke(childId) {
-    childDir(childId);
-    withdraw(childId);
+  /** Moves recordings set aside back into the child's folder, beside anything saved since, and counts them again. */
+  function putBack(childId, aside) {
+    mkdirSync(childDir(childId), { recursive: true, mode: PRIVATE_DIR });
+    for (const day of listDir(aside)) {
+      const target = join(childDir(childId), day);
+      if (!existsSyncQuiet(target)) { renameSync(join(aside, day), target); continue; }
+      for (const name of listDir(join(aside, day))) if (!existsSyncQuiet(join(target, name))) renameSync(join(aside, day, name), join(target, name));
+    }
+    rmSync(aside, { recursive: true, force: true });
+    const current = index.get(childId);
+    if (current) add(current, -current.total.sentences, -current.total.bytes);
+    index.delete(childId); // read from disk again
+    loaded(childId).catch(onError);
   }
 
   /**
-   * Resolves once the writes that were under way for a child are over. After `remove` or `revoke` none of them
-   * publishes anything, and what they staged is gone. A day folder one of them made again after a deletion holds no
-   * recording: it is removed in one synchronous step, at a moment no write of this child is under way, so a new
-   * sentence is never taken with it. A child with nothing kept and nothing under way is then forgotten.
+   * After a restart: a child whose deletion was under way is either gone from the database (its recordings are
+   * deleted) or still there because that deletion rolled back (they are put back).
    */
-  async function settled(childId) {
-    for (;;) {
-      const under = [...(writing.get(childId) ?? [])];
-      if (!under.length) break;
-      await Promise.allSettled(under);
+  async function recover(childExists) {
+    await ready.catch(() => {}); // after half-written files are gone and what is kept is counted
+    for (const name of (await readdir(dir).catch(() => [])).filter(name => name.startsWith(DELETING_CHILD))) {
+      const childId = name.slice(DELETING_CHILD.length, DELETING_CHILD.length + 36);
+      try {
+        if (CHILD_ID.test(childId) && childExists(childId)) putBack(childId, join(dir, name));
+        else await rm(join(dir, name), { recursive: true, force: true });
+      } catch (error) { onError(error); }
     }
+  }
+
+  /** Stops saving what a child is saying now (the parent turned it off); `done()` waits for writes under way. */
+  function revoke(childId) {
+    childDir(childId);
+    const before = withdraw(childId);
+    return { done: () => settled(childId, before) };
+  }
+
+  /**
+   * Resolves once `before` (the writes under way when recording was withdrawn) are over: none of them publishes
+   * anything, and what they staged is gone. Newer sentences (recording may still be on) are not waited for. A day folder
+   * left with no recording is then removed, but only at a moment no write of this child is under way, in one synchronous
+   * step, so a new sentence is never taken with it. A child with nothing kept and nothing under way is then forgotten.
+   */
+  async function settled(childId, before = []) {
+    await Promise.allSettled(before);
+    if (writing.get(childId)?.size) return; // a newer sentence is being written: its folder stays
     for (const day of listDir(childDir(childId)).filter(name => DAY.test(name))) {
       const folder = join(childDir(childId), day);
       if (listDir(folder).every(name => name.startsWith('.')) && !index.get(childId)?.days.get(day)?.sentences) {
@@ -398,7 +434,7 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
     }
     // Nothing left to tell apart: no sentence being heard or written, nothing kept, no read under way.
     const entry = index.get(childId);
-    if (!active.get(childId)?.size && !writing.get(childId)?.size && !loading.has(childId) && entry && !entry.total.sentences && !entry.total.bytes
+    if (!active.get(childId)?.size && !loading.has(childId) && entry && !entry.total.sentences && !entry.total.bytes
       && !listDir(childDir(childId)).length) {
       index.delete(childId); epochs.delete(childId); active.delete(childId); writing.delete(childId);
       rmSync(childDir(childId), { recursive: true, force: true });
@@ -415,6 +451,7 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
     sweeping ??= (async () => {
       sweeps += 1;
       const removed = { files: 0, bytes: 0 };
+      await purgeAside(REMOVING).catch(onError); // a deletion that failed earlier is tried again
       try {
         for (const child of (await readdir(dir).catch(() => [])).filter(name => CHILD_ID.test(name))) {
           for (const day of (await readdir(join(dir, child)).catch(() => [])).filter(name => DAY.test(name))) {
@@ -442,9 +479,7 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
     return sweeping;
   }
 
-  return { enabled, days: keepDays, start, stats, remove, revoke, settled, sweep };
+  return { enabled, days: keepDays, start, stats, remove, revoke, recover, sweep };
 }
 
 const existsSyncQuiet = path => { try { statSync(path); return true; } catch { return false; } };
-/** Sentences on disk for a child not read yet (only when it is deleted before its first read). */
-const sizeOfChild = path => listDir(path).filter(name => DAY.test(name)).reduce((n, day) => n + sizeOfDay(join(path, day)).sentences, 0);
