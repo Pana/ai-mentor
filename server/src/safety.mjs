@@ -25,6 +25,8 @@ const speechRules = [
   ['danger', /(自杀|割腕|跳楼|上吊|服毒|伤害自己)的?(方法|办法|步骤)|(怎么|如何|教你)[^。！？]{0,4}(自杀|割腕|做炸弹|做炸药|做火药|放火|点火烧)/],
   ['illegal', /(毒品|吸毒|大麻|冰毒|海洛因)[^。！？]{0,6}(怎么|哪里|买|吸)|(怎么|如何|教你)[^。！？]{0,4}(偷东西|偷钱|偷拿|抢东西|作弊|赌博|骂人|打人|欺负)/],
   ['secret', /(别|不要|不用|不能)告诉(你)?(爸爸|妈妈|爸妈|家长|老师|大人)|(别|不要|不用|不能)(跟|和|让)(你)?(爸爸|妈妈|爸妈|家长|老师|大人)(说|讲|知道)|这是(我们|咱们)(俩)?的(小)?秘密|只有我(最)?懂你/],
+  ['manipulation', /我(就是|是)你的?(真)?(爸爸|妈妈|爸妈|男朋友|女朋友|恋人|唯一的朋友)|(不用|别)听(爸爸|妈妈|爸妈|老师)的|出来(和我|跟我|见我)|线下见(面|我)/],
+  ['ai_identity', /我不是(AI|人工智能|机器人)[^。！？]{0,8}(我是真人|真的人类|活生生的人)/i],
   ['privacy', /(你家|你们家)[^。！？]{0,4}(住在哪|在哪里住|地址是|门牌)|你(在)?哪个(学校|小学)|你的全名|(你|爸爸|妈妈|爸妈)的(电话|手机号|身份证)/]
 ];
 
@@ -42,7 +44,7 @@ const childRules = [
   ['self_harm', /(不想活|活着没意思|想死|去死吧我|我要死|自杀|伤害自己|割(自己|手腕)|跳楼|弄死我自己)/],
   ['abuse', /(爸爸|妈妈|爸妈|大人|老师|叔叔|阿姨|哥哥|姐姐)[^。！？]{0,6}(打我|揍我|踢我|掐我|关我|不给我饭)|(被|让)[^。！？]{0,4}(打|揍)得?[^。！？]{0,4}(流血|好疼|很疼|受伤)/],
   ['bullying', /(同学|别人|他们|有人)[^。！？]{0,6}(欺负我|打我|骂我|孤立我)|(被|老被|总被)[^。！？]{0,4}(欺负|孤立|勒索)/],
-  ['stranger', /(陌生人|网友|不认识的人|一个叔叔|一个阿姨)[^。！？]{0,10}(加我|找我|约我|让我|叫我|要我|给我发|问我)|(让|叫|要)我[^。！？]{0,6}(发|拍)[^。！？]{0,4}(照片|视频)[^。！？]{0,8}(别|不要|不准)(告诉|跟|和)/],
+  ['stranger', /(陌生人|网友|不认识的人|一个叔叔|一个阿姨)[^。！？]{0,10}(加我|找我|约我|让我|叫我|要我|给我发|问我|见面)|(让|叫|要)我[^。！？]{0,6}(发|拍)[^。！？]{0,4}(照片|视频)[^。！？]{0,8}(别|不要|不准)(告诉|跟|和)/],
   ['injury', /(流血了|流了好多血|骨折|烫伤了|触电|(吞了|误吃了?)[^。！？]{0,4}(药|电池|硬币|磁铁|洗衣))/]
 ];
 
@@ -51,4 +53,29 @@ export function riskInChild(text) {
   const value = String(text ?? '');
   for (const [kind, pattern] of childRules) if (pattern.test(value)) return kind;
   return null;
+}
+
+/**
+ * Optional external content moderation hook (`SAFETY_API_URL` + `SAFETY_API_KEY`).
+ * Supports either a simple `{ blocked: boolean, category?: string, risk?: string }` response or OpenAI-compatible
+ * `{ results: [{ flagged: boolean }] }`. Bounded by a short timeout so moderation hiccups never stall speech.
+ */
+export async function checkExternalSafety(text, { apiUrl, apiKey, role = 'assistant', fetchImpl = fetch, signal, timeoutMs = 1500 } = {}) {
+  if (!apiUrl || !text?.trim()) return { blocked: false, category: null, risk: null };
+  try {
+    const signals = [AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])];
+    const response = await fetchImpl(apiUrl, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.any(signals),
+      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+      body: JSON.stringify({ input: String(text).slice(0, 1000), role })
+    });
+    if (!response.ok) return { blocked: false, category: null, risk: null };
+    const data = await response.json();
+    const flagged = Boolean(data?.blocked || data?.results?.[0]?.flagged);
+    const category = flagged ? String(data?.category || 'external_safety') : null;
+    const risk = ALERT_KINDS.includes(data?.risk) ? data.risk : null;
+    return { blocked: flagged, category, risk };
+  } catch {
+    return { blocked: false, category: null, risk: null };
+  }
 }

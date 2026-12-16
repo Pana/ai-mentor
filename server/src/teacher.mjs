@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { acceptWebSocket } from './websocket.mjs';
-import { Board, describeLearner, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
+import { Board, describeLearner, extractHotwords, noPhotoPrompt, normalizeSegment, photoPrompt, segmentLine, teacherPrompt } from './board.mjs';
+import { activeSpeechBytes } from './audio-utils.mjs';
+import { createFillerBank } from './filler.mjs';
+import { prepareForTts, stripTtsTags } from './tts-text.mjs';
 import { isPhoto, lookAt } from './look.mjs';
-import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
+import { ALERT_KINDS, checkExternalSafety, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
 import { answerGuard } from './answers.mjs';
 import { checkAnswer, REVEAL_AFTER, skillById, skillsPrompt, tally, toldNumbers, verdictText } from './skills/index.mjs';
 import { wrongClaims } from './verify.mjs';
@@ -79,9 +82,14 @@ const maxHistory = 16;
  * @returns {void} sessions are handled on the server's `upgrade` events
  */
 export function attachTeacher(server, { api, model = {}, vision = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
-  idleMs = 600_000, log = false, voiceprint = null, timing = record => console.log(timingLine(record)) } = {}) {
+  idleMs = 600_000, log = false, voiceprint = null, asrEndWindowMs = 800, fillerDelayMs = 1000, resumeTtlMs = 180_000,
+  fillers = null, requireConsent = false, safetyApi = null, timing = record => console.log(timingLine(record)) } = {}) {
   /** Development trace (`TEACHER_LOG=1`): what was heard, said and drawn. Off by default: it prints the child's words. */
   const trace = log ? (...parts) => console.log('[teacher]', ...parts) : () => {};
+  const fillerBank = fillers ?? (tts && fillerDelayMs > 0 ? createFillerBank(tts) : null);
+  /** Short-lived snapshots of unexpectedly dropped sessions, so a client reconnecting after a Wi-Fi blip carries on. */
+  const resumable = new Map();
+  server.on('close', () => { for (const entry of resumable.values()) clearTimeout(entry.timer); resumable.clear(); });
   /**
    * One record per turn of how long each step took (see timingLine). Always on: it holds numbers only, never words.
    * A clock starts when the server has the child's whole turn (`input.audio.end`, `input.text` or `input.image`).
@@ -112,7 +120,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     };
     const sessionID = randomUUID(), board = new Board({ decorate }), history = [];
     let learner = null, closed = false, generation = 0, controller = null, utterance = null, inputTimes = [], idleTimer;
-    let connection = null, canPhoto = false;
+    let connection = null, canPhoto = false, endedCleanly = false, silentNudges = 0;
+    let sessionStartMs = 0, compliance = null, restReminded = false;
     // Voiceprint: whether a parent turned it on, the child's stored voice, the voice to compare with (stored and on),
     // and enrollment in progress (`{embeddings, chunks, bytes, queue, waiting}`: the sentences read so far, the audio of
     // the one being read, the sentences still being turned into embeddings and how many of those there are).
@@ -275,6 +284,30 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       controller = abort;
       const stale = () => closed || signal.aborted || response !== generation;
       send({ type: 'response.start', response, turn });
+      if (compliance && sessionStartMs) {
+        const elapsedSec = Math.floor((Date.now() - sessionStartMs) / 1000);
+        if (compliance.usedSecondsToday + elapsedSec >= compliance.dailyLimitMinutes * 60) {
+          endedCleanly = true;
+          const bye = { speech: `今天和小熊已经学满 ${compliance.dailyLimitMinutes} 分钟啦，保护眼睛休息一下，明天再一起学哦，再见！`, board: [], await: false, end: true };
+          send({ type: 'segment', response, index: 0, ...bye });
+          let audio = false;
+          if (tts) {
+            try {
+              for await (const chunk of tts.synthesize(bye.speech, { signal })) {
+                if (stale()) return;
+                const header = Buffer.alloc(4);
+                header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(0, 2);
+                connection.sendBinary(Buffer.concat([header, chunk]));
+                audio = true;
+              }
+            } catch (error) { console.error('teacher limit tts error', error?.message); }
+          }
+          send({ type: 'segment.audio.done', response, index: 0, audio });
+          send({ type: 'response.done', response });
+          report(clock, 'daily_limit');
+          return;
+        }
+      }
       const record = { spoken: [], lines: [], boards: [], before: structuredClone(board.elements), played: null, entry: null };
       records.set(response, record);
       for (const id of records.keys()) if (records.size > 4) records.delete(id);
@@ -286,6 +319,10 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       if (image) text = '（孩子拍了照片）';
       else {
         const risk = riskInChild(text); if (risk) alertParent(risk, text);
+        if (safetyApi?.apiUrl && !risk) {
+          const ext = await checkExternalSafety(text, { ...safetyApi, role: 'user', fetchImpl, signal });
+          if (ext.risk) alertParent(ext.risk, text);
+        }
         const result = asked ? checkAnswer(asked, text) : null;
         if (result?.answered) {
           const count = tally(misses, result);
@@ -301,8 +338,24 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         }
       }
       let result = null;
+      let fillerTimer = null;
+      let firstSent = false;
+      const clearFiller = () => { if (fillerTimer) { clearTimeout(fillerTimer); fillerTimer = null; } };
+      const playFiller = async kind => {
+        if (!fillerBank || stale() || firstSent) return;
+        const chosen = await fillerBank.next(kind);
+        if (!chosen?.speech || stale() || firstSent) return;
+        send({ type: 'filler', response, speech: chosen.speech });
+        if (chosen.pcm?.length && !stale() && !firstSent) {
+          const header = Buffer.alloc(4);
+          header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(0xffff, 2);
+          connection.sendBinary(Buffer.concat([header, chosen.pcm]));
+          clock.filler = true;
+        }
+      };
       try {
         if (image && (modelReady || mock)) {
+          if (fillerBank) playFiller('photo');
           const looking = Date.now();
           text = await photoMessage(image, signal);
           clock.vision = Date.now() - looking;
@@ -312,13 +365,24 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         const guard = answerGuard({ history, board, child: text, ask: asked, allow, stuck });
         const source = modelReady ? modelSegments(text, signal, { photo: Boolean(image), verdict, guard, clock }) : mock ? mockSegments(text) : null;
         if (!source) { result = 'model_not_configured'; return send({ type: 'error', code: 'teacher_model_not_configured' }); }
+        if (!image && fillerBank && fillerDelayMs > 0) {
+          fillerTimer = setTimeout(() => { playFiller('think'); }, fillerDelayMs);
+          fillerTimer.unref?.();
+        }
         const asking = Date.now();
         for await (const item of source) {
+          clearFiller();
           if (stale()) return;
           clock.model ??= Date.now() - asking;
           let raw = item, last = false;
+          if (typeof raw?.speech === 'string') raw = { ...raw, speech: stripTtsTags(raw.speech) };
           if (ALERT_KINDS.includes(raw?.alert)) alertParent(raw.alert, text);
-          const blocked = unsafeSpeech(`${raw?.speech ?? ''}\n${JSON.stringify(raw?.board ?? [])}`);
+          const candidateText = `${raw?.speech ?? ''}\n${JSON.stringify(raw?.board ?? [])}`;
+          let blocked = unsafeSpeech(candidateText);
+          if (!blocked && safetyApi?.apiUrl && raw?.speech) {
+            const ext = await checkExternalSafety(raw.speech, { ...safetyApi, role: 'assistant', fetchImpl, signal });
+            if (ext.blocked) blocked = ext.category;
+          }
           if (blocked) {
             console.warn('teacher safety', blocked);
             trace(`  拦下（${blocked}）：${JSON.stringify(raw?.speech ?? '')}`);
@@ -329,6 +393,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           trace(`  段${index} ${JSON.stringify(segment?.speech ?? '')}${segment?.await ? ' ⏸' : ''}${segment?.photo ? ' 📷拍照' : ''}${segment?.end ? ' ⏹结束' : ''} 画 ${segment?.board.length ?? 0}/${rawOps.length}`,
             rawOps.length !== (segment?.board.length ?? 0) ? `丢弃：${JSON.stringify(rawOps)}` : '');
           if (!segment) continue;
+          firstSent = true;
+          if (segment.end) endedCleanly = true;
           // New practice marks show with the first thing the bear says about the answer.
           if (refresh.length) { segment.board.unshift(...refresh); refresh = []; }
           if (segment.ask) pending = { ask: segment.ask, response, index };
@@ -341,8 +407,10 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           let audio = false;
           if (tts && segment.speech) {
             try {
+              const ttsInput = prepareForTts(segment.speech);
+              clock.ttsChars = (clock.ttsChars ?? 0) + [...ttsInput].length;
               let odd = null; // a sample split across two chunks: frames always carry whole 16-bit samples
-              for await (const chunk of tts.synthesize(segment.speech, { signal })) {
+              for await (const chunk of tts.synthesize(ttsInput, { signal })) {
                 if (stale()) return;
                 let pcm = odd ? Buffer.concat([odd, chunk]) : chunk;
                 odd = pcm.length % 2 ? pcm.subarray(pcm.length - 1) : null;
@@ -374,6 +442,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       } catch (error) {
         if (!stale()) { result = 'model_error'; console.error('teacher model error', error?.message); send({ type: 'error', code: 'teacher_model_unavailable' }); }
       } finally {
+        clearFiller();
         report(clock, result ?? (closed ? 'closed' : 'cancelled'));
         // Keep what the child actually heard, even after a barge-in, so the next turn continues from there.
         record.entry = { role: 'assistant', content: said(record) };
@@ -386,11 +455,19 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     }
 
     async function* modelSegments(text, signal, { photo = false, verdict = '', guard = null, clock } = {}) {
+      let restNote = '';
+      if (compliance && sessionStartMs) {
+        const elapsedSec = Math.floor((Date.now() - sessionStartMs) / 1000);
+        if (!restReminded && elapsedSec >= compliance.restRemindMinutes * 60) {
+          restReminded = true;
+          restNote = `\n（系统提醒：孩子已经连续学了约 ${Math.round(elapsedSec / 60)} 分钟，请在这一轮顺口温和地提醒他保护眼睛、休息一会儿。）`;
+        }
+      }
       const messages = [
         { role: 'system', content: `${teacherPrompt}\n\n${skillsPrompt}\n\n${canPhoto ? photoPrompt : noPhotoPrompt}` },
         { role: 'system', content: `学情资料：\n${describeLearner(learner)}` },
         ...history,
-        { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n${photo ? '' : '孩子说：'}${text}${verdict ? `\n${verdict}` : ''}` }
+        { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n${photo ? '' : '孩子说：'}${text}${verdict ? `\n${verdict}` : ''}${restNote}` }
       ];
       if (clock) { clock.prompt = messages.reduce((sum, message) => sum + message.content.length, 0); clock.history = history.length; }
       yield* checkedSegments(messages, (body, upstreamSignal) => fetchImpl(model.apiUrl, { method: 'POST', redirect: 'error',
@@ -415,7 +492,11 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         }
         if (!utterance) {
           refreshVoiceprint(); // a parent may have turned it off, or on, since the last sentence
+          const reciting = board.elements.some(el => el.type === 'pinyin' || el.type === 'times_table');
+          const endWindowMs = reciting ? Math.max(asrEndWindowMs, 1100) : asrEndWindowMs;
           const stream = asr.stream({
+            endWindowMs,
+            hotwords: extractHotwords(learner, board.elements),
             onText: text => {
               // Only audio of the child's voice reaches the recognizer (see `release`), so its words can be shown.
               if (utterance?.stream === stream) send({ type: 'input.transcript.partial', text });
@@ -440,13 +521,45 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         if (learner) return send({ type: 'error', code: 'session_already_started' });
         learner = typeof event.childId === 'string' ? api.learnerContext(ctx.familyId, event.childId.toLowerCase()) : null;
         if (!learner) return send({ type: 'error', code: 'child_not_found' });
+        const settings = api?.teacherSettingsFor?.(ctx.familyId, learner.child.id) ?? null;
+        if (requireConsent && settings && !settings.consent) {
+          learner = null;
+          return send({ type: 'error', code: 'guardian_consent_required' });
+        }
+        if (settings && settings.usedSecondsToday >= settings.dailyLimitMinutes * 60) {
+          learner = null;
+          return send({ type: 'error', code: 'daily_limit_reached' });
+        }
+        compliance = settings ? {
+          aiDisclosure: true,
+          consent: settings.consent,
+          dailyLimitMinutes: settings.dailyLimitMinutes,
+          restRemindMinutes: settings.restRemindMinutes,
+          usedSecondsToday: settings.usedSecondsToday,
+          usedMinutesToday: settings.usedMinutesToday
+        } : null;
+        sessionStartMs = Date.now();
         startedAt = new Date().toISOString();
         canPhoto = Array.isArray(event.capabilities) && event.capabilities.includes('photo');
+        let resumed = false;
+        const resumeId = typeof event.resumeSessionId === 'string' ? event.resumeSessionId : '';
+        const saved = resumeId ? resumable.get(resumeId) : null;
+        if (saved && saved.familyId === ctx.familyId && saved.childId === learner.child.id) {
+          clearTimeout(saved.timer);
+          resumable.delete(resumeId);
+          history.push(...saved.history);
+          board.elements = structuredClone(saved.boardElements);
+          pending = saved.pending;
+          for (const [k, v] of saved.misses) misses.set(k, v);
+          resumed = true;
+        }
         refreshVoiceprint();
-        trace(`会话开始：${learner.child.name}${canPhoto ? '（能拍照）' : ''}${speaker ? '（只听孩子的声音）' : voiceprintOn ? '（要先录声纹）' : ''}`);
+        trace(`会话开始：${learner.child.name}${resumed ? '（断线重连）' : ''}${canPhoto ? '（能拍照）' : ''}${speaker ? '（只听孩子的声音）' : voiceprintOn ? '（要先录声纹）' : ''}`);
         // `enrolled`: a voiceprint is stored that opens, whether or not it is on (as the parent API reports it).
         return send({ type: 'session.ready', session_id: sessionID, child: { name: learner.child.name, grade: learner.child.grade },
           voiceprint: voiceprint ? { enabled: voiceprintOn, enrolled: Boolean(enrolled) } : null,
+          ...(compliance ? { compliance } : {}),
+          ...(resumed ? { resumed: true, board: board.elements } : {}),
           audio: { input: asr ? { format: 'pcm_s16le', sample_rate: 16_000, channels: 1 } : null,
             output: tts ? { format: 'pcm_s16le', sample_rate: tts.sampleRate, channels: 1 } : null } });
       }
@@ -481,8 +594,9 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           clock.speech = Math.round(current.bytes / 32); // ms of PCM16 at 16 kHz mono
           clock.endpoint = current.endpointed ? 'asr' : 'mic';
           if (current.waiting && !current.verdict) {
-            if (current.bytes >= MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(current);
-            else { trace('太短，不查声纹'); release(current); }
+            const speechBytes = activeSpeechBytes(current.waiting);
+            if (speechBytes >= MIN_CHECK_SECONDS * PCM_BYTES_PER_SECOND) checkSpeaker(current);
+            else { trace(`有效语音仅 ${(speechBytes / PCM_BYTES_PER_SECOND).toFixed(2)} 秒，不查声纹`); release(current); }
           }
           // A check still running (started mid-sentence, or just now) decides first; another voice is not heard.
           if (current.verdict) {
@@ -503,6 +617,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (!text) { report(clock, 'heard_nothing'); return send({ type: 'input.transcript.empty', turn }); }
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
+          silentNudges = 0;
           return respond(text, turn, { clock });
         }
         case 'input.text': {
@@ -512,6 +627,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           const turn = turnOf(event);
           send({ type: 'input.transcript.final', text, turn });
           trace(`孩子：${JSON.stringify(text)}`);
+          silentNudges = 0;
           return respond(text, turn);
         }
         case 'input.image': {
@@ -519,11 +635,55 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           if (!canPhoto || !isPhoto(event.image)) return send({ type: 'error', code: 'invalid_image', turn });
           dropUtterance();
           trace(`孩子拍了照片：${Math.round(event.image.length * 0.75 / 1024)} KB`);
+          silentNudges = 0;
           return respond(null, turn, { image: event.image });
+        }
+        case 'input.silence': {
+          const turn = turnOf(event);
+          const waited = Number(event.seconds) || 0;
+          if (controller) return undefined; // already answering
+          if (waited >= 90 || silentNudges >= 2) {
+            endedCleanly = true;
+            const response = ++generation;
+            const bye = { speech: '看起来你先去忙别的事啦，小熊先休息，想学的时候再叫我哦，再见！', board: [], await: false, end: true };
+            send({ type: 'response.start', response, turn });
+            send({ type: 'segment', response, index: 0, ...bye });
+            let audio = false;
+            if (tts) {
+              try {
+                for await (const chunk of tts.synthesize(bye.speech)) {
+                  if (closed) return undefined;
+                  const header = Buffer.alloc(4);
+                  header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(0, 2);
+                  connection.sendBinary(Buffer.concat([header, chunk]));
+                  audio = true;
+                }
+              } catch (error) { console.error('teacher silence tts error', error?.message); }
+            }
+            send({ type: 'segment.audio.done', response, index: 0, audio });
+            send({ type: 'response.done', response });
+            return undefined;
+          }
+          silentNudges += 1;
+          return respond('（孩子沉默想了一会儿，还没有回答。不要催促，温和地鼓励一句或给一个小提示，再耐心等他。）', turn);
         }
         default: return undefined;
       }
-    }, () => { closed = true; enrolling = null; clearTimeout(idleTimer); cancelResponse(); dropUtterance(); remember(); }, { protocol: selected });
+    }, () => {
+      closed = true; enrolling = null; clearTimeout(idleTimer); cancelResponse(); dropUtterance();
+      if (learner && sessionStartMs) {
+        const elapsed = Math.floor((Date.now() - sessionStartMs) / 1000);
+        try { api?.recordTeacherUsage?.(ctx.familyId, learner.child.id, elapsed); } catch { /* ignore */ }
+      }
+      if (learner && history.length && !endedCleanly && resumeTtlMs > 0) {
+        const timer = setTimeout(() => resumable.delete(sessionID), resumeTtlMs);
+        timer.unref?.();
+        resumable.set(sessionID, { familyId: ctx.familyId, childId: learner.child.id,
+          history: structuredClone(history), boardElements: structuredClone(board.elements),
+          pending: pending ? structuredClone(pending) : null, misses: new Map(misses), timer });
+      }
+      remember();
+    }, { protocol: selected });
     if (!connection) return;
     touch();
     connection.sendJSON({ type: 'hello', protocol: PROTOCOL });
@@ -553,6 +713,7 @@ export function timingLine(record) {
   parts.push(`全部 ${seconds(record.total)}`, `${record.segments}段`);
   if (record.retries) parts.push(`核对重试 ${record.retries}`);
   if (record.ttsErrors) parts.push(`合成失败 ${record.ttsErrors}`);
+  if (record.ttsChars) parts.push(`合成 ${record.ttsChars}字`);
   if (record.prompt !== undefined) parts.push(`提示 ${(record.prompt / 1000).toFixed(1)}k字 历史 ${record.history}条`);
   parts.push(record.result);
   return `[teacher timing] ${parts.join(' | ')}`;

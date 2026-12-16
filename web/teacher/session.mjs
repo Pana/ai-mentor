@@ -26,6 +26,11 @@ import { TeacherAudio } from './audio.mjs';
 const NO_WORDS_MS = 4000;
 /** How long enrollment waits for the server to start or to take a sentence before giving up. */
 const ENROLL_WAIT_MS = 15_000;
+/** Silence timings (Phase 2): gently encourage after thinking a while; say goodbye if nobody is there. */
+const SILENCE_NUDGE_MS = 25_000;
+const SILENCE_BYE_MS = 90_000;
+/** Backoff delays (ms) when automatically reconnecting after an unexpected drop. */
+const RECONNECT_DELAYS_MS = [500, 1200, 2500];
 
 /** What the child is told after reading an enrollment sentence (`voiceprint.enroll.sample`). */
 function sampleHint(event, allRead) {
@@ -71,8 +76,19 @@ export class TeacherSession {
   #held = null;
   /** The parent turned on voiceprint and the child has not enrolled: enroll once the mic is up. */
   #wantsEnrollment = false;
+  /** Whether voiceprint filtering is active in this session (enables immediate pause on speech start). */
+  #voiceprintActive = false;
   /** Armed while enrollment waits on the server (to start, or to take a sentence): no answer means no enrollment. */
   #enrollTimer = null;
+  /** Session id for automatic reconnect + resume on brief network drops. */
+  #sessionId = '';
+  #connectArgs = null;
+  #reconnectAttempt = 0;
+  #reconnectTimer = null;
+  #fillerPlaying = false;
+  /** Silence timers while listening: gentle hint if thinking long, warm goodbye if walked away. */
+  #silenceTimer = null;
+  #silenceStartedAt = 0;
 
   constructor() {
     this.audio.onSpeechStart = () => this.#speechStarted();
@@ -92,7 +108,35 @@ export class TeacherSession {
 
   get canTalk() { return Boolean(this.#ws) && !['idle', 'connecting', 'enrolling', 'ended', 'failed'].includes(this.state.phase); }
 
-  #set(patch) { Object.assign(this.state, patch); this.onChange?.(this.state); }
+  #set(patch) {
+    Object.assign(this.state, patch);
+    this.#syncSilenceTimer();
+    this.onChange?.(this.state);
+  }
+
+  #clearSilenceTimer() {
+    clearTimeout(this.#silenceTimer);
+    this.#silenceTimer = null;
+  }
+
+  #syncSilenceTimer() {
+    if (this.state.phase !== 'listening' || !this.#ws) {
+      this.#clearSilenceTimer();
+      this.#silenceStartedAt = 0;
+      return;
+    }
+    if (this.#silenceTimer) return;
+    if (!this.#silenceStartedAt) this.#silenceStartedAt = Date.now();
+    const waitMs = this.state.awaiting ? SILENCE_NUDGE_MS : SILENCE_BYE_MS;
+    this.#silenceTimer = setTimeout(() => {
+      this.#silenceTimer = null;
+      if (this.state.phase !== 'listening' || !this.#ws) return;
+      const elapsedSec = Math.round((Date.now() - this.#silenceStartedAt) / 1000);
+      this.#turn += 1;
+      this.#set({ phase: 'thinking' });
+      this.#send({ type: 'input.silence', seconds: Math.max(elapsedSec, Math.round(waitMs / 1000)), turn: this.#turn });
+    }, waitMs);
+  }
 
   // ---------- lifecycle ----------
 
@@ -100,9 +144,20 @@ export class TeacherSession {
   start({ token, childId, canPhoto = false }) {
     this.stop();
     this.audio.unlock();
+    this.#connectArgs = { token, childId, canPhoto };
+    this.#sessionId = '';
+    this.#reconnectAttempt = 0;
+    this.#openSocket({ token, childId, canPhoto, resumeSessionId: '' });
+  }
+
+  #openSocket({ token, childId, canPhoto, resumeSessionId }) {
+    clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = null;
     this.#wantsEnrollment = false;
+    this.#voiceprintActive = false;
     this.#awaitEnrollment(false);
-    this.#set({ phase: 'connecting', failure: '', caption: '', heard: '', notice: '', awaiting: false, looking: false, enrollment: null });
+    this.#set({ phase: 'connecting', failure: '', caption: '', heard: '',
+      notice: resumeSessionId ? '网络闪了一下，正在帮小熊连回来…' : '', awaiting: false, looking: false, enrollment: null });
     const url = new URL('/v1/teacher', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws;
@@ -110,7 +165,11 @@ export class TeacherSession {
     catch { this.#fail('连不上小熊老师，请检查网络。'); return; }
     ws.binaryType = 'arraybuffer';
     this.#ws = ws;
-    ws.onopen = () => this.#send({ type: 'session.start', childId, ...(canPhoto ? { capabilities: ['photo'] } : {}) });
+    ws.onopen = () => this.#send({
+      type: 'session.start', childId,
+      ...(canPhoto ? { capabilities: ['photo'] } : {}),
+      ...(resumeSessionId ? { resumeSessionId } : {})
+    });
     ws.onmessage = event => {
       if (this.#ws !== ws) return;
       if (typeof event.data === 'string') { let value; try { value = JSON.parse(event.data); } catch { return; } this.#handle(value); }
@@ -119,11 +178,28 @@ export class TeacherSession {
     ws.onclose = () => {
       if (this.#ws !== ws) return;
       this.#ws = null;
-      this.#fail(this.state.phase === 'connecting' ? '连不上小熊老师，请检查网络。' : '和小熊老师的连接断开了。');
+      const canRetry = Boolean(this.#sessionId && this.#connectArgs && this.#reconnectAttempt < RECONNECT_DELAYS_MS.length);
+      if (canRetry) {
+        const delay = RECONNECT_DELAYS_MS[this.#reconnectAttempt++];
+        this.#resetPresentation();
+        this.#set({ phase: 'connecting', notice: '网络闪了一下，正在帮小熊连回来…' });
+        this.#reconnectTimer = setTimeout(() => {
+          this.#reconnectTimer = null;
+          if (!this.#connectArgs) return;
+          this.#openSocket({ ...this.#connectArgs, resumeSessionId: this.#sessionId });
+        }, delay);
+        return;
+      }
+      this.#fail(this.state.phase === 'connecting' && !this.#sessionId ? '连不上小熊老师，请检查网络。' : '和小熊老师的连接断开了。');
     };
   }
 
   stop() {
+    clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = null;
+    this.#clearSilenceTimer();
+    this.#connectArgs = null;
+    this.#sessionId = '';
     const ws = this.#ws;
     this.#ws = null;
     try { ws?.close(); } catch { /* already closed */ }
@@ -228,7 +304,13 @@ export class TeacherSession {
     const phase = this.state.phase;
     // VAD alone is not enough: coughs, doors and other speakers can cross its level threshold.
     this.#candidatePhase = this.#response >= 0 && ['speaking', 'thinking'].includes(phase) ? phase : null;
-    if (!this.#candidatePhase) this.#interruptIfNeeded();
+    if (this.#candidatePhase && this.#voiceprintActive && phase === 'speaking') {
+      // With voiceprint on, pause playback immediately instead of waiting 1.5 s; if rejected as another voice, `#resume()` replays.
+      this.#hold();
+      this.#candidatePhase = null;
+    } else if (!this.#candidatePhase) {
+      this.#interruptIfNeeded();
+    }
     this.#set({ heard: '', notice: '', phase: 'hearing' });
     clearTimeout(this.#wordsTimer);
     this.#wordsTimer = setTimeout(() => {
@@ -313,8 +395,21 @@ export class TeacherSession {
       || (this.#held !== null && event.turn === this.#held.turn); // the reply on hold keeps arriving
     switch (event.type) {
       case 'session.ready':
+        this.#sessionId = typeof event.session_id === 'string' ? event.session_id : '';
+        this.#reconnectAttempt = 0;
         this.#wantsEnrollment = event.voiceprint?.enabled === true && event.voiceprint?.enrolled !== true;
-        this.#startAudio(Boolean(event.audio?.input), event.audio?.output?.sample_rate ?? 24000);
+        this.#voiceprintActive = event.voiceprint?.enabled === true && event.voiceprint?.enrolled === true;
+        if (event.resumed && Array.isArray(event.board)) {
+          this.onBoard?.([{ op: 'clear' }, ...event.board.map(el => ({ op: 'add', el }))]);
+        }
+        this.#startAudio(Boolean(event.audio?.input), event.audio?.output?.sample_rate ?? 24000, event.resumed === true);
+        break;
+      case 'filler':
+        if (event.response !== this.#response || this.#presenting !== null || this.#held) break;
+        if (typeof event.speech === 'string' && event.speech) {
+          this.#fillerPlaying = true;
+          this.#set({ caption: event.speech });
+        }
         break;
       case 'voiceprint.enroll.ready':
         if (phase !== 'enrolling') break;
@@ -424,9 +519,17 @@ export class TeacherSession {
   #handleAudio(frame) {
     if (frame.byteLength <= 4 || this.#response < 0) return;
     const response = (frame[0] << 8) | frame[1], index = (frame[2] << 8) | frame[3];
-    const segment = this.#segments.get(index);
-    if (response !== (this.#response & 0xffff) || !segment) return;
+    if (response !== (this.#response & 0xffff)) return;
     const pcm = frame.subarray(4);
+    if (index === 0xffff) {
+      if (this.#presenting === null && !this.#held) {
+        this.#fillerPlaying = true;
+        this.audio.play(pcm, () => { this.#fillerPlaying = false; });
+      }
+      return;
+    }
+    const segment = this.#segments.get(index);
+    if (!segment) return;
     segment.all.push(pcm); // kept so a paused segment can be said again
     if (this.#presenting === index && !this.#held) this.#schedule(pcm, segment); else segment.chunks.push(pcm);
   }
@@ -435,6 +538,10 @@ export class TeacherSession {
     switch (code) {
       case 'child_not_found': case 'session_not_started':
         this.#fail('找不到这个孩子的资料，请家长检查设置。'); break;
+      case 'guardian_consent_required':
+        this.#fail('请先让爸爸妈妈在家长端开启并同意使用小熊老师。'); break;
+      case 'daily_limit_reached':
+        this.#fail('今天和小熊一起学够时间啦，保护眼睛休息一下，明天再来吧！'); break;
       case 'teacher_model_not_configured':
         this.#fail('服务器还没有配置小熊老师的 AI 模型。'); break;
       case 'asr_not_configured':
@@ -464,9 +571,9 @@ export class TeacherSession {
     this.#set({ notice: message, looking: false, phase: 'listening' });
   }
 
-  async #startAudio(serverHears, outputRate) {
+  async #startAudio(serverHears, outputRate, resumed = false) {
     const ws = this.#ws;
-    let voiceInput = serverHears, notice = '';
+    let voiceInput = serverHears, notice = resumed ? '连回来啦，我们接着讲！' : '';
     if (serverHears && !TeacherAudio.captureSupported) {
       voiceInput = false;
       notice = window.isSecureContext ? '这个浏览器不支持麦克风，可以先打字。' : '这个地址不是 HTTPS，浏览器不让用麦克风，可以先打字。';
@@ -498,6 +605,10 @@ export class TeacherSession {
         if (['speaking', 'thinking'].includes(this.state.phase)) this.#set({ phase: 'listening' });
       }
       return;
+    }
+    if (this.#fillerPlaying) {
+      this.#fillerPlaying = false;
+      this.audio.stopPlayback();
     }
     this.#presenting = index;
     this.#started = index + 1;
