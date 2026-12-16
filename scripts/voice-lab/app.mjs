@@ -34,6 +34,7 @@ for (const [tab, section] of [['tab-record', 'record'], ['tab-label', 'label']])
       $(otherSection).hidden = otherSection !== section;
     }
     if (section === 'label') { cancelTake(); if (!finishing) closeMic(); loadCaptured(); } // the mic is off while labelling
+    else pauseRows(); // a conversation playing on the speakers must not end up in the next take
   };
 }
 
@@ -109,6 +110,10 @@ let take = null;
 /** The button or Space is down; cleared on release, so a release while the mic is still opening is not lost. */
 let pressed = false;
 const busy = () => Boolean(chunks || finishing || pressed);
+/** Space started the take under way: its release ends it, wherever the focus went meanwhile. */
+let spaceHeld = false;
+/** Stops every player on the labelling list. */
+const pauseRows = () => { for (const audio of document.querySelectorAll('#rows audio')) audio.pause(); };
 
 $('load').onclick = async () => {
   $('record-error').textContent = '';
@@ -155,7 +160,7 @@ async function startTake() {
   take = { speaker, role, prompt: prompts[index] };
   try { await openMic(); await mic.ctx.resume(); } catch (error) { pressed = false; take = null; $('rec-state').textContent = `打不开麦克风：${error.message}`; return; }
   if (!pressed) { take = null; return; } // let go (or the window lost focus) while the mic was opening
-  player.pause();
+  player.pause(); pauseRows();
   chunks = [];
   clearTimeout(takeTimer);
   takeTimer = setTimeout(() => { endTake(); $('rec-state').textContent = '一句最长 58 秒，已经自动停了。'; }, MAX_TAKE_MS);
@@ -174,28 +179,35 @@ function cancelTake() {
   $('rec-state').textContent = '没录完（窗口切走了），这句没保存，再按住说一次。';
 }
 
+/** Ends the take, then saves it; the page stays busy until the save is over, so a retake cannot overtake it on disk. */
 async function endTake() {
-  pressed = false;
+  pressed = false; spaceHeld = false;
   if (!chunks || finishing) return;
   clearTimeout(takeTimer);
   finishing = true;
   $('rec').textContent = '收尾…';
-  await new Promise(resolve => setTimeout(resolve, POST_ROLL_MS));
-  const taken = chunks, which = take; chunks = null; take = null; finishing = false;
-  resetButton();
-  if (!taken || !which) return;
-  const bytes = taken.reduce((n, c) => n + c.byteLength, 0);
-  const pcm = new Uint8Array(bytes); let at = 0;
-  for (const c of taken) { pcm.set(new Uint8Array(c.buffer), at); at += c.byteLength; }
-  if (bytes < 32000 * 0.3) { $('rec-state').textContent = '太短了，再按住说一次。'; return; }
   try {
-    await api(`/api/prompted?speaker=${encodeURIComponent(which.speaker)}&role=${which.role}&prompt=${which.prompt.id}`, { method: 'POST', body: pcm });
-  } catch (error) { $('rec-state').textContent = `没保存上：${error.message} 再录一次。`; return; }
-  which.prompt.done = true;
-  forgetTake();
-  lastTake = { speaker: which.speaker, id: which.prompt.id, url: wavUrl(pcm) };
-  $('rec-state').textContent = `保存了（${(bytes / 32000).toFixed(1)} 秒）。不满意就再录一次，会覆盖。`;
-  show();
+    await new Promise(resolve => setTimeout(resolve, POST_ROLL_MS));
+    const taken = chunks, which = take; chunks = null; take = null;
+    if ($('record').hidden) closeMic(); // moved to labelling during the post-roll: the mic goes off now
+    if (!taken || !which) return;
+    const bytes = taken.reduce((n, c) => n + c.byteLength, 0);
+    const pcm = new Uint8Array(bytes); let at = 0;
+    for (const c of taken) { pcm.set(new Uint8Array(c.buffer), at); at += c.byteLength; }
+    if (bytes < 32000 * 0.3) { $('rec-state').textContent = '太短了，再按住说一次。'; return; }
+    $('rec').textContent = '保存中…';
+    try {
+      await api(`/api/prompted?speaker=${encodeURIComponent(which.speaker)}&role=${which.role}&prompt=${which.prompt.id}`, { method: 'POST', body: pcm });
+    } catch (error) { $('rec-state').textContent = `没保存上：${error.message} 再录一次。`; return; }
+    which.prompt.done = true;
+    forgetTake();
+    lastTake = { speaker: which.speaker, id: which.prompt.id, url: wavUrl(pcm) };
+    $('rec-state').textContent = `保存了（${(bytes / 32000).toFixed(1)} 秒）。不满意就再录一次，会覆盖。`;
+    show();
+  } finally {
+    finishing = false;
+    resetButton();
+  }
 }
 
 $('rec').onpointerdown = event => { $('rec').setPointerCapture?.(event.pointerId); startTake(); };
@@ -210,8 +222,16 @@ function spaceRecords(event) {
   const focused = document.activeElement;
   return !focused || focused === document.body || focused === $('rec') || !focused.matches('input, select, textarea, button, [contenteditable]');
 }
-document.addEventListener('keydown', event => { if (spaceRecords(event)) { event.preventDefault(); if (!event.repeat) startTake(); } });
-document.addEventListener('keyup', event => { if (spaceRecords(event)) { event.preventDefault(); endTake(); } });
+document.addEventListener('keydown', event => {
+  if (!spaceRecords(event)) return;
+  event.preventDefault();
+  if (!event.repeat && !busy()) { spaceHeld = true; startTake(); }
+});
+document.addEventListener('keyup', event => {
+  if (event.code !== 'Space' || !(spaceHeld || spaceRecords(event))) return;
+  event.preventDefault();
+  endTake();
+});
 $('play').onclick = () => {
   if (!lastTake || busy()) return;
   player.pause(); player.src = lastTake.url; player.currentTime = 0;
@@ -224,6 +244,8 @@ const RESULT = { heard: '识别了', heard_nothing: '没听到字', cancelled: '
 let captured = [], shown = PAGE;
 /** What was typed but not saved yet, by file, with a revision number: kept when the list is reloaded or paged. */
 const drafts = new Map();
+/** Files whose label is being saved: a row drawn again meanwhile shows it, and the answer lands in that row. */
+const saving = new Set();
 
 async function loadCaptured() {
   $('label-error').textContent = '';
@@ -250,6 +272,7 @@ function renderCaptured() {
 function row(sentence) {
   const { meta } = sentence;
   const tr = document.createElement('tr');
+  tr.dataset.file = sentence.file;
   if (sentence.label) tr.className = 'labelled';
   const audio = Object.assign(document.createElement('audio'), { controls: true, preload: 'none', src: `/audio?file=${encodeURIComponent(sentence.file)}` });
   audio.style.width = '140px';
@@ -258,7 +281,7 @@ function row(sentence) {
   const stamp = at ? `${at.getMonth() + 1}-${at.getDate()} ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '';
   when.append(audio, document.createElement('br'), `${stamp} · ${meta.seconds ?? '?'} 秒`);
   const heard = document.createElement('td');
-  const tags = [RESULT[meta.result] ?? meta.result, meta.endpoint === 'asr' && '识别服务判断说完', meta.replying && '小熊在说话时开口',
+  const tags = [RESULT[meta.result] ?? meta.result, meta.endpoint === 'asr' && '识别服务判断说完', (meta.replyInProgress ?? meta.replying) && '小熊还在回复时开口',
     meta.voiceprint !== undefined && `声纹 ${meta.voiceprint}`, meta.voiceprintFailed && '声纹没算出来'].filter(Boolean);
   heard.append(...tags.map(text => Object.assign(document.createElement('span'), { className: 'tag', textContent: text })), document.createElement('br'), meta.text ?? meta.partial ?? '');
   const said = document.createElement('td');
@@ -269,29 +292,45 @@ function row(sentence) {
   const select = document.createElement('select');
   select.innerHTML = '<option value="child">孩子本人</option><option value="other">别人 / 电视</option>';
   select.value = draft?.speaker ?? sentence.label?.speaker ?? (meta.result === 'other_voice' ? 'other' : 'child');
-  const save = Object.assign(document.createElement('button'), { textContent: sentence.label ? '已保存' : '保存' });
+  const save = Object.assign(document.createElement('button'), { className: 'save', textContent: sentence.label && !draft ? '已保存' : '保存',
+    disabled: saving.has(sentence.file) });
   const edited = () => {
     drafts.set(sentence.file, { said: input.value, speaker: select.value, revision: (drafts.get(sentence.file)?.revision ?? 0) + 1 });
     save.textContent = '保存';
   };
   input.oninput = edited; select.onchange = edited;
   save.onclick = async () => {
-    save.disabled = true;
-    const revision = drafts.get(sentence.file)?.revision; // what is being saved; an edit meanwhile stays unsaved
+    const { file } = sentence;
+    if (saving.has(file)) return;
+    saving.add(file); save.disabled = true;
+    const revision = drafts.get(file)?.revision; // what is being saved; an edit meanwhile stays unsaved
+    // The list may be reloaded or paged while this is saving: the answer goes to the row and sentence shown then.
+    const liveRow = () => [...$('rows').children].find(r => r.dataset.file === file);
+    const liveButton = () => liveRow()?.querySelector('button.save');
     try {
-      sentence.label = await api('/api/label', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file: sentence.file, said: input.value.trim(), speaker: select.value }) });
-      if (drafts.get(sentence.file)?.revision === revision) {
-        drafts.delete(sentence.file);
-        save.textContent = '已保存'; tr.className = 'labelled';
-      } else save.textContent = '保存'; // changed while saving: the newer words still need saving
-      save.title = '';
+      const label = await api('/api/label', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file, said: input.value.trim(), speaker: select.value }) });
+      sentence.label = label;
+      const current = captured.find(s => s.file === file);
+      if (current) current.label = label;
+      const button = liveButton();
+      if (drafts.get(file)?.revision === revision) {
+        drafts.delete(file);
+        if (button) button.textContent = '已保存';
+        if (liveRow()) liveRow().className = 'labelled';
+      } else if (button) button.textContent = '保存'; // changed while saving: the newer words still need saving
+      if (button) button.title = '';
       renderCount();
       // The row stays where it is (the list does not jump while labelling); 刷新 or 只看没标的 takes it away.
     } catch (error) {
-      save.textContent = '重试保存'; save.title = error.message;
+      const button = liveButton();
+      if (button) { button.textContent = '重试保存'; button.title = error.message; }
       $('label-error').textContent = `没保存上：${error.message}`;
-    } finally { save.disabled = false; }
+    } finally {
+      saving.delete(file);
+      const button = liveButton();
+      if (button) button.disabled = false;
+    }
   };
   // Enter also picks a candidate in a Chinese input method: that one is not a save (Safari reports it as keyCode 229).
   input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) save.click(); };

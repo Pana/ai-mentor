@@ -13,7 +13,8 @@
 //   labels.json                               what was really said in each captured sentence, and who said it
 //   reports/                                  replay and voiceprint reports (they quote the children: keep them here)
 import { createServer } from 'node:http';
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,7 +26,25 @@ const { values } = parseArgs({ options: { data: { type: 'string' }, port: { type
 const root = resolve((values.data ?? join(homedir(), 'littlebear-voice-lab')).replace(/^~(?=$|\/)/, homedir()));
 // Children's voices and words: readable by this user only, whatever the umask.
 const PRIVATE_DIR = 0o700, PRIVATE_FILE = 0o600;
-const privateDir = path => { mkdirSync(path, { recursive: true, mode: PRIVATE_DIR }); chmodSync(path, PRIVATE_DIR); };
+/** A folder of the lab's own, made if missing: never a link (whose target would be chmodded and written to). */
+const privateDir = path => {
+  mkdirSync(path, { recursive: true, mode: PRIVATE_DIR });
+  if (!lstatSync(path).isDirectory()) throw new Error(`${relative(root, path) || path} is a link or a file, not a folder`);
+  chmodSync(path, PRIVATE_DIR);
+};
+/** Whether a path is free to write: absent, or a regular file (not a link). */
+const plainOrAbsent = path => { const info = lstatSync(path, { throwIfNoEntry: false }); return !info || info.isFile(); };
+/** Writes a whole file by way of a new temporary one (0600, made exclusively), renamed over: a link there is replaced, not followed. */
+const replaceFile = (path, content) => {
+  const temporary = `${path}.${randomBytes(4).toString('hex')}.tmp`;
+  try { writeFileSync(temporary, content, { mode: PRIVATE_FILE, flag: 'wx' }); renameSync(temporary, path); }
+  finally { rmSync(temporary, { force: true }); }
+};
+/** Appends a line to a file that is not a link (O_NOFOLLOW). */
+const appendLine = (path, line) => {
+  const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, PRIVATE_FILE);
+  try { writeSync(fd, line); } finally { closeSync(fd); }
+};
 const FOLDERS = ['prompted', 'captured', 'reports'];
 const FILES = ['labels.json', 'replay.json'];
 const MARKER = '.littlebear-voice-lab';
@@ -36,6 +55,9 @@ const MARKER = '.littlebear-voice-lab';
  * tightened, including what an older version or an unpacked download left readable by others; links are left alone.
  */
 function prepare() {
+  const refuse = why => { console.error(why); process.exit(2); };
+  const rootInfo = lstatSync(root, { throwIfNoEntry: false });
+  if (rootInfo && !rootInfo.isDirectory()) refuse(`${root} 是一个链接或文件，不是目录。换一个目录：--data <新目录>`);
   const own = new Set([...FOLDERS, ...FILES, MARKER]);
   const present = existsSync(root) ? readdirSync(root) : [];
   const foreign = present.filter(name => !own.has(name) && !name.startsWith('labels.json.') && name !== '.DS_Store');
@@ -43,11 +65,15 @@ function prepare() {
     console.error(`${root} 里已经有别的东西（${foreign.slice(0, 3).join('、')}…），不是声音实验室自己的目录。换一个空目录：--data <新目录>`);
     process.exit(2);
   }
+  // The lab's own folders and files must be what they say: a link among them could point anywhere.
+  const linked = [...FOLDERS, ...FILES, MARKER].filter(name => lstatSync(join(root, name), { throwIfNoEntry: false })?.isSymbolicLink());
+  if (linked.length) refuse(`${root} 里的 ${linked.join('、')} 是链接。把它换成真正的目录或文件再启动。`);
   privateDir(root);
-  writeFileSync(join(root, MARKER), '小熊老师声音实验室的数据目录\n', { mode: PRIVATE_FILE });
+  if (!existsSync(join(root, MARKER))) writeFileSync(join(root, MARKER), '小熊老师声音实验室的数据目录\n', { mode: PRIVATE_FILE, flag: 'wx' });
   const tighten = dir => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
+      // Dirents describe the entry itself: a link is neither, so it is never followed or chmodded.
       if (entry.isDirectory()) { chmodSync(full, PRIVATE_DIR); tighten(full); } else if (entry.isFile()) chmodSync(full, PRIVATE_FILE);
     }
   };
@@ -77,9 +103,17 @@ function labFile(relative_, folder, extension) {
   return { file: relative(root, full), full };
 }
 const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
-const writeJson = (path, value) => { writeFileSync(`${path}.tmp`, `${JSON.stringify(value, null, 2)}\n`, { mode: PRIVATE_FILE }); renameSync(`${path}.tmp`, path); };
-// labels.json.tmp is the one in-progress write; it sits beside labels.json in the data folder.
+const writeJson = (path, value) => replaceFile(path, `${JSON.stringify(value, null, 2)}\n`);
 const labelsPath = join(root, 'labels.json');
+
+/**
+ * A reader keeps the role they were first recorded with: the voiceprint curve enrolls children only, so a parent
+ * recorded as a child (or the other way) would skew it. A reader in the wrong role is recorded under a new name.
+ */
+function roleClash(speaker, role) {
+  const earlier = promptedIndex().find(row => speakerId(row.speaker) === speaker && row.role && row.role !== role);
+  return earlier ? `${speaker} 之前是按${earlier.role === 'adult' ? '大人' : '孩子'}录的。换回原来的身份，或者用一个新名字重录` : null;
+}
 
 /** Every prompted recording, from prompted/index.jsonl (later lines for the same file win). */
 export function promptedIndex(base = root) {
@@ -113,7 +147,8 @@ export function capturedList(base = root) {
 }
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
-  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+  // No other page may show the lab in a frame and have its clicks land on the lab's buttons.
+  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY' });
   res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
 }
 
@@ -164,6 +199,7 @@ export const server = createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/info') return send(res, 200, { root });
     if (req.method === 'GET' && url.pathname === '/api/prompts') {
       const speaker = speakerId(url.searchParams.get('speaker')), role = url.searchParams.get('role') === 'adult' ? 'adult' : 'child';
+      if (roleClash(speaker, role)) return send(res, 409, { error: roleClash(speaker, role) });
       const done = new Set(promptedIndex().filter(row => speakerId(row.speaker) === speaker).map(row => row.prompt));
       return send(res, 200, { root, prompts: promptsFor(role).map(p => ({ ...p, done: done.has(p.id) })) });
     }
@@ -171,16 +207,18 @@ export const server = createServer(async (req, res) => {
       const speaker = speakerId(url.searchParams.get('speaker')), role = url.searchParams.get('role') === 'adult' ? 'adult' : 'child';
       const prompt = PROMPTS.find(p => p.id === url.searchParams.get('prompt'));
       if (!SPEAKER.test(speaker) || !prompt) return send(res, 400, { error: 'bad speaker or prompt' });
+      if (roleClash(speaker, role)) return send(res, 409, { error: roleClash(speaker, role) });
       const pcm = await body(req, MAX_UPLOAD);
       if (!pcm) return send(res, 413, { error: `一句最长 ${MAX_UPLOAD / 32_000} 秒` });
       if (pcm.length < 3200 || pcm.length % 2) return send(res, 400, { error: 'too short' });
       const file = join('prompted', speaker, `${prompt.id}.wav`);
+      privateDir(join(root, 'prompted'));
       privateDir(dirname(join(root, file)));
-      writeFileSync(`${join(root, file)}.tmp`, Buffer.concat([wavHeader(pcm.length), pcm]), { mode: PRIVATE_FILE });
-      renameSync(`${join(root, file)}.tmp`, join(root, file));
+      if (!plainOrAbsent(join(root, file)) || !plainOrAbsent(join(root, 'prompted', 'index.jsonl'))) return send(res, 400, { error: 'not a plain file' });
+      replaceFile(join(root, file), Buffer.concat([wavHeader(pcm.length), pcm]));
       const row = { file, speaker, role, prompt: prompt.id, kind: prompt.kind, said: prompt.said, keywords: prompt.keywords ?? [],
         ...(prompt.before ? { before: prompt.before } : {}), ...(prompt.after ? { after: prompt.after } : {}), seconds: +(pcm.length / 32_000).toFixed(2), recordedAt: new Date().toISOString() };
-      appendFileSync(join(root, 'prompted', 'index.jsonl'), `${JSON.stringify(row)}\n`, { mode: PRIVATE_FILE });
+      appendLine(join(root, 'prompted', 'index.jsonl'), `${JSON.stringify(row)}\n`);
       return send(res, 200, row);
     }
     if (req.method === 'GET' && url.pathname === '/api/captured') return send(res, 200, { root, sentences: capturedList() });

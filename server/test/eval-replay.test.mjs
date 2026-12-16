@@ -8,8 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { createApi } from '../src/api.mjs';
 import { createGateway } from '../src/gateway.mjs';
 import { wavHeader } from '../src/recordings.mjs';
-import { labSamples, readWav, speechBounds, vadSegments } from '../eval/audio-tools.mjs';
-import { cell, failedRow, passes, replayOne, summarize } from '../eval/replay.mjs';
+import { labSamples, readWav, speechBounds, vadSegments, writePrivateReport } from '../eval/audio-tools.mjs';
+import { cell, failedRow, passes, replayOne, safeTarget, summarize } from '../eval/replay.mjs';
 import { checkedPart, curve, curveReport, scoreTrials, sentencesOf } from '../eval/voiceprint-curve.mjs';
 
 const bootstrapToken = 'bootstrap-token-for-tests-0123456789';
@@ -159,9 +159,8 @@ test('replay: a sentence is sent as a tablet would, scored, and timed from the r
   assert.deepEqual(hung.incomplete, ['第 1 句没有识别结果'], 'a timeout is not a result');
 
   // The connection drops while the recording is being sent: an error at once, not a timeout or a pass.
-  const sockets = new Set();
-  server.on('upgrade', (req, socket) => sockets.add(socket));
-  setTimeout(() => { for (const socket of sockets) socket.destroy(); }, 300);
+  // Cut 300 ms after this connection exists, however long the upgrade took.
+  server.once('upgrade', (req, socket) => setTimeout(() => socket.destroy(), 300));
   const cutOff = await replayOne(noiseSample, { ...options, timeoutMs: 60_000 });
   assert.match(cutOff.error ?? '', /connection/);
   assert.equal(cutOff.pass, false);
@@ -214,7 +213,11 @@ test('replay: what each kind must contain to pass', () => {
   assert.equal(passes(result(pause, '三十八加二十七等于六十五')), true);
   assert.equal(passes(result(pause, '六十五')), false, 'the words before the pause were lost');
   assert.equal(passes(result(pause, '三十八加二十七等于')), false, 'the words after the pause were lost');
-  assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '' }, '')), true, 'labelled blank: nobody spoke');
+  assert.equal(passes({ ...result({ kind: 'asr', source: 'captured', said: '' }, ''), ends: [] }), true, 'labelled blank: nobody spoke, nothing sent');
+  assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '' }, '')), false, 'nobody spoke, yet a sentence was sent');
+  assert.equal(passes(result({ kind: 'short', said: '对' }, '不对')), false, '不对 is not 对');
+  assert.equal(passes({ ...result({ kind: 'short', said: '十五' }, '十五'), finals: [{ turn: 1, text: '十' }, { turn: 2, text: '五' }], heard: '十五' }), false,
+    'an answer split over two sentences');
   assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '' }, '嗯')), false);
   assert.equal(passes(result({ kind: 'asr', source: 'captured', said: '嗯' }, '嗯')), true, 'a spoken 嗯 is speech');
 });
@@ -300,4 +303,49 @@ test('voiceprint curve: enroll each child from three sentences, score everyone e
   assert.match(loose, /\| 0\.60 \|.*\| 能通过 \|/);
   assert.match(loose, /\| 0\.65 \|.*\| 会失败 \|/);
   assert.doesNotMatch(loose, /SPEAKER_THRESHOLD=0\.(6[5-9]|[7-9])/);
+});
+
+test('replay and lab files: plain connections only to this Mac; odd metadata and linked folders are not trusted', async t => {
+  assert.deepEqual(['ws://127.0.0.1:8787/v1/teacher', 'http://localhost:8787', 'wss://example.test/v1/teacher', 'ws://192.0.2.1/v1/teacher',
+    'http://example.test', 'nonsense'].map(safeTarget), [true, true, true, false, false, false]);
+
+  const root = lab(t, [{ speaker: 'kid1', prompt: 'noise-01', kind: 'noise', pcm: audio([[300, false]]) }]);
+  const child = randomUUID();
+  mkdirSync(join(root, 'captured', child, '2026-12-01'), { recursive: true });
+  const pcm = audio([[1000, true]]);
+  const labels = {};
+  for (const [name, meta] of [['a', { checkedBytes: 31_999 }], ['b', { checkedBytes: 10 ** 9 }], ['c', null], ['d', { checkedBytes: 3200 }]]) {
+    const file = join('captured', child, '2026-12-01', `${name}.wav`);
+    writeFileSync(join(root, file), Buffer.concat([wavHeader(pcm.length), pcm]));
+    writeFileSync(join(root, file.replace('.wav', '.json')), JSON.stringify(meta));
+    labels[file] = { speaker: 'child', said: '我会了' };
+  }
+  labels['captured/nothing.wav'] = null;
+  writeFileSync(join(root, 'labels.json'), JSON.stringify(labels));
+  const samples = labSamples(root).filter(s => s.source === 'captured');
+  assert.deepEqual(samples.map(s => [s.file.slice(-5), s.checkedBytes ?? null]), [['a.wav', null], ['b.wav', null], ['c.wav', null], ['d.wav', 3200]],
+    'only a whole-sample count inside the audio is used');
+  assert.ok(samples.every(s => s.path.startsWith(root)), 'the path read is the one checked');
+  writeFileSync(join(root, 'labels.json'), 'null');
+  assert.deepEqual(labSamples(root).filter(s => s.source === 'captured').length, 0);
+
+  const elsewhere = mkdtempSync(join(tmpdir(), 'littlebear-elsewhere-'));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  symlinkSync(elsewhere, join(root, 'reports'));
+  assert.throws(() => writePrivateReport(root, 'x', { md: 'hi' }), /not a folder of its own/);
+});
+
+test('replay: a malformed frame fails that recording only', async t => {
+  const { WebSocketServer } = await import('ws').catch(() => ({}));
+  if (!WebSocketServer) { t.skip('ws not installed'); return; }
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  t.after(() => wss.close());
+  await once(wss, 'listening');
+  wss.on('connection', socket => socket.on('message', data => {
+    if (String(data).includes('session.start')) { socket.send(JSON.stringify({ type: 'session.ready' })); setTimeout(() => socket.send(Buffer.from([1])), 50); }
+  }));
+  const root = lab(t, [{ speaker: 'kid1', prompt: 'noise-01', kind: 'noise', pcm: audio([[600, false]]) }]);
+  const result = await replayOne(labSamples(root)[0], { url: `ws://127.0.0.1:${wss.address().port}`, token: 't', childId: 'c', speed: 8 });
+  assert.match(result.error ?? '', /bad frame/);
+  assert.equal(result.pass, false);
 });

@@ -87,7 +87,7 @@ ssh <服务器> 'cd <server 目录> && tar czf - -C data recordings' > ~/recordi
 mkdir -p ~/littlebear-voice-lab/captured && tar xzf ~/recordings.tgz -C ~/littlebear-voice-lab/captured --strip-components=1
 ```
 
-下载完可以在 iPhone 上点“删除全部录音”，服务器上就不留了。
+下载完可以在 iPhone 上点“删除全部录音”，服务器上就不留了。**下载到 Mac 上的副本不会跟着服务器到期删除，也不会因为 iPhone 上的“删除全部录音”而删除**：测试用完、或者家长要求删除时，手动删掉 `~/recordings.tgz`、`~/littlebear-voice-lab/captured/` 下那个孩子的目录、`labels.json` 里对应的标注和 `reports/` 里的报告。
 
 **2. 按提示读句子（声音实验室）**：
 

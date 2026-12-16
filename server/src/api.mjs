@@ -664,9 +664,9 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
   // removed on the day `days` days after; DELETE removes them all now (the setting stays as it is). The setting, what is
   // kept, and deleting both work also after the server turned the feature off, so a parent can still say no before it
   // is turned on again.
-  const recordingState = childId => {
+  const recordingState = async childId => {
     const row = q('SELECT enabled FROM teacher_recording_settings WHERE child_id = ?').get(childId);
-    const kept = recordings ? recordings.stats(childId) : { sentences: 0, bytes: 0, oldestDay: null };
+    const kept = recordings ? await recordings.stats(childId) : { sentences: 0, bytes: 0, oldestDay: null };
     return { available: Boolean(recordings?.enabled), enabled: !!row?.enabled, days: recordings?.days ?? 0, ...kept };
   };
   route('GET', '/v1/children/:id/recordings', PARENT, ({ familyId, params }) => recordingState(childIn(familyId, params.id).id));
@@ -1298,9 +1298,13 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       .run(voiceprint.seal(embedding, childId), iso(), iso(), childId, familyId).changes > 0;
   }
 
-  /** Whether this child's conversation audio is saved now: the server allows it and a parent turned it on. */
-  function recordingFor(childId) {
-    return Boolean(recordings?.enabled && q('SELECT enabled FROM teacher_recording_settings WHERE child_id = ?').get(childId)?.enabled);
+  /**
+   * Whether this child's conversation audio is saved now: the server allows it and a parent of this family turned it on.
+   * Asked by family too: a conversation keeps its child after the child is deleted, and the id may be used again.
+   */
+  function recordingFor(familyId, childId) {
+    return Boolean(recordings?.enabled && q(`SELECT s.enabled FROM teacher_recording_settings s JOIN children c ON c.id = s.child_id
+      WHERE s.child_id = ? AND c.family_id = ?`).get(childId, familyId)?.enabled);
   }
 
   return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, recordingFor, recordings, close };

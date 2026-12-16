@@ -178,8 +178,9 @@ npm start
 | `SPEAKER_MODEL` | 可选。声纹模型文件路径，默认 `$DATA_DIR/models/speaker-campplus.onnx`；文件不存在时声纹功能关闭 |
 | `VOICEPRINT_KEY` | 开声纹必填。加密存储声纹的密钥，32 字节（64 位十六进制或 base64），生成：`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`。换了它，所有孩子要重新录声纹 |
 | `SPEAKER_THRESHOLD` | 声纹相似度阈值 0–1，默认 `0.5`；调低放进来的更多。`TEACHER_LOG=1` 时日志打出每句的分数 |
-| `TEACHER_RECORDINGS_DAYS` | 测试用：保存对话录音的天数，不设或 `0` 为关。设了以后家长在 iPhone 上按孩子打开，每句话存成 `<录音目录>/<孩子>/<日期>/*.wav` 加识别结果 `.json`，单个孩子最多 1 GB。每天的到期日在存的时候定下（同一天取最早的；之后调大或关掉不延长，调小马上生效），到期那天删。家长关掉开关、删除录音或删除孩子时，正在说的那句也不存。服务器关掉后，已存的仍能在 iPhone 上看到和删除，家长打开过的开关也还能关掉。用法和评测见 docs/releases/phase1.md |
+| `TEACHER_RECORDINGS_DAYS` | 测试用：保存对话录音的天数，不设或 `0` 为关。设了以后家长在 iPhone 上按孩子打开，每句话存成 `<录音目录>/<孩子>/<日期>/*.wav` 加识别结果 `.json`，单个孩子最多 1 GB、2 万句，所有孩子合计最多 `TEACHER_RECORDINGS_MAX_GB`（默认 10 GB）、20 万句。每天的到期日在存的时候定下（同一天取最早的；之后调大或关掉不延长，调小马上生效），到期那天删。家长关掉开关、删除录音或删除孩子时，正在说的那句也不存。服务器关掉后，已存的仍能在 iPhone 上看到和删除，家长打开过的开关也还能关掉。用法和评测见 docs/releases/phase1.md |
 | `TEACHER_RECORDINGS_DIR` | 对话录音放在哪，默认 `DATA_DIR/recordings`。目录只有服务的用户能读（0700，文件 0600）；数据库备份请排除它 |
+| `TEACHER_RECORDINGS_MAX_GB` | 所有孩子的对话录音合计最多多少 GB，默认 10；超过后新的句子不存，对话照常 |
 | `POEMS_MODEL_NAME` | 讲古诗用的模型 ID，默认 `MODEL_NAME` |
 | `POEMS_DB` | 诗库文件，默认 `DATA_DIR/poems.db` |
 | `POEMS_TTS_SPEAKER` | 读古诗用的音色，默认 `VOLC_TTS_SPEAKER` |

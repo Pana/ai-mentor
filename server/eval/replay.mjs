@@ -16,7 +16,8 @@
 //   PARENT_BOOTSTRAP_TOKEN=… node eval/replay.mjs --setup http://127.0.0.1:8787
 //     makes a device and a test child 回放测试 (voiceprint and recording off) and keeps them in <lab>/replay.json
 //   node eval/replay.mjs --upload [--lab ~/littlebear-voice-lab] [--kind pause] [--source prompted] [--limit 20] [--full]
-//     (or REPLAY_TOKEN=… --child <id> --url ws://…/v1/teacher for another server and child)
+//     (or REPLAY_TOKEN=… --child <id> --url wss://…/v1/teacher for another server and child)
+// Tokens and audio go over plain http:// or ws:// only to this Mac; any other server needs https:// or wss://.
 //
 // The report quotes what was said, so it is written to <lab>/reports, never to the repo.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,7 +31,15 @@ import { CHUNK_MS, chunksOf, isMain, labSamples, levelOfChunk, percentile, PRERO
   writePrivateReport } from './audio-tools.mjs';
 import { cer, corpusCer, keywordHits, normalize } from './text-score.mjs';
 
-const LEAD_MS = 600, TRAIL_MS = 2500;
+const LEAD_MS = 600, TRAIL_MS = 2500, OPEN_MS = 10_000;
+
+/** Whether a URL may carry a token or a child's voice: encrypted, or to this machine only. */
+export function safeTarget(value) {
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  if (url.protocol === 'https:' || url.protocol === 'wss:') return true;
+  return (url.protocol === 'http:' || url.protocol === 'ws:') && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (predicate, ms) => { const end = Date.now() + ms; while (!predicate()) { if (Date.now() > end) return false; await sleep(5); } return true; };
@@ -89,9 +98,12 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
   };
   const latestTurnWithWords = () => [...turns.values()].reverse().find(record => hasWords(record.final?.text));
 
+  /** A frame the protocol does not allow: the recording fails as a lost connection, the run goes on. */
+  const broken = what => { lost ??= `bad frame from the server (${what})`; try { ws.close(); } catch { /* closed */ } };
   ws.onmessage = ({ data }) => {
     if (typeof data !== 'string') {
-      // Audio frames start with the reply's number (2 bytes, big-endian).
+      // Audio frames start with the reply's number (2 bytes, big-endian), then the segment's.
+      if (!(data instanceof ArrayBuffer) || data.byteLength < 4) return broken('short audio');
       const response = new DataView(data).getUint16(0);
       const record = turns.get(responses.get(response));
       if (record && record.firstAudio === undefined) {
@@ -102,7 +114,9 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
       }
       return;
     }
-    const event = JSON.parse(data);
+    let event;
+    try { event = JSON.parse(data); } catch { return broken('not JSON'); }
+    if (event === null || typeof event !== 'object' || typeof event.type !== 'string') return broken('no type');
     switch (event.type) {
       case 'session.ready': ready = true; break;
       case 'input.transcript.partial': if (speaking && hasWords(event.text)) wordsInSentence = true; break;
@@ -139,11 +153,14 @@ export async function replayOne(sample, { url, token, childId, speed = 1, full =
   };
   try {
     let finished = false;
+    let opening;
     await new Promise((resolve, reject) => {
+      // A server that takes the connection but never finishes the upgrade fails this recording, not the run.
+      opening = setTimeout(() => { lost ??= 'connection did not open'; reject(new Error('connection did not open in time')); try { ws.close(); } catch { /* closed */ } }, OPEN_MS);
       ws.onopen = resolve;
       ws.onerror = () => { lost ??= 'connection error'; reject(new Error('could not connect')); };
       ws.onclose = event => { if (!finished) lost ??= `connection closed (${event.code})`; reject(new Error(`closed ${event.code}`)); };
-    });
+    }).finally(() => clearTimeout(opening));
     const gone = () => { if (lost) throw new Error(lost); };
     send({ type: 'session.start', childId });
     await until(() => ready || sessionError || lost, 10_000);
@@ -238,17 +255,28 @@ const silent = result => result.kind === 'noise' || (result.source === 'captured
 /** What a heard recording must contain to pass, by kind; missing ones are listed in the report. */
 export function required(result) {
   if (result.kind === 'pause') return [...(result.before ?? []), ...(result.after ?? [])];
-  if (result.kind === 'short' && result.source === 'prompted') return [result.said]; // the answer itself: 十六 is not 十五
   if (result.kind === 'asr' && result.source === 'prompted') return result.keywordList ?? [];
   return [];
 }
+
+/**
+ * A prompted short answer is heard right when one sentence was heard and it is the answer itself, whole: 十六 is not
+ * 十五, and 不对 is not 对.
+ */
+const shortAnswer = result => result.kind === 'short' && result.source === 'prompted';
+const heardShort = result => {
+  const spoken = result.finals.filter(f => hasWords(f.text));
+  return spoken.length === 1 && normalize(spoken[0].text) === normalize(result.said);
+};
 
 /** Whether a recording did what its kind is for; one that did not finish (error, timeout) never passes. */
 export function passes(result) {
   if (result.error || result.errors.length || result.incomplete.length) return false;
   const words = result.finals.filter(f => hasWords(f.text)).length;
-  if (silent(result)) return words === 0;
+  // Nobody spoke: nothing may be sent as a sentence at all, even one the recognizer then found empty.
+  if (silent(result)) return result.ends.length === 0 && words === 0;
   if (words < 1) return false;
+  if (shortAnswer(result)) return heardShort(result);
   // A pause must stay one turn, holding words from both sides of it.
   if (result.kind === 'pause' && (result.ends.length !== 1 || words !== 1)) return false;
   return keywordHits(required(result), result.heard).missed.length === 0;
@@ -265,8 +293,9 @@ function failureNote(result) {
   if (result.rejected) return '声纹拒绝';
   if (result.cancels) return '没有字被丢掉';
   if (result.kind === 'pause' && result.ends.length > 1) return `一句被切成了 ${result.ends.length} 句`;
-  if (!result.finals.some(f => hasWords(f.text))) return silent(result) ? '' : '没识别出字';
-  if (silent(result)) return '没人说话却识别出了字';
+  if (silent(result)) return result.finals.some(f => hasWords(f.text)) ? '没人说话却识别出了字' : result.ends.length ? `没人说话却送出了 ${result.ends.length} 句` : '';
+  if (!result.finals.some(f => hasWords(f.text))) return '没识别出字';
+  if (shortAnswer(result) && !heardShort(result)) return `答案不对：应为“${result.said}”`;
   const missed = keywordHits(required(result), result.heard).missed;
   if (missed.length) return `缺了：${missed.join('、')}`;
   return '';
@@ -279,7 +308,7 @@ const KIND_NAMES = { asr: '识别', pause: '停顿', short: '短答', noise: '�
 /** The report: one table by kind, latency percentiles, then each recording that failed. */
 export function summarize(results, { title = '语音回放评测' } = {}) {
   const lines = [`# ${title}`, '', `共 ${results.length} 条录音。`, '', '## 按类别', '',
-    '| 类别 | 条数 | 通过 | 字错误率 | 关键词 | 一句被切成几句 | 当成一句话的噪音 |', '|---|---|---|---|---|---|---|'];
+    '| 类别 | 条数 | 通过 | 字错误率 | 关键词 | 一句被切成几句 | 没人说话却送出句子 | 没人说话却识别出字 |', '|---|---|---|---|---|---|---|---|'];
   const kinds = [...new Set(results.map(r => r.kind))];
   for (const kind of kinds) {
     const group = results.filter(r => r.kind === kind);
@@ -287,8 +316,9 @@ export function summarize(results, { title = '语音回放评测' } = {}) {
     const keywords = spoken.flatMap(r => [...(r.keywords?.found ?? []).map(() => 1), ...(r.keywords?.missed ?? []).map(() => 0)]);
     const split = spoken.filter(r => r.ends.length > 1).length;
     const quiet = group.filter(silent);
-    const noiseTurns = quiet.length ? quiet.filter(r => r.finals.some(f => hasWords(f.text))).length : null;
-    lines.push(`| ${KIND_NAMES[kind] ?? kind} | ${group.length} | ${pct(group.filter(r => r.pass).length, group.length)} | ${spoken.length ? `${(corpusCer(spoken.map(r => ({ said: r.said, heard: r.heard }))) * 100).toFixed(1)}%` : '—'} | ${keywords.length ? pct(keywords.filter(Boolean).length, keywords.length) : '—'} | ${spoken.length ? `${split} / ${spoken.length}` : '—'} | ${noiseTurns === null ? '—' : `${noiseTurns} / ${quiet.length}`} |`);
+    const noiseSent = quiet.length ? quiet.filter(r => r.ends.length > 0).length : null;
+    const noiseWords = quiet.length ? quiet.filter(r => r.finals.some(f => hasWords(f.text))).length : null;
+    lines.push(`| ${KIND_NAMES[kind] ?? kind} | ${group.length} | ${pct(group.filter(r => r.pass).length, group.length)} | ${spoken.length ? `${(corpusCer(spoken.map(r => ({ said: r.said, heard: r.heard }))) * 100).toFixed(1)}%` : '—'} | ${keywords.length ? pct(keywords.filter(Boolean).length, keywords.length) : '—'} | ${spoken.length ? `${split} / ${spoken.length}` : '—'} | ${noiseSent === null ? '—' : `${noiseSent} / ${quiet.length}`} | ${noiseWords === null ? '—' : `${noiseWords} / ${quiet.length}`} |`);
   }
   const timed = results.filter(r => r.feltMs !== undefined);
   lines.push('', '## 延迟（从真正说完算起）', '', `有回复声音的 ${timed.length} 条。说完判断由麦克风还是识别服务做出：${timed.filter(r => r.endpointBy === 'mic').length} / ${timed.filter(r => r.endpointBy === 'asr').length}。${results.some(r => r.latencyNote) ? `最后说的话没被送出、不计延迟的：${results.filter(r => r.latencyNote).length} 条。` : ''}`, '',
@@ -317,6 +347,7 @@ if (isMain(import.meta)) {
   const saved = join(root, 'replay.json');
   if (values.setup) {
     const base = values.setup.replace(/\/$/, '');
+    if (!safeTarget(base)) { console.error('The bootstrap token goes over http:// only to this Mac (localhost); use https:// for another server.'); process.exit(2); }
     const call = async (method, path, token, body) => {
       // `redirect: 'error'`: the bootstrap token in the body must not follow a redirect to another host.
       const response = await fetch(`${base}${path}`, { method, redirect: 'error', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
@@ -334,7 +365,7 @@ if (isMain(import.meta)) {
       writeFileSync(temporary, `${JSON.stringify({ url: `${base.replace(/^http/, 'ws')}/v1/teacher`, token: deviceToken, childId }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
       renameSync(temporary, saved);
     } finally { rmSync(temporary, { force: true }); }
-    console.log(`Ready: ${saved}. Now run: node eval/replay.mjs`);
+    console.log(`Ready: ${saved}.\nOnce the families whose recordings you replay agreed to the upload: npm run eval:replay -- --upload`);
     process.exit(0);
   }
   if (!values.upload) {
@@ -351,6 +382,7 @@ if (isMain(import.meta)) {
   }
   const token = process.env.REPLAY_TOKEN ?? stored.token, childId = values.child ?? stored.childId;
   values.url ??= stored.url ?? 'ws://127.0.0.1:8787/v1/teacher';
+  if (!safeTarget(values.url)) { console.error(`${values.url}: a child's voice and the token go over ws:// only to this Mac; use wss:// for another server.`); process.exit(2); }
   if (!token || !childId) { console.error('Run --setup http://127.0.0.1:8787 first, or set REPLAY_TOKEN and --child.'); process.exit(2); }
   let samples = labSamples(root).filter(s => (!values.kind || s.kind === values.kind) && (!values.source || s.source === values.source));
   samples = samples.filter(s => s.source === 'prompted' || s.speaker === 'child'); // another person's captured sentence is for the voiceprint

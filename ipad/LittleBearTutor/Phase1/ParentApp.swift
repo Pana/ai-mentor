@@ -1236,6 +1236,7 @@ struct RecordingSection: View {
     @State private var busy = false
     @State private var request: Task<Void, Never>?
     @State private var confirmingDelete = false
+    @State private var confirmingOn = false
 
     var body: some View {
         Group {
@@ -1243,9 +1244,16 @@ struct RecordingSection: View {
             if let state, state.available || state.enabled || state.sentences > 0 {
                 Section {
                     if state.available || state.enabled {
-                        Toggle("保存\(name)和小熊老师的对话录音", isOn: Binding(get: { saving ?? state.enabled }, set: { on in save(on) }))
+                        // Turning it on is asked again, on its own (the editor's Cancel does not undo it); turning it off is at once.
+                        Toggle("保存\(name)和小熊老师的对话录音", isOn: Binding(get: { saving ?? state.enabled }, set: { on in if on { confirmingOn = true } else { save(false) } }))
                             // With the feature off on the server, the switch can only be turned off.
                             .disabled(busy || (!state.available && !(saving ?? state.enabled)))
+                            .confirmationDialog("开始保存\(name)和小熊老师的对话录音？", isPresented: $confirmingOn, titleVisibility: .visible) {
+                                Button("开始保存") { save(true) }
+                                Button("取消", role: .cancel) {}
+                            } message: {
+                                Text("马上生效，不用再点“保存”。每句话的录音和识别出的文字存在服务器上，到期自动删除；随时可以回来关掉或删除。")
+                            }
                     }
                     if !state.available {
                         Text("服务器已经关掉了录音功能，现在不会保存新的录音。").foregroundStyle(Color.ink2)
@@ -1260,7 +1268,7 @@ struct RecordingSection: View {
                         }
                 } header: { Text("对话录音（测试用）") } footer: {
                     if state.available {
-                        Text("打开后，\(name)对小熊老师说的每一句话都会保存在服务器上：录音，加上识别出的文字。旁边其他人说的话也可能被录进去，即使声纹没让小熊回答他们。每天的录音存满 \(state.days) 天，到期那天自动删除，用来测试和改进识别、判断说完和声纹。请只在自己家测试时打开；随时可以关掉或删除。")
+                        Text("打开后，\(name)对小熊老师说的每一句话都会保存在服务器上：录音，加上识别出的文字。旁边其他人说的话也可能被录进去，即使声纹没让小熊回答他们。每天的录音存满 \(state.days) 天，到期那天自动删除，用来测试和改进识别、判断说完和声纹。测试时录音会下载到开发者的电脑上回放：那份副本不会跟着到期或这里的删除一起删掉，要删请直接告诉开发者。请只在自己家测试时打开；随时可以关掉或删除。")
                     } else if state.enabled {
                         Text("这里还记着你同意过保存录音。关掉后，服务器以后重新打开录音功能也不会录\(name)。之前存的录音到期那天自动删除，也可以现在就删掉。")
                     } else {
@@ -1281,6 +1289,12 @@ struct RecordingSection: View {
     /// A server without this feature answers 404: then there is nothing to show. Any other failure offers a retry.
     private func load() async {
         loadFailed = false
+        // A change sent from an editor closed meanwhile is still on its way: show what it leaves, not what was before.
+        if store.recordingsChanging(childID) {
+            busy = true
+            await store.recordingsSettled(childID)
+            busy = false
+        }
         do { state = try await store.recordings(childID); unsure = false } catch APIError.notFound { state = nil } catch { loadFailed = state == nil }
     }
 
@@ -1292,12 +1306,12 @@ struct RecordingSection: View {
 
     /// A failed call may still have changed the server (the answer can be lost after it was saved): the switch then
     /// shows what the server says now, or, when that cannot be read either, that it is unknown.
-    private func run(_ call: @escaping () async throws -> RecordingState) {
+    private func run(_ call: @escaping @MainActor () async throws -> RecordingState) {
         guard !busy else { saving = nil; return }
         busy = true
         request = Task {
             do {
-                state = try await call()
+                state = try await store.changeRecordings(childID, call)
             } catch {
                 store.errorMessage = error.localizedDescription
                 do { state = try await store.recordings(childID) } catch { state = nil; loadFailed = true; unsure = true }

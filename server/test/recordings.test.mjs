@@ -53,7 +53,7 @@ test('recordings: off without days; kept, counted, cut at the limit, swept by da
   const long = recordings.start(child, { session: 's', n: 3 });
   for (let i = 0; i < MAX_SECONDS + 5; i++) long.push(new Uint8Array(32_000));
   await long.finish({ result: 'heard' });
-  const stats = recordings.stats(child);
+  const stats = await recordings.stats(child);
   assert.equal(stats.sentences, 2);
   assert.equal(stats.oldestDay, '2026-12-01');
   assert.ok(stats.bytes > MAX_SECONDS * 32_000 && stats.bytes < (MAX_SECONDS + 2) * 32_000, 'a long sentence is cut at the limit');
@@ -79,7 +79,7 @@ test('recordings: off without days; kept, counted, cut at the limit, swept by da
   await again.finish({ result: 'heard' });
   assert.equal(restarted.remove(child), 1);
   assert.equal(existsSync(join(dir, child)), false);
-  assert.deepEqual(restarted.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
+  assert.deepEqual(await restarted.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
 });
 
 const key = Buffer.alloc(32, 7);
@@ -148,11 +148,11 @@ async function setup(t, { days = 14 } = {}) {
     return files(join(dataDir, 'recordings', childId)).filter(name => name.endsWith('.json'))
       .map(name => JSON.parse(readFileSync(join(dataDir, 'recordings', childId, name), 'utf8')));
   };
-  return { connect, call, parent, childId, dataDir, saved, settle };
+  return { connect, call, parent, childId, dataDir, saved, settle, api };
 }
 
 test('recordings: the parent turns it on per child; each sentence is kept with what became of it', async t => {
-  const { connect, call, parent, childId, saved, settle, dataDir } = await setup(t);
+  const { connect, call, parent, childId, saved, settle, dataDir, api } = await setup(t);
   assert.deepEqual(await call('GET', `/v1/children/${childId}/recordings`, parent),
     { available: true, enabled: false, days: 14, sentences: 0, bytes: 0, oldestDay: null });
 
@@ -215,8 +215,12 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   await until(e => e.type === 'input.transcript.final' && e.turn === 4);
   await settle();
   assert.equal((await saved()).length, 1);
+  const { family_id: familyId } = api.db.prepare('SELECT family_id FROM children WHERE id = ?').get(childId);
+  assert.equal(api.recordingFor(familyId, childId), true);
+  assert.equal(api.recordingFor(randomUUID(), childId), false, 'only for the family the child belongs to');
   await call('DELETE', `/v1/children/${childId}`, parent);
   assert.equal(existsSync(join(dataDir, 'recordings', childId)), false);
+  assert.equal(api.recordingFor(familyId, childId), false);
 });
 
 test('recordings: a server without TEACHER_RECORDINGS_DAYS keeps nothing even when a parent turned it on', async t => {
@@ -244,7 +248,7 @@ test('recordings: a big chunk is cut at the limit, empty chunks are ignored, del
   const [json] = files(join(dir, child)).filter(name => name.endsWith('.json'));
   const meta = JSON.parse(readFileSync(join(dir, child, json), 'utf8'));
   assert.deepEqual([meta.seconds, meta.cutAtSeconds, meta.keepUntil], [MAX_SECONDS, MAX_SECONDS, '2026-12-02']);
-  assert.equal(recordings.stats(child).bytes, 44 + MAX_SECONDS * 32_000 + readFileSync(join(dir, child, json)).length, 'audio, header and notes are counted');
+  assert.equal((await recordings.stats(child)).bytes, 44 + MAX_SECONDS * 32_000 + readFileSync(join(dir, child, json)).length, 'audio, header and notes are counted');
 
   const pending = recordings.start(child, { session: 's', n: 2 });
   pending.push(new Uint8Array(3200));
@@ -252,7 +256,7 @@ test('recordings: a big chunk is cut at the limit, empty chunks are ignored, del
   assert.ok(recordings.remove(child) >= 1);
   assert.equal(await written, false);
   assert.deepEqual(files(join(dir, child)), [], 'nothing written after the parent deleted everything');
-  assert.deepEqual(recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
+  assert.deepEqual(await recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
 
   // Heard before the parent deleted everything, finished after: not saved. The next sentence is.
   const before = recordings.start(child, { session: 's', n: 3 });
@@ -262,7 +266,7 @@ test('recordings: a big chunk is cut at the limit, empty chunks are ignored, del
   const after = recordings.start(child, { session: 's', n: 4 });
   after.push(new Uint8Array(3200));
   assert.equal(await after.finish({ result: 'heard' }), true);
-  assert.equal(recordings.stats(child).sentences, 1);
+  assert.equal((await recordings.stats(child)).sentences, 1);
 });
 
 test('recordings: turning it off drops sentences being heard; tiny messages; a cap on sentences', async t => {
@@ -274,7 +278,7 @@ test('recordings: turning it off drops sentences being heard; tiny messages; a c
   heard.push(new Uint8Array(3200));
   recordings.revoke(child);
   assert.equal(await heard.finish({ result: 'heard' }), false, 'the parent said no while the child was talking');
-  assert.equal(recordings.stats(child).sentences, 0);
+  assert.equal((await recordings.stats(child)).sentences, 0);
 
   // Two bytes at a time, the audio still arrives whole and in order.
   const tiny = recordings.start(child, { session: 's', n: 2 });
@@ -291,7 +295,7 @@ test('recordings: turning it off drops sentences being heard; tiny messages; a c
     assert.equal(await more.finish({ result: 'cancelled' }), true, `sentence ${n}`);
   }
   assert.equal(recordings.start(child, { session: 's', n: 5 }), null, 'at the cap nothing is even held');
-  assert.equal(recordings.stats(child).sentences, 3, 'no more than the cap, however small');
+  assert.equal((await recordings.stats(child)).sentences, 3, 'no more than the cap, however small');
 });
 
 test('recordings: audio held in memory is bounded across all sentences', async t => {
@@ -391,4 +395,41 @@ test('recordings: a full disk or bad folder never breaks the conversation', asyn
   one.push(new Uint8Array(100));
   assert.equal(await one.finish({ result: 'heard' }), false);
   assert.equal(errors.length, 1);
+});
+
+test('recordings: a limit for all children, an odd byte, a day already over, and letting go at once', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-total-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let clock = new Date(2026, 11, 1, 23, 59).getTime();
+  const [one, two] = [randomUUID(), randomUUID()];
+  const recordings = createRecordings({ dir, days: 1, now: () => clock, maxTotalSentences: 2, maxPending: 64 * 1024 });
+  for (const child of [one, two]) {
+    const sentence = recordings.start(child, { session: 's', n: 1 });
+    sentence.push(new Uint8Array(3201)); // half a sample at the end
+    assert.equal(await sentence.finish({ result: 'heard' }), true);
+  }
+  const [wav] = files(join(dir, one, '2026-12-01')).filter(name => name.endsWith('.wav'));
+  assert.equal(readFileSync(join(dir, one, '2026-12-01', wav)).length, 44 + 3200, 'whole samples only');
+  assert.deepEqual(files(join(dir, one, '2026-12-01')).filter(name => name.startsWith('.') && name !== '.keep-until'), [], 'no half-written files left');
+  const third = randomUUID();
+  const over = recordings.start(third, { session: 's', n: 1 });
+  over.push(new Uint8Array(3200));
+  assert.equal(await over.finish({ result: 'heard' }), false, 'all children together are at the limit');
+
+  // Started on Dec 1 (kept 1 day), finished after midnight: its day is over, its folder is not made again.
+  recordings.remove(one); recordings.remove(two);
+  const late = recordings.start(third, { session: 's', n: 2 });
+  late.push(new Uint8Array(3200));
+  clock = new Date(2026, 11, 2, 0, 1).getTime();
+  assert.equal(await late.finish({ result: 'heard' }), false);
+  assert.equal(existsSync(join(dir, third, '2026-12-01')), false);
+
+  // Turning it off lets go of the audio being held right away: another sentence fits in the memory budget.
+  const held = recordings.start(third, { session: 's', n: 3 });
+  held.push(new Uint8Array(3200));
+  assert.equal(recordings.start(one, { session: 's', n: 9 }), null, 'the one block is taken');
+  recordings.revoke(third);
+  held.push(new Uint8Array(3200)); // ignored now
+  assert.notEqual(recordings.start(one, { session: 's', n: 10 }), null);
+  assert.equal(await held.finish({ result: 'heard' }), false);
 });

@@ -23,7 +23,7 @@ export const PROMPTS = [
   { id: 'asr-06', kind: 'asr', said: '我算出来是六十五', keywords: ['65'] },
   { id: 'asr-07', kind: 'asr', said: '个位不够减要向十位借一', keywords: ['个位', '十位'] },
   { id: 'asr-08', kind: 'asr', said: '二十三除以四余几', keywords: ['23', '4', '余'] },
-  { id: 'asr-09', kind: 'asr', said: '一米等于多少厘米', keywords: ['米', '厘米'] },
+  { id: 'asr-09', kind: 'asr', said: '一米等于多少厘米', keywords: ['一米', '厘米'] },
   { id: 'asr-10', kind: 'asr', said: '现在是三点十五分', keywords: ['3', '15'] },
   { id: 'asr-11', kind: 'asr', said: '小明有十八个苹果给了小红五个还剩几个', keywords: ['18', '5'] },
   { id: 'asr-12', kind: 'asr', said: '这道题我不会做你能教我吗' },

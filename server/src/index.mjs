@@ -19,7 +19,9 @@ const voiceprint = await createVoiceprint({ modelPath: process.env.SPEAKER_MODEL
 // child whose parent turns it on. Kept that many days in TEACHER_RECORDINGS_DIR (default DATA_DIR/recordings), which
 // backups of DATA_DIR should leave out: a deleted recording must not live on in a backup.
 const recordings = createRecordings({ dir: process.env.TEACHER_RECORDINGS_DIR || join(process.env.DATA_DIR || './data', 'recordings'),
-  days: Number(process.env.TEACHER_RECORDINGS_DAYS || 0) });
+  days: Number(process.env.TEACHER_RECORDINGS_DAYS || 0),
+  // All children together, in GB (default 10): past it no family's new sentences are saved until old ones go.
+  ...(Number(process.env.TEACHER_RECORDINGS_MAX_GB) > 0 ? { maxTotalBytes: Number(process.env.TEACHER_RECORDINGS_MAX_GB) * 1024 ** 3 } : {}) });
 if (recordings.enabled) console.log(`Teacher recordings: allowed per child, kept ${recordings.days} days`);
 const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model, voiceprint, recordings });
 const asr = createVolcAsr({ apiKey: process.env.VOLC_ASR_API_KEY, resourceId: process.env.VOLC_ASR_RESOURCE_ID,

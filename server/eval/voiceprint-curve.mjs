@@ -60,19 +60,23 @@ function checkedOf(sample) {
  * @param {(pcm: Buffer) => Promise<Float32Array>} embed
  * @param {Record<string, string>} [map] lab speaker name → child id, to include that child's captured sentences
  * @returns {Promise<{children: string[], enrolled: Record<string, {files: string[], consistency: number}>,
- *   skipped: Record<string, string>, undetected: string[], silent: string[],
+ *   skipped: Record<string, string>, undetected: string[], silent: string[], unusable: {file: string, error: string}[],
  *   trials: {child: string, file: string, piece: number, pieces: number, genuine: boolean, checked: boolean, approximate: boolean, score: number | null}[]}>}
  */
 export async function scoreTrials(samples, embed, map = {}) {
   const readers = [...new Set(samples.filter(s => s.source === 'prompted' && s.role === 'child').map(s => s.speaker))];
   // Keyed by reader names from the lab: null-prototype objects, so a name like __proto__ is an entry like any other.
   const trials = [], enrolled = Object.create(null), skipped = Object.create(null), undetected = new Set(), silent = new Set();
+  // A recording that cannot be read or embedded is left out and listed, never the end of the whole run.
+  const unusable = new Map();
   const cache = new Map();
   const vectorsOf = async sample => {
     if (!cache.has(sample.file)) {
-      const { parts, approximate } = checkedOf(sample);
-      if (!parts.length) undetected.add(sample.file);
-      cache.set(sample.file, { approximate, vectors: await Promise.all(parts.map(part => (part ? embed(part) : null))) });
+      try {
+        const { parts, approximate } = checkedOf(sample);
+        if (!parts.length) undetected.add(sample.file);
+        cache.set(sample.file, { approximate, vectors: await Promise.all(parts.map(part => (part ? embed(part) : null))) });
+      } catch (error) { unusable.set(sample.file, error.message); cache.set(sample.file, null); }
     }
     return cache.get(sample.file);
   };
@@ -80,13 +84,16 @@ export async function scoreTrials(samples, embed, map = {}) {
     // Enrollment takes the server would accept: one sentence, long enough; only the first 12 s of it is used.
     const enrollWith = [];
     for (const sample of samples.filter(s => s.source === 'prompted' && s.speaker === child && s.kind === 'voice')) {
-      const sentences = sentencesOf(readWav(sample.path));
+      let sentences;
+      try { sentences = sentencesOf(readWav(sample.path)); } catch (error) { unusable.set(sample.file, error.message); continue; }
       if (sentences.length !== 1 || sentences[0].length < ENROLL_MIN_SECONDS * PCM_BYTES_PER_SECOND) continue;
       enrollWith.push({ file: sample.file, audio: sentences[0].subarray(0, ENROLL_MAX_SECONDS * PCM_BYTES_PER_SECOND) });
       if (enrollWith.length === ENROLL_SAMPLES) break;
     }
     if (enrollWith.length < ENROLL_SAMPLES) { skipped[child] = `只有 ${enrollWith.length} 条能用来录入的声纹句（要一句话、至少 ${ENROLL_MIN_SECONDS} 秒）`; continue; }
-    const embeddings = await Promise.all(enrollWith.map(e => embed(e.audio)));
+    let embeddings;
+    try { embeddings = await Promise.all(enrollWith.map(e => embed(e.audio))); }
+    catch (error) { skipped[child] = `声纹句算不出来：${error.message}`; continue; }
     const reference = average(embeddings);
     enrolled[child] = { files: enrollWith.map(e => e.file), consistency: consistency(embeddings) };
     for (const sample of samples) {
@@ -97,12 +104,15 @@ export async function scoreTrials(samples, embed, map = {}) {
       if (sample.source === 'prompted') genuine = sample.speaker === child;
       else if (Object.hasOwn(map, child) && sample.child === map[child]) genuine = sample.speaker === 'child';
       else continue;
-      const { vectors, approximate } = await vectorsOf(sample);
+      const scored = await vectorsOf(sample);
+      if (!scored) continue;
+      const { vectors, approximate } = scored;
       vectors.forEach((vector, i) => trials.push({ child, file: sample.file, piece: i + 1, pieces: vectors.length, genuine,
         checked: vector !== null, approximate, score: vector ? cosine(vector, reference) : null }));
     }
   }
-  return { children: Object.keys(enrolled), enrolled, skipped, undetected: [...undetected], silent: [...silent], trials };
+  return { children: Object.keys(enrolled), enrolled, skipped, undetected: [...undetected], silent: [...silent],
+    unusable: [...unusable].map(([file, error]) => ({ file, error })), trials };
 }
 
 const GRID = Array.from({ length: 17 }, (_, i) => +(0.2 + i * 0.05).toFixed(2));
@@ -123,7 +133,7 @@ const pct = value => (value === null ? '—' : `${(value * 100).toFixed(1)}%`);
 const shown = threshold => (+threshold.toFixed(2) === threshold ? threshold.toFixed(2) : String(+threshold.toFixed(6)));
 
 /** The report; `current` is the server's threshold, scored exactly, added to the grid when it falls between steps. */
-export function curveReport({ children, enrolled, skipped = {}, undetected = [], silent = [], trials }, current = DEFAULT_THRESHOLD) {
+export function curveReport({ children, enrolled, skipped = {}, undetected = [], silent = [], unusable = [], trials }, current = DEFAULT_THRESHOLD) {
   const grid = [...new Set([...GRID, current])].sort((a, b) => a - b);
   const points = curve(trials, grid);
   // Enrollment is refused when its three sentences agree less than the threshold.
@@ -166,6 +176,7 @@ export function curveReport({ children, enrolled, skipped = {}, undetected = [],
   }
   lines.push('', '## 录入用的句子', '', ...Object.entries(enrolled).map(([child, e]) => `- ${child}：${e.files.join('，')}`));
   if (undetected.length) lines.push('', '## 判停没起来的录音', '', ...undetected.map(file => `- ${file}`));
+  if (unusable.length) lines.push('', '## 读不了、没算进去的录音', '', ...unusable.map(u => `- ${u.file}：${u.error}`));
   return lines.join('\n');
 }
 
@@ -179,8 +190,11 @@ if (isMain(import.meta)) {
   // The key only encrypts stored voiceprints; nothing is stored here, so any key will do.
   const voiceprint = await createVoiceprint({ modelPath: values.model, key: randomBytes(32), numThreads: 2 });
   if (!voiceprint) { console.error(`Cannot load the speaker model at ${values.model} (scripts/fetch-speaker-model.sh downloads it).`); process.exit(1); }
-  const result = await scoreTrials(labSamples(root), pcm => voiceprint.embed(pcm), map);
-  await voiceprint.close();
+  // The model's worker does not hold the process open on its own: this does, until scoring is over.
+  const alive = setInterval(() => {}, 60_000);
+  let result;
+  try { result = await scoreTrials(labSamples(root), pcm => voiceprint.embed(pcm), map); }
+  finally { clearInterval(alive); await voiceprint.close(); }
   if (!result.trials.length) {
     console.error(['Need a child reader with three usable 声纹 sentences, and recordings of someone else.', ...Object.entries(result.skipped).map(([c, why]) => `${c}: ${why}`)].join('\n'));
     process.exit(1);

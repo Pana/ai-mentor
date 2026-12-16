@@ -1,5 +1,6 @@
-import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
 // Saved conversation audio (保存对话录音), for testing the voice teacher on a family's own children: recognition,
@@ -30,6 +31,12 @@ const BLOCK_BYTES = 64 * 1024;
  * (recognition goes on as usual), so devices cannot fill the server's memory through recordings.
  */
 export const MAX_PENDING_BYTES = 64 * 1024 ** 2;
+/**
+ * All children together (TEACHER_RECORDINGS_MAX_GB sets the bytes): families can add children, so the per-child
+ * limits alone would not keep recordings from filling the disk the database shares.
+ */
+export const MAX_TOTAL_BYTES = 10 * 1024 ** 3;
+export const MAX_TOTAL_SENTENCES = 200_000;
 const CHILD_ID = /^[0-9a-f-]{36}$/;
 /** For day folders without `.keep-until` (none are written that way now): how long they are kept. */
 const DEFAULT_DAYS = 14;
@@ -54,11 +61,11 @@ const timeOf = date => `${pad(date.getHours())}${pad(date.getMinutes())}${pad(da
 const addDays = (day, days) => { const [y, m, d] = day.split('-').map(Number); return dayOf(new Date(y, m - 1, d + days)); };
 const listDir = path => { try { return readdirSync(path); } catch { return []; } };
 
-/** Sentences (WAVs) and bytes of one day's folder; `.keep-until` is not counted. */
+/** Sentences (WAVs) and bytes of one day's folder; `.keep-until` and unfinished writes (dot files) are not counted. */
 function sizeOfDay(path) {
   let sentences = 0, bytes = 0;
   for (const name of listDir(path)) {
-    if (name === KEEP_UNTIL) continue;
+    if (name.startsWith('.')) continue;
     try { bytes += statSync(join(path, name)).size; } catch { continue; }
     if (name.endsWith('.wav')) sentences += 1;
   }
@@ -71,94 +78,114 @@ function sizeOfDay(path) {
  * @param {number} options.days how many days a recording is kept; 0 turns the feature off for the whole server
  * @param {() => number} [options.now] clock in milliseconds, for tests
  * @param {(error: Error) => void} [options.onError] a failed write never touches the conversation; it is only reported
- * @param {number} [options.maxSentences] per child, for tests (default `MAX_SENTENCES_PER_CHILD`)
- * @param {number} [options.maxPending] for tests (default `MAX_PENDING_BYTES`)
+ * @param {number} [options.maxSentences] per child (default `MAX_SENTENCES_PER_CHILD`)
+ * @param {number} [options.maxPending] audio held in memory (default `MAX_PENDING_BYTES`)
+ * @param {number} [options.maxTotalBytes] all children (default `MAX_TOTAL_BYTES`)
+ * @param {number} [options.maxTotalSentences] all children (default `MAX_TOTAL_SENTENCES`)
  * @returns {{
  *   enabled: boolean, days: number,
  *   start: (childId: string, where: {session: string, n: number}) => null | {push: (chunk: Uint8Array) => void,
  *     finish: (outcome: Record<string, unknown>) => Promise<boolean>},
- *   stats: (childId: string) => {sentences: number, bytes: number, oldestDay: string | null},
+ *   stats: (childId: string) => Promise<{sentences: number, bytes: number, oldestDay: string | null}>,
  *   remove: (childId: string) => number,
  *   revoke: (childId: string) => void,
  *   sweep: () => {files: number, bytes: number}
  * }} `enabled`: the server keeps recordings (days > 0); `days`: for how long. `start` keeps one sentence: `push` its
- *   audio, then `finish` once with what became of it (resolves whether it was saved); it is null when the child is at
- *   the limit or the server holds too much unsaved audio already, and then nothing is recorded. `stats` is what is kept for a
- *   child, `remove` deletes it (returns how many sentences), `revoke` drops sentences being heard when the parent turns
- *   recording off, `sweep` removes the days whose deadline has come.
+ *   audio, then `finish` once with what became of it (resolves whether it was saved); it is null when a limit is
+ *   reached already, and then nothing is recorded. `stats` is what is kept for a child, `remove` deletes it (returns
+ *   how many sentences), `revoke` drops the sentences being heard when the parent turns recording off, `sweep`
+ *   removes the days whose deadline has come.
  */
 export function createRecordings({ dir, days, now = Date.now, onError = error => console.error('teacher recording error', error?.message),
-  maxSentences = MAX_SENTENCES_PER_CHILD, maxPending = MAX_PENDING_BYTES }) {
+  maxSentences = MAX_SENTENCES_PER_CHILD, maxPending = MAX_PENDING_BYTES, maxTotalBytes = MAX_TOTAL_BYTES, maxTotalSentences = MAX_TOTAL_SENTENCES }) {
   const keepDays = Number.isFinite(days) && days > 0 ? Math.floor(days) : 0;
   const enabled = keepDays > 0;
   const childDir = childId => {
     if (!CHILD_ID.test(childId)) throw new Error('bad child id');
     return join(dir, childId);
   };
+  const today = () => dayOf(new Date(now()));
+  const deadlineFor = day => addDays(day, keepDays || DEFAULT_DAYS);
+
   // Consent epoch per child: a sentence is saved only if, from its first audio to its files being in place, the parent
   // neither turned recording off nor deleted the recordings (or the child). New sentences after that start afresh.
   /** @type {Map<string, number>} */
   const epochs = new Map();
   const epochOf = childId => epochs.get(childId) ?? 0;
-  const bump = childId => epochs.set(childId, epochOf(childId) + 1);
+  /** Sentences being heard, per child: a parent's no lets go of their audio at once. */
+  /** @type {Map<string, Set<{drop: () => void}>>} */
+  const active = new Map();
+  const withdraw = childId => {
+    epochs.set(childId, epochOf(childId) + 1);
+    for (const capture of active.get(childId) ?? []) capture.drop();
+    active.delete(childId);
+  };
 
-  // What is kept per child, read from disk once and then kept up to date as sentences are written and removed, so a
-  // parent opening the settings does not stat every file. Bytes include sentences still being written (reserved).
-  // A conversation reads it without blocking (`entryLater`); the parent's settings read it at once (`entryNow`).
-  // `cleared` counts deletions, so a reservation made before one is not taken back from the emptied index.
+  // What is kept per child, kept up to date as sentences are written and removed, so neither a parent opening the
+  // settings nor a conversation reads the disk. Read from disk once, without blocking: every child's folder when the
+  // server starts (needed for the server-wide limit), and again if a sweep removed a day while it was being read.
+  // Bytes include sentences still being written (reserved). `cleared` counts deletions, so a reservation made before
+  // one is not taken back from the emptied index.
   /** @type {Map<string, {cleared: number, days: Map<string, {sentences: number, bytes: number}>}>} */
   const index = new Map();
   const loading = new Map();
-  const entryNow = childId => {
-    let entry = index.get(childId);
-    if (!entry) {
-      entry = { cleared: 0, days: new Map() };
-      for (const day of listDir(childDir(childId)).filter(name => DAY.test(name))) entry.days.set(day, sizeOfDay(join(childDir(childId), day)));
-      index.set(childId, entry);
+  let sweeps = 0;
+  const readChild = async childId => {
+    for (;;) {
+      const mark = sweeps, days = new Map();
+      for (const day of (await readdir(childDir(childId)).catch(() => [])).filter(name => DAY.test(name))) {
+        let sentences = 0, bytes = 0;
+        for (const name of await readdir(join(childDir(childId), day)).catch(() => [])) {
+          if (name.startsWith('.')) continue;
+          const size = await stat(join(childDir(childId), day, name)).then(info => info.size, () => null);
+          if (size === null) continue;
+          bytes += size;
+          if (name.endsWith('.wav')) sentences += 1;
+        }
+        days.set(day, { sentences, bytes });
+      }
+      if (mark === sweeps) return days; // else a day may have gone meanwhile: read again
     }
-    return entry;
   };
-  const entryLater = childId => {
+  const loaded = childId => {
     if (index.has(childId)) return Promise.resolve(index.get(childId));
     if (!loading.has(childId)) {
-      loading.set(childId, (async () => {
-        const days = new Map();
-        const folders = (await readdir(childDir(childId)).catch(() => [])).filter(name => DAY.test(name));
-        for (const day of folders) {
-          let sentences = 0, bytes = 0;
-          for (const name of await readdir(join(childDir(childId), day)).catch(() => [])) {
-            if (name === KEEP_UNTIL) continue;
-            const size = await stat(join(childDir(childId), day, name)).then(info => info.size, () => null);
-            if (size === null) continue;
-            bytes += size;
-            if (name.endsWith('.wav')) sentences += 1;
-          }
-          days.set(day, { sentences, bytes });
-        }
-        if (!index.has(childId)) index.set(childId, { cleared: 0, days }); // read at once meanwhile: that one stands
-        loading.delete(childId);
+      loading.set(childId, readChild(childId).then(days => {
+        if (!index.has(childId)) index.set(childId, { cleared: 0, days }); // deleted meanwhile: that empty entry stands
         return index.get(childId);
-      })());
+      }).finally(() => loading.delete(childId)));
     }
     return loading.get(childId);
   };
+  const ready = (async () => {
+    for (const child of (await readdir(dir).catch(() => [])).filter(name => CHILD_ID.test(name))) await loaded(child);
+  })();
+  ready.catch(onError);
+
   const totalOf = entry => [...entry.days.values()].reduce((sum, day) => ({ sentences: sum.sentences + day.sentences, bytes: sum.bytes + day.bytes }), { sentences: 0, bytes: 0 });
+  const everything = () => [...index.values()].map(totalOf).reduce((sum, t) => ({ sentences: sum.sentences + t.sentences, bytes: sum.bytes + t.bytes }), { sentences: 0, bytes: 0 });
   const adjust = (entry, day, sentences, bytes) => {
     const current = entry.days.get(day) ?? { sentences: 0, bytes: 0 };
     entry.days.set(day, { sentences: current.sentences + sentences, bytes: current.bytes + bytes });
+  };
+  const full = entry => {
+    const child = totalOf(entry), all = everything();
+    return child.bytes >= MAX_BYTES_PER_CHILD || child.sentences >= maxSentences || all.bytes >= maxTotalBytes || all.sentences >= maxTotalSentences;
   };
 
   /** The day a folder's recordings go: as written when they were made, else (older folders) `DEFAULT_DAYS` after. */
   const deadlineOf = (folder, day) => {
     try { const stored = readFileSync(join(folder, KEEP_UNTIL), 'utf8').trim(); if (DAY.test(stored)) return stored; } catch { /* none */ }
-    return addDays(day, keepDays || DEFAULT_DAYS);
+    return deadlineFor(day);
   };
-  /** Records a day's deadline; an earlier one already there stands, a later one is brought forward. */
+  /** Records a day's deadline; an earlier one already there stands. Replaced whole (temporary file, then rename). */
   const promise = async (folder, keepUntil) => {
     const marker = join(folder, KEEP_UNTIL);
     const stored = (await readFile(marker, 'utf8').catch(() => '')).trim();
     if (DAY.test(stored) && stored <= keepUntil) return;
-    await writeFile(marker, `${keepUntil}\n`, { mode: PRIVATE_FILE });
+    const temporary = `${marker}.${randomBytes(4).toString('hex')}`;
+    await writeFile(temporary, `${keepUntil}\n`, { mode: PRIVATE_FILE, flag: 'wx' });
+    await rename(temporary, marker);
   };
 
   let pending = 0; // bytes held by all captures in memory
@@ -166,20 +193,18 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
   function start(childId, { session, n }) {
     childDir(childId); // a child id that is not a UUID never becomes a path
     // Known to be full, or too much held already: not recorded, before any audio is held for it.
-    const known = index.get(childId);
-    if (known) {
-      const total = totalOf(known);
-      if (total.bytes >= MAX_BYTES_PER_CHILD || total.sentences >= maxSentences) return null;
-    }
+    if (index.has(childId) && full(index.get(childId))) return null;
     if (pending + BLOCK_BYTES > maxPending) return null;
     const started = new Date(now());
     const epoch = epochOf(childId);
-    const loaded = entryLater(childId); // started now, so the reply is not kept waiting for it at the end
-    loaded.catch(() => {});
     const blocks = [];
     let bytes = 0, finished = false, cut = false, held = 0, dropped = false;
     const current = () => epochOf(childId) === epoch;
     const letGo = () => { pending -= held; held = 0; blocks.length = 0; };
+    const handle = { drop() { dropped = true; letGo(); } };
+    if (!active.has(childId)) active.set(childId, new Set());
+    active.get(childId).add(handle);
+    const leave = () => active.get(childId)?.delete(handle);
     return {
       push(chunk) {
         if (finished || dropped || !chunk?.length) return;
@@ -190,7 +215,7 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
         for (let at = 0; at < length;) {
           let block = blocks.at(-1);
           if (!block || block.used === block.buffer.length) {
-            if (pending + BLOCK_BYTES > maxPending) { dropped = true; letGo(); return; } // given up, not cut short
+            if (pending + BLOCK_BYTES > maxPending) { handle.drop(); return; } // given up, not cut short
             block = { buffer: Buffer.allocUnsafe(BLOCK_BYTES), used: 0 }; blocks.push(block);
             pending += BLOCK_BYTES; held += BLOCK_BYTES;
           }
@@ -204,14 +229,21 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
       finish(outcome) {
         if (finished) return Promise.resolve(false);
         finished = true;
+        leave();
+        if (!dropped && bytes % 2) { bytes -= 1; blocks.at(-1).used -= 1; } // a stray byte is not half a sample in the file
         if (!bytes || dropped || !current()) { letGo(); return Promise.resolve(false); }
         const day = dayOf(started), folder = join(childDir(childId), day);
+        const keepUntil = deadlineFor(day);
+        const expired = () => keepUntil <= today(); // its day's sweep may have run: never bring the folder back
+        if (expired()) { letGo(); return Promise.resolve(false); }
         const name = `${timeOf(started)}-${String(session).slice(0, 8)}-${n}`;
-        const keepUntil = addDays(day, keepDays || DEFAULT_DAYS);
         const meta = Buffer.from(`${JSON.stringify({ session, n, startedAt: started.toISOString(), keepUntil,
           seconds: +(bytes / BYTES_PER_SECOND).toFixed(2), ...(cut ? { cutAtSeconds: MAX_SECONDS } : {}), ...outcome }, null, 2)}\n`);
         const size = HEADER_BYTES + bytes + meta.length;
         const wav = join(folder, `${name}.wav`), json = join(folder, `${name}.json`);
+        // Written under hidden names first, published by two renames with no wait between the last checks and them.
+        const stage = `.${name}.${randomBytes(4).toString('hex')}`;
+        const stagedWav = join(folder, `${stage}.wav`), stagedJson = join(folder, `${stage}.json`);
         const audio = Buffer.concat([wavHeader(bytes), ...blocks.map(block => block.buffer.subarray(0, block.used))]);
         blocks.length = 0; // `held` stays counted until the write is over: the copy is in memory until then
         return (async () => {
@@ -219,44 +251,49 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
         })();
         async function write() {
           let entry;
-          try { entry = await loaded; } catch (error) { onError(error); return false; }
-          if (!current()) return false;
-          const total = totalOf(entry);
-          if (total.bytes + size > MAX_BYTES_PER_CHILD || total.sentences + 1 > maxSentences) return false;
+          try { await ready; entry = await loaded(childId); } catch (error) { onError(error); return false; }
+          if (!current() || full(entry) || totalOf(entry).bytes + size > MAX_BYTES_PER_CHILD || everything().bytes + size > maxTotalBytes) return false;
           adjust(entry, day, 1, size); // reserved now, so sentences finishing together cannot pass the limits
           const cleared = entry.cleared;
           const release = () => { if (entry.cleared === cleared) adjust(entry, day, -1, -size); };
-          const discard = () => Promise.all([rm(wav, { force: true }), rm(json, { force: true })]).catch(() => {});
+          const discard = () => Promise.all([rm(stagedWav, { force: true }), rm(stagedJson, { force: true })]).catch(() => {});
           try {
+            if (!current() || expired()) throw Object.assign(new Error('withdrawn'), { quiet: true });
             await mkdir(folder, { recursive: true, mode: PRIVATE_DIR });
-            if (!current()) { release(); return false; }
             await promise(folder, keepUntil);
-            await writeFile(wav, audio, { mode: PRIVATE_FILE });
-            await writeFile(json, meta, { mode: PRIVATE_FILE });
+            await writeFile(stagedWav, audio, { mode: PRIVATE_FILE, flag: 'wx' });
+            await writeFile(stagedJson, meta, { mode: PRIVATE_FILE, flag: 'wx' });
+            // Turned off, deleted, or its day over while it was being written: it is never published.
+            if (!current() || expired()) throw Object.assign(new Error('withdrawn'), { quiet: true });
+            renameSync(stagedWav, wav);
+            renameSync(stagedJson, json);
+            return true;
           } catch (error) {
-            if (current()) onError(error); // a deletion under way removes the folder: not an error
+            if (!error.quiet && current()) onError(error); // a deletion under way removes the folder: not an error
             await discard();
+            if (!existsSyncQuiet(json)) await rm(wav, { force: true }).catch(() => {});
             release();
             return false;
           }
-          // Turned off or deleted while it was being written: what was written goes too.
-          if (!current()) { await discard(); release(); return false; }
-          return true;
         }
       }
     };
   }
 
-  function stats(childId) {
-    const entry = entryNow(childId);
+  async function stats(childId) {
+    childDir(childId);
+    const entry = await loaded(childId);
     const kept = [...entry.days.entries()].filter(([, day]) => day.sentences > 0).map(([day]) => day).sort();
     return { ...totalOf(entry), oldestDay: kept[0] ?? null };
   }
 
+  /** Synchronous, so a child's deletion can do it inside its database transaction. */
   function remove(childId) {
-    const entry = entryNow(childId);
-    const { sentences } = totalOf(entry);
-    bump(childId);
+    childDir(childId);
+    withdraw(childId);
+    let entry = index.get(childId);
+    if (!entry) { entry = { cleared: 0, days: new Map() }; index.set(childId, entry); } // a load under way is ignored
+    const sentences = entry.days.size ? totalOf(entry).sentences : sizeOfChild(childDir(childId));
     rmSync(childDir(childId), { recursive: true, force: true });
     entry.days.clear();
     entry.cleared += 1;
@@ -265,19 +302,19 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
 
   function revoke(childId) {
     childDir(childId);
-    bump(childId);
+    withdraw(childId);
   }
 
   /** Runs with the feature off too, so recordings kept before it was turned off still go on their day. */
   function sweep() {
+    sweeps += 1;
     const removed = { files: 0, bytes: 0 };
-    const today = dayOf(new Date(now()));
     for (const child of listDir(dir).filter(name => CHILD_ID.test(name))) {
       for (const day of listDir(join(dir, child)).filter(name => DAY.test(name))) {
         const folder = join(dir, child, day);
         // A shorter TEACHER_RECORDINGS_DAYS applies to what is kept already; a longer one does not.
         const deadline = [deadlineOf(folder, day), ...(enabled ? [addDays(day, keepDays)] : [])].sort()[0];
-        if (deadline > today) continue; // removed on the deadline day itself
+        if (deadline > today()) continue; // removed on the deadline day itself
         const size = sizeOfDay(folder);
         rmSync(folder, { recursive: true, force: true });
         removed.files += size.sentences * 2;
@@ -290,3 +327,7 @@ export function createRecordings({ dir, days, now = Date.now, onError = error =>
 
   return { enabled, days: keepDays, start, stats, remove, revoke, sweep };
 }
+
+const existsSyncQuiet = path => { try { statSync(path); return true; } catch { return false; } };
+/** Sentences on disk for a child not read yet (only when it is deleted before its first read). */
+const sizeOfChild = path => listDir(path).filter(name => DAY.test(name)).reduce((n, day) => n + sizeOfDay(join(path, day)).sentences, 0);

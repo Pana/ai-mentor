@@ -563,6 +563,25 @@ private struct Cache: Codable {
     }
     /// Deletes every recording kept for the child; the setting stays as it is.
     func clearRecordings(_ child: UUID) async throws -> RecordingState { try await call("DELETE", "v1/children/\(child.uuidString.lowercased())/recordings") }
+    /// Recording changes still on their way, per child. They belong to the store, not to the editor that sent them: an
+    /// editor closed and opened again meanwhile waits for them before it reads the setting, so it never shows the old one.
+    private var recordingWrites: [UUID: Task<Void, Never>] = [:]
+    /// Runs one recording change for a child after any still on its way, and keeps it known until it is over.
+    func changeRecordings(_ child: UUID, _ change: @escaping @MainActor () async throws -> RecordingState) async throws -> RecordingState {
+        let earlier = recordingWrites[child]
+        let work = Task { @MainActor () async throws -> RecordingState in
+            await earlier?.value
+            return try await change()
+        }
+        let marker = Task { @MainActor () -> Void in _ = try? await work.value }
+        recordingWrites[child] = marker
+        defer { if recordingWrites[child] == marker { recordingWrites[child] = nil } }
+        return try await work.value
+    }
+    /// Whether a recording change for the child is still on its way.
+    func recordingsChanging(_ child: UUID) -> Bool { recordingWrites[child] != nil }
+    /// Waits for the recording changes on their way for the child, if any.
+    func recordingsSettled(_ child: UUID) async { await recordingWrites[child]?.value }
     func pairingCode() async throws -> PairingCode { try await call("POST", "v1/devices/pairing-codes") }
     func devices() async throws -> [DeviceRecord] {
         struct Page: Decodable, Sendable { var devices: [DeviceRecord] }

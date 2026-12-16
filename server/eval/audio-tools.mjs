@@ -1,8 +1,8 @@
 // Shared by the replay and voiceprint evaluations: reading the voice lab's WAVs, and cutting them the way the
 // client's mic would (web/teacher/vad.mjs and audio.mjs), so the server is sent what a tablet would send.
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PROMPTS } from './voice-prompts.mjs';
 import { VoiceActivityDetector, levelOf } from '../../web/teacher/vad.mjs';
@@ -94,20 +94,17 @@ export function vadSegments(pcm, detector = new VoiceActivityDetector()) {
 }
 
 const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const strings = value => (Array.isArray(value) ? value.filter(item => typeof item === 'string') : null);
 
 /**
- * Everything in a voice lab folder that has a known transcript: prompted recordings, and captured conversation
- * sentences a person labelled. `speaker` is the lab's name for a prompted reader, or `child`/`other` for captured.
- * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], before?: string[], after?: string[], prompt?: string, child?: string, checkedBytes?: number}[]}
+ * A lab file that may be read: a regular file (not a link) under `<root>/<folder>/`, named by a relative path, also
+ * once links in the path are resolved. Anything else (../, an absolute path, a link out) gives null.
  */
-/**
- * A lab recording that may be read: a regular WAV (not a link) under `<root>/<folder>/`, also once links in the path
- * are resolved. An index or a label naming anything else (../, an absolute path, a link out) is skipped.
- */
-function labWav(root, file, folder) {
-  if (typeof file !== 'string') return null;
+function labFile(root, file, folder, extension) {
+  if (typeof file !== 'string' || isAbsolute(file)) return null;
   const base = join(root, folder) + sep, full = resolve(root, file);
-  if (!full.startsWith(base) || !full.endsWith('.wav')) return null;
+  if (!full.startsWith(base) || !full.endsWith(extension)) return null;
   try {
     if (!lstatSync(full).isFile()) return null;
     if (!realpathSync(full).startsWith(join(realpathSync(root), folder) + sep)) return null;
@@ -115,29 +112,48 @@ function labWav(root, file, folder) {
   return full;
 }
 
+/**
+ * Everything in a voice lab folder that has a known transcript: prompted recordings, and captured conversation
+ * sentences a person labelled. `speaker` is the lab's name for a prompted reader, or `child`/`other` for captured.
+ * `path` is the checked file itself. Entries of the wrong shape are skipped.
+ * @returns {{file: string, path: string, source: 'prompted'|'captured', kind: string, speaker: string, role: string, said: string, keywords: string[], before?: string[], after?: string[], prompt?: string, child?: string, checkedBytes?: number}[]}
+ */
 export function labSamples(root) {
   const out = [];
   const index = join(root, 'prompted', 'index.jsonl');
   if (existsSync(index)) {
     const byFile = new Map();
-    for (const line of readFileSync(index, 'utf8').split('\n')) { if (line.trim()) try { const row = JSON.parse(line); byFile.set(row.file, row); } catch { /* torn */ } }
+    for (const line of readFileSync(index, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try { const row = JSON.parse(line); if (isObject(row) && typeof row.file === 'string') byFile.set(row.file, row); } catch { /* torn */ }
+    }
     for (const row of byFile.values()) {
-      if (!labWav(root, row.file, 'prompted')) continue;
+      const path = labFile(root, row.file, 'prompted', '.wav');
+      if (!path) continue;
       // The index says what was read; the prompt list fills in what an older index did not record.
       const prompt = PROMPTS.find(p => p.id === row.prompt);
-      out.push({ file: row.file, path: join(root, row.file), source: 'prompted', kind: row.kind, speaker: row.speaker, role: row.role,
-        prompt: row.prompt, said: row.said ?? prompt?.said ?? '', keywords: row.keywords ?? prompt?.keywords ?? [],
-        before: row.before ?? prompt?.before ?? [], after: row.after ?? prompt?.after ?? [] });
+      out.push({ file: row.file, path, source: 'prompted', kind: String(row.kind ?? prompt?.kind ?? ''), speaker: String(row.speaker ?? ''),
+        role: row.role === 'child' ? 'child' : 'adult', prompt: row.prompt,
+        said: typeof row.said === 'string' ? row.said : prompt?.said ?? '', keywords: strings(row.keywords) ?? prompt?.keywords ?? [],
+        before: strings(row.before) ?? prompt?.before ?? [], after: strings(row.after) ?? prompt?.after ?? [] });
     }
   }
   const labels = readJson(join(root, 'labels.json'), {});
-  for (const [file, label] of Object.entries(labels)) {
-    if (label.skip || !labWav(root, file, 'captured')) continue;
+  for (const [file, label] of Object.entries(isObject(labels) ? labels : {})) {
+    if (!isObject(label) || label.skip) continue;
+    const path = labFile(root, file, 'captured', '.wav');
+    if (!path) continue;
     const child = file.split(/[\\/]/)[1];
-    // How much of it the server's voiceprint check used, when it ran (saved by the server since phase 1).
-    const { checkedBytes } = readJson(join(root, file.replace(/\.wav$/, '.json')), {});
-    out.push({ file, path: join(root, file), source: 'captured', kind: 'captured', speaker: label.speaker, role: label.speaker === 'child' ? 'child' : 'other',
-      said: label.said ?? '', keywords: [], child, ...(Number.isInteger(checkedBytes) ? { checkedBytes } : {}) });
+    // How much of it the server's voiceprint check used, when it ran (saved by the server since phase 1). Trusted only
+    // from a sidecar inside the lab, and only when it is a whole-sample prefix of the audio.
+    const sidecar = labFile(root, file.replace(/\.wav$/, '.json'), 'captured', '.json');
+    const meta = sidecar ? readJson(sidecar, null) : null;
+    const checked = isObject(meta) ? meta.checkedBytes : undefined;
+    const audioBytes = statSync(path).size - 44;
+    const exact = Number.isInteger(checked) && checked > 0 && checked % 2 === 0 && checked <= audioBytes;
+    out.push({ file, path, source: 'captured', kind: 'captured', speaker: label.speaker === 'child' ? 'child' : 'other',
+      role: label.speaker === 'child' ? 'child' : 'other', said: typeof label.said === 'string' ? label.said : '', keywords: [], child,
+      ...(exact ? { checkedBytes: checked } : {}) });
   }
   return out.sort((a, b) => a.file.localeCompare(b.file));
 }
@@ -157,6 +173,8 @@ export function percentile(values, p) {
 export function writePrivateReport(root, prefix, files) {
   const folder = join(root, 'reports');
   mkdirSync(folder, { recursive: true, mode: 0o700 });
+  // A link (to a folder elsewhere) or a file in its place is never written through or chmodded.
+  if (!lstatSync(folder).isDirectory()) throw new Error(`${folder} is not a folder of its own (a link?): move it away first`);
   chmodSync(folder, 0o700);
   const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
   const name = `${prefix}-${stamp}-${randomBytes(2).toString('hex')}`;
