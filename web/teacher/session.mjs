@@ -538,6 +538,10 @@ export class TeacherSession {
     switch (code) {
       case 'child_not_found': case 'session_not_started':
         this.#fail('找不到这个孩子的资料，请家长检查设置。'); break;
+      case 'guardian_consent_required':
+        this.#fail('请先让爸爸妈妈在家长端开启并同意使用小熊老师。'); break;
+      case 'daily_limit_reached':
+        this.#fail('今天和小熊一起学够时间啦，保护眼睛休息一下，明天再来吧！'); break;
       case 'teacher_model_not_configured':
         this.#fail('服务器还没有配置小熊老师的 AI 模型。'); break;
       case 'asr_not_configured':

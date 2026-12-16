@@ -126,6 +126,22 @@ const migrations = [`
     id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT NOT NULL,
     turns INTEGER NOT NULL, summary TEXT NOT NULL, next_step TEXT NOT NULL DEFAULT '');
   CREATE INDEX teacher_sessions_child ON teacher_sessions (child_id, ended_at);
+`, `
+  -- Phase 3 & 5: guardian consent, daily duration limits, daily usage summary, and "讲错了" feedback loop.
+  CREATE TABLE IF NOT EXISTS teacher_settings (
+    child_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, consent_at TEXT, consent_version TEXT NOT NULL DEFAULT '',
+    consent_by TEXT NOT NULL DEFAULT '', daily_limit_minutes INTEGER NOT NULL DEFAULT 45,
+    rest_remind_minutes INTEGER NOT NULL DEFAULT 20, updated_at TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS teacher_usage (
+    child_id TEXT NOT NULL, family_id TEXT NOT NULL, local_date TEXT NOT NULL,
+    seconds INTEGER NOT NULL DEFAULT 0, sessions INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY (child_id, local_date));
+  CREATE INDEX IF NOT EXISTS teacher_usage_family ON teacher_usage (family_id, local_date);
+  CREATE TABLE IF NOT EXISTS teacher_feedback (
+    id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, category TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', timing_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL, resolved_at TEXT);
+  CREATE INDEX IF NOT EXISTS teacher_feedback_family ON teacher_feedback (family_id, status, created_at);
 `];
 
 export function openDatabase(path) {

@@ -4,7 +4,7 @@ import { Board, describeLearner, extractHotwords, noPhotoPrompt, normalizeSegmen
 import { activeSpeechBytes } from './audio-utils.mjs';
 import { createFillerBank } from './filler.mjs';
 import { isPhoto, lookAt } from './look.mjs';
-import { ALERT_KINDS, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
+import { ALERT_KINDS, checkExternalSafety, riskInChild, safeSegment, unsafeSpeech } from './safety.mjs';
 import { answerGuard } from './answers.mjs';
 import { checkAnswer, REVEAL_AFTER, skillById, skillsPrompt, tally, toldNumbers, verdictText } from './skills/index.mjs';
 import { wrongClaims } from './verify.mjs';
@@ -82,7 +82,7 @@ const maxHistory = 16;
  */
 export function attachTeacher(server, { api, model = {}, vision = {}, asr = null, tts = null, mock = false, fetchImpl = fetch,
   idleMs = 600_000, log = false, voiceprint = null, asrEndWindowMs = 800, fillerDelayMs = 1000, resumeTtlMs = 180_000,
-  fillers = null, timing = record => console.log(timingLine(record)) } = {}) {
+  fillers = null, requireConsent = false, safetyApi = null, timing = record => console.log(timingLine(record)) } = {}) {
   /** Development trace (`TEACHER_LOG=1`): what was heard, said and drawn. Off by default: it prints the child's words. */
   const trace = log ? (...parts) => console.log('[teacher]', ...parts) : () => {};
   const fillerBank = fillers ?? (tts && fillerDelayMs > 0 ? createFillerBank(tts) : null);
@@ -120,6 +120,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     const sessionID = randomUUID(), board = new Board({ decorate }), history = [];
     let learner = null, closed = false, generation = 0, controller = null, utterance = null, inputTimes = [], idleTimer;
     let connection = null, canPhoto = false, endedCleanly = false, silentNudges = 0;
+    let sessionStartMs = 0, compliance = null, restReminded = false;
     // Voiceprint: whether a parent turned it on, the child's stored voice, the voice to compare with (stored and on),
     // and enrollment in progress (`{embeddings, chunks, bytes, queue, waiting}`: the sentences read so far, the audio of
     // the one being read, the sentences still being turned into embeddings and how many of those there are).
@@ -282,6 +283,30 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       controller = abort;
       const stale = () => closed || signal.aborted || response !== generation;
       send({ type: 'response.start', response, turn });
+      if (compliance && sessionStartMs) {
+        const elapsedSec = Math.floor((Date.now() - sessionStartMs) / 1000);
+        if (compliance.usedSecondsToday + elapsedSec >= compliance.dailyLimitMinutes * 60) {
+          endedCleanly = true;
+          const bye = { speech: `今天和小熊已经学满 ${compliance.dailyLimitMinutes} 分钟啦，保护眼睛休息一下，明天再一起学哦，再见！`, board: [], await: false, end: true };
+          send({ type: 'segment', response, index: 0, ...bye });
+          let audio = false;
+          if (tts) {
+            try {
+              for await (const chunk of tts.synthesize(bye.speech, { signal })) {
+                if (stale()) return;
+                const header = Buffer.alloc(4);
+                header.writeUInt16BE(response & 0xffff, 0); header.writeUInt16BE(0, 2);
+                connection.sendBinary(Buffer.concat([header, chunk]));
+                audio = true;
+              }
+            } catch (error) { console.error('teacher limit tts error', error?.message); }
+          }
+          send({ type: 'segment.audio.done', response, index: 0, audio });
+          send({ type: 'response.done', response });
+          report(clock, 'daily_limit');
+          return;
+        }
+      }
       const record = { spoken: [], lines: [], boards: [], before: structuredClone(board.elements), played: null, entry: null };
       records.set(response, record);
       for (const id of records.keys()) if (records.size > 4) records.delete(id);
@@ -293,6 +318,10 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       if (image) text = '（孩子拍了照片）';
       else {
         const risk = riskInChild(text); if (risk) alertParent(risk, text);
+        if (safetyApi?.apiUrl && !risk) {
+          const ext = await checkExternalSafety(text, { ...safetyApi, role: 'user', fetchImpl, signal });
+          if (ext.risk) alertParent(ext.risk, text);
+        }
         const result = asked ? checkAnswer(asked, text) : null;
         if (result?.answered) {
           const count = tally(misses, result);
@@ -346,7 +375,12 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
           clock.model ??= Date.now() - asking;
           let raw = item, last = false;
           if (ALERT_KINDS.includes(raw?.alert)) alertParent(raw.alert, text);
-          const blocked = unsafeSpeech(`${raw?.speech ?? ''}\n${JSON.stringify(raw?.board ?? [])}`);
+          const candidateText = `${raw?.speech ?? ''}\n${JSON.stringify(raw?.board ?? [])}`;
+          let blocked = unsafeSpeech(candidateText);
+          if (!blocked && safetyApi?.apiUrl && raw?.speech) {
+            const ext = await checkExternalSafety(raw.speech, { ...safetyApi, role: 'assistant', fetchImpl, signal });
+            if (ext.blocked) blocked = ext.category;
+          }
           if (blocked) {
             console.warn('teacher safety', blocked);
             trace(`  拦下（${blocked}）：${JSON.stringify(raw?.speech ?? '')}`);
@@ -417,11 +451,19 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
     }
 
     async function* modelSegments(text, signal, { photo = false, verdict = '', guard = null, clock } = {}) {
+      let restNote = '';
+      if (compliance && sessionStartMs) {
+        const elapsedSec = Math.floor((Date.now() - sessionStartMs) / 1000);
+        if (!restReminded && elapsedSec >= compliance.restRemindMinutes * 60) {
+          restReminded = true;
+          restNote = `\n（系统提醒：孩子已经连续学了约 ${Math.round(elapsedSec / 60)} 分钟，请在这一轮顺口温和地提醒他保护眼睛、休息一会儿。）`;
+        }
+      }
       const messages = [
         { role: 'system', content: `${teacherPrompt}\n\n${skillsPrompt}\n\n${canPhoto ? photoPrompt : noPhotoPrompt}` },
         { role: 'system', content: `学情资料：\n${describeLearner(learner)}` },
         ...history,
-        { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n${photo ? '' : '孩子说：'}${text}${verdict ? `\n${verdict}` : ''}` }
+        { role: 'user', content: `当前白板：${JSON.stringify(board.elements)}\n${photo ? '' : '孩子说：'}${text}${verdict ? `\n${verdict}` : ''}${restNote}` }
       ];
       if (clock) { clock.prompt = messages.reduce((sum, message) => sum + message.content.length, 0); clock.history = history.length; }
       yield* checkedSegments(messages, (body, upstreamSignal) => fetchImpl(model.apiUrl, { method: 'POST', redirect: 'error',
@@ -475,6 +517,24 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         if (learner) return send({ type: 'error', code: 'session_already_started' });
         learner = typeof event.childId === 'string' ? api.learnerContext(ctx.familyId, event.childId.toLowerCase()) : null;
         if (!learner) return send({ type: 'error', code: 'child_not_found' });
+        const settings = api?.teacherSettingsFor?.(ctx.familyId, learner.child.id) ?? null;
+        if (requireConsent && settings && !settings.consent) {
+          learner = null;
+          return send({ type: 'error', code: 'guardian_consent_required' });
+        }
+        if (settings && settings.usedSecondsToday >= settings.dailyLimitMinutes * 60) {
+          learner = null;
+          return send({ type: 'error', code: 'daily_limit_reached' });
+        }
+        compliance = settings ? {
+          aiDisclosure: true,
+          consent: settings.consent,
+          dailyLimitMinutes: settings.dailyLimitMinutes,
+          restRemindMinutes: settings.restRemindMinutes,
+          usedSecondsToday: settings.usedSecondsToday,
+          usedMinutesToday: settings.usedMinutesToday
+        } : null;
+        sessionStartMs = Date.now();
         startedAt = new Date().toISOString();
         canPhoto = Array.isArray(event.capabilities) && event.capabilities.includes('photo');
         let resumed = false;
@@ -494,6 +554,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
         // `enrolled`: a voiceprint is stored that opens, whether or not it is on (as the parent API reports it).
         return send({ type: 'session.ready', session_id: sessionID, child: { name: learner.child.name, grade: learner.child.grade },
           voiceprint: voiceprint ? { enabled: voiceprintOn, enrolled: Boolean(enrolled) } : null,
+          ...(compliance ? { compliance } : {}),
           ...(resumed ? { resumed: true, board: board.elements } : {}),
           audio: { input: asr ? { format: 'pcm_s16le', sample_rate: 16_000, channels: 1 } : null,
             output: tts ? { format: 'pcm_s16le', sample_rate: tts.sampleRate, channels: 1 } : null } });
@@ -606,6 +667,10 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       }
     }, () => {
       closed = true; enrolling = null; clearTimeout(idleTimer); cancelResponse(); dropUtterance();
+      if (learner && sessionStartMs) {
+        const elapsed = Math.floor((Date.now() - sessionStartMs) / 1000);
+        try { api?.recordTeacherUsage?.(ctx.familyId, learner.child.id, elapsed); } catch { /* ignore */ }
+      }
       if (learner && history.length && !endedCleanly && resumeTtlMs > 0) {
         const timer = setTimeout(() => resumable.delete(sessionID), resumeTtlMs);
         timer.unref?.();

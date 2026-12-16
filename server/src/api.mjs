@@ -569,6 +569,9 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
     q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
     q('DELETE FROM voiceprints WHERE child_id = ?').run(child.id);
+    q('DELETE FROM teacher_settings WHERE child_id = ?').run(child.id);
+    q('DELETE FROM teacher_usage WHERE child_id = ?').run(child.id);
+    q('DELETE FROM teacher_feedback WHERE child_id = ?').run(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
@@ -664,6 +667,89 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('UPDATE teacher_alerts SET read_at = COALESCE(read_at, ?) WHERE id = ?').run(iso(), row.id);
     record(familyId, 'alert', row.id);
     return { ok: true };
+  });
+
+  // Phase 3: guardian consent, daily duration limits and usage summaries for the voice teacher.
+  const CONSENT_VERSION = '2026-12-16';
+  const DEFAULT_DAILY_LIMIT = 45;
+  const DEFAULT_REST_REMIND = 20;
+  const teacherSettingsFor = (familyId, childId) => {
+    const row = q('SELECT consent_at, consent_version, consent_by, daily_limit_minutes, rest_remind_minutes, updated_at FROM teacher_settings WHERE child_id = ?').get(childId);
+    const { date } = today(familyId);
+    const since = addDays(date, -6);
+    const usageRows = q('SELECT local_date, seconds, sessions FROM teacher_usage WHERE child_id = ? AND local_date >= ? ORDER BY local_date DESC').all(childId, since);
+    const todayRow = usageRows.find(r => r.local_date === date);
+    const usedSecondsToday = todayRow?.seconds ?? 0;
+    return {
+      consent: Boolean(row?.consent_at),
+      consentAt: row?.consent_at ?? null,
+      consentVersion: row?.consent_version || CONSENT_VERSION,
+      consentBy: row?.consent_by ?? '',
+      dailyLimitMinutes: row?.daily_limit_minutes ?? DEFAULT_DAILY_LIMIT,
+      restRemindMinutes: row?.rest_remind_minutes ?? DEFAULT_REST_REMIND,
+      usedSecondsToday,
+      usedMinutesToday: Math.round(usedSecondsToday / 60),
+      recentUsage: usageRows.map(r => ({ date: r.local_date, seconds: r.seconds, minutes: Math.round(r.seconds / 60), sessions: r.sessions }))
+    };
+  };
+  route('GET', '/v1/children/:id/teacher-settings', PARENT, ({ familyId, params }) => teacherSettingsFor(familyId, childIn(familyId, params.id).id));
+  route('PUT', '/v1/children/:id/teacher-settings', PARENT, ({ familyId, device, params, body }) => {
+    const child = childIn(familyId, params.id);
+    const current = q('SELECT consent_at, consent_version, consent_by, daily_limit_minutes, rest_remind_minutes FROM teacher_settings WHERE child_id = ?').get(child.id);
+    const dailyLimit = body.dailyLimitMinutes === undefined ? (current?.daily_limit_minutes ?? DEFAULT_DAILY_LIMIT) : integer(body.dailyLimitMinutes, 10, 120);
+    const restRemind = body.restRemindMinutes === undefined ? (current?.rest_remind_minutes ?? DEFAULT_REST_REMIND) : integer(body.restRemindMinutes, 5, 60);
+    let consentAt = current?.consent_at ?? null;
+    let consentVersion = current?.consent_version || '';
+    let consentBy = current?.consent_by || '';
+    if ('consent' in body) {
+      const agreed = bool(body.consent);
+      consentAt = agreed ? (consentAt ?? iso()) : null;
+      consentVersion = agreed ? CONSENT_VERSION : '';
+      consentBy = agreed ? (device.name || device.id) : '';
+    }
+    q(`INSERT INTO teacher_settings (child_id, family_id, consent_at, consent_version, consent_by, daily_limit_minutes, rest_remind_minutes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (child_id) DO UPDATE SET consent_at = excluded.consent_at, consent_version = excluded.consent_version,
+      consent_by = excluded.consent_by, daily_limit_minutes = excluded.daily_limit_minutes,
+      rest_remind_minutes = excluded.rest_remind_minutes, updated_at = excluded.updated_at`)
+      .run(child.id, familyId, consentAt, consentVersion, consentBy, dailyLimit, restRemind, iso());
+    return teacherSettingsFor(familyId, child.id);
+  });
+
+  // Phase 5: "讲错了" feedback loop (child or parent reports a bad explanation, mispronunciation, mishearing or slow turn).
+  const feedbackCategories = ['wrong_answer', 'bad_pronunciation', 'misheard', 'too_slow', 'other'];
+  const feedbackStatuses = ['open', 'resolved', 'exported'];
+  route('POST', '/v1/teacher-feedback', ANY, ({ familyId, body }) => {
+    const child = childIn(familyId, body.childId);
+    const category = oneOf(body.category ?? 'other', feedbackCategories);
+    const note = text(body.note, 300);
+    const summary = text(body.summary, 600);
+    const timing = body.timing && typeof body.timing === 'object' && !Array.isArray(body.timing) ? json(body.timing).slice(0, 1000) : '{}';
+    const id = randomUUID(), createdAt = iso();
+    q(`INSERT INTO teacher_feedback (id, family_id, child_id, category, note, summary, timing_json, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)`).run(id, familyId, child.id, category, note, summary, timing, createdAt);
+    return { id, childId: child.id, category, note, summary, status: 'open', createdAt };
+  });
+  route('GET', '/v1/teacher-feedback', PARENT, ({ familyId, query }) => {
+    const childFilter = query.get('childId');
+    const statusFilter = query.get('status');
+    const clauses = ['f.family_id = ?'], values = [familyId];
+    if (childFilter) { clauses.push('f.child_id = ?'); values.push(childIn(familyId, childFilter).id); }
+    if (statusFilter && feedbackStatuses.includes(statusFilter)) { clauses.push('f.status = ?'); values.push(statusFilter); }
+    const rows = q(`SELECT f.id, f.child_id, c.name AS child_name, f.category, f.note, f.summary, f.timing_json, f.status, f.created_at, f.resolved_at
+      FROM teacher_feedback f JOIN children c ON c.id = f.child_id WHERE ${clauses.join(' AND ')} ORDER BY f.created_at DESC LIMIT 100`).all(...values);
+    return {
+      items: rows.map(r => ({ id: r.id, childId: r.child_id, childName: r.child_name, category: r.category, note: r.note,
+        summary: r.summary, timing: (() => { try { return JSON.parse(r.timing_json || '{}'); } catch { return {}; } })(),
+        status: r.status, createdAt: r.created_at, resolvedAt: r.resolved_at }))
+    };
+  });
+  route('PATCH', '/v1/teacher-feedback/:id', PARENT, ({ familyId, params, body }) => {
+    const row = q('SELECT id FROM teacher_feedback WHERE id = ? AND family_id = ?').get(uuid(params.id), familyId) ?? fail(404, 'not_found');
+    const status = oneOf(body.status, feedbackStatuses);
+    const resolvedAt = status === 'open' ? null : iso();
+    q('UPDATE teacher_feedback SET status = ?, resolved_at = ? WHERE id = ?').run(status, resolvedAt, row.id);
+    return { id: row.id, status, resolvedAt };
   });
 
   route('POST', '/v1/homework/parse', PARENT, async ({ body, familyId, signal }) => {
@@ -1270,5 +1356,16 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
       .run(voiceprint.seal(embedding, childId), iso(), iso(), childId, familyId).changes > 0;
   }
 
-  return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
+  /** Records seconds spent in one voice teacher session under the family's local date (Phase 3 compliance). */
+  function recordTeacherUsage(familyId, childId, seconds) {
+    const secs = Math.max(0, Math.min(4 * 3600, Math.round(Number(seconds) || 0)));
+    if (closed || secs <= 0 || !q('SELECT 1 FROM children WHERE id = ? AND family_id = ?').get(childId, familyId)) return;
+    const { date } = today(familyId);
+    q(`INSERT INTO teacher_usage (child_id, family_id, local_date, seconds, sessions, updated_at) VALUES (?, ?, ?, ?, 1, ?)
+      ON CONFLICT (child_id, local_date) DO UPDATE SET seconds = seconds + excluded.seconds, sessions = sessions + 1, updated_at = excluded.updated_at`)
+      .run(childId, familyId, date, secs, iso());
+  }
+
+  return { handle, db, deviceFor, learnerContext, voiceprintFor, saveVoiceprint, teacherSettingsFor, recordTeacherUsage,
+    saveTeacherMemory, saveTeacherAlert, recordPractice, practiceByPoint, sweepFiles, close };
 }

@@ -64,10 +64,61 @@
 
     <!-- Signed in -->
     <div id="home" hidden>
+      <!-- Safety alerts from the voice teacher -->
+      <section id="alerts-card" class="card alert-card" hidden>
+        <h2>小熊老师安全提醒</h2>
+        <ul id="alerts" class="rows"></ul>
+      </section>
+
       <section class="card">
         <h2>孩子</h2>
         <ul id="children" class="rows"></ul>
         <button id="add-child" class="link" type="button">＋ 添加孩子</button>
+      </section>
+
+      <!-- Voice teacher compliance, duration, voiceprint, memory & feedback -->
+      <section id="teacher-card" class="card" hidden>
+        <div class="card-head">
+          <h2>小熊老师管理</h2>
+          <select id="teacher-child" class="compact-select" aria-label="选择孩子"></select>
+        </div>
+        <div class="teacher-section">
+          <h3>监护人同意与使用时长</h3>
+          <label class="toggle-row">
+            <input id="teacher-consent" type="checkbox">
+            <span>已阅读并同意孩子使用 AI 小熊老师（不保存对话原文和录音；识别到危险时会提醒家长）</span>
+          </label>
+          <p id="teacher-consent-meta" class="hint"></p>
+          <form id="teacher-limits-form" class="inline-form">
+            <label>每日上限（分钟）<input id="teacher-daily-limit" type="number" min="10" max="120" value="45"></label>
+            <label>休息提醒（分钟）<input id="teacher-rest-remind" type="number" min="5" max="60" value="20"></label>
+            <button class="secondary small" type="submit">保存时长</button>
+          </form>
+          <p id="teacher-usage-summary" class="hint"></p>
+        </div>
+        <div class="teacher-section">
+          <h3>声纹（只听孩子的声音）</h3>
+          <div class="inline-actions">
+            <label class="toggle-row">
+              <input id="teacher-voiceprint" type="checkbox">
+              <span id="teacher-voiceprint-label">开启声纹识别（默认关闭，需单独同意）</span>
+            </label>
+            <button id="teacher-voiceprint-reset" class="link danger" type="button" hidden>删除声纹</button>
+          </div>
+        </div>
+        <div class="teacher-section">
+          <div class="card-head">
+            <h3>最近的对话摘要</h3>
+            <button id="teacher-clear-memory" class="link danger" type="button">清除全部记忆</button>
+          </div>
+          <ul id="teacher-conversations" class="rows"></ul>
+          <h3>小熊记下的知识点</h3>
+          <ul id="teacher-points" class="rows"></ul>
+        </div>
+        <div class="teacher-section">
+          <h3>“讲错了”反馈记录</h3>
+          <ul id="teacher-feedback" class="rows"></ul>
+        </div>
       </section>
 
       <section class="card">

@@ -211,11 +211,129 @@ async function load() {
   me = meReply;
   if (me.device.role !== 'parent') { forget(); showAuth('这个凭证不是家长的。'); return; }
   $('#who').textContent = me.account ? `${me.account.name} · 家长管理` : '家长管理';
+  renderAlerts(me.alerts ?? []);
   renderChildren(me.children);
+  await renderTeacherPanel(me.children);
   renderParents(parents);
   renderDevices(devices.devices);
   renderAccount(me.account);
 }
+
+const alertLabels = { self_harm: '可能想伤害自己', abuse: '可能被打骂', bullying: '可能被欺负', stranger: '陌生人接触', injury: '身体受伤' };
+function renderAlerts(alerts) {
+  $('#alerts-card').hidden = !alerts.length;
+  $('#alerts').replaceChildren(...alerts.map(a => row(
+    `${a.childName} · ${alertLabels[a.kind] ?? a.kind}`,
+    `孩子说：“${a.words}”（${a.createdAt.slice(0, 16).replace('T', ' ')}）`,
+    [['知道了', () => attempt(async () => { await api('POST', `/v1/teacher-alerts/${a.id}/read`, {}); await load(); })]]
+  )));
+}
+
+let selectedTeacherChild = '';
+const feedbackLabels = { wrong_answer: '讲错了', bad_pronunciation: '读音不对', misheard: '没听清', too_slow: '反应太慢', other: '其他' };
+const pointStatusLabels = { learning: '在学', shaky: '不熟练', stuck: '卡住', mastered: '已掌握' };
+
+async function renderTeacherPanel(children) {
+  const card = $('#teacher-card');
+  if (!children.length) { card.hidden = true; return; }
+  card.hidden = false;
+  const select = $('#teacher-child');
+  if (!children.some(c => c.id === selectedTeacherChild)) selectedTeacherChild = children[0].id;
+  select.replaceChildren(...children.map(c => new Option(`${c.name}（${c.grade} 年级）`, c.id)));
+  select.value = selectedTeacherChild;
+  await loadTeacherChild(selectedTeacherChild);
+}
+
+async function loadTeacherChild(childId) {
+  if (!childId) return;
+  const [settings, vp, memory, feedback] = await Promise.all([
+    api('GET', `/v1/children/${childId}/teacher-settings`),
+    api('GET', `/v1/children/${childId}/voiceprint`),
+    api('GET', `/v1/children/${childId}/teacher-memory`),
+    api('GET', `/v1/teacher-feedback?childId=${encodeURIComponent(childId)}`)
+  ]);
+  $('#teacher-consent').checked = Boolean(settings.consent);
+  $('#teacher-consent-meta').textContent = settings.consent
+    ? `已于 ${String(settings.consentAt).slice(0, 16).replace('T', ' ')} 同意（版本 ${settings.consentVersion}）`
+    : '尚未记录监护人同意。开启“强制同意”后，孩子端需先勾选同意才能进入小熊老师。';
+  $('#teacher-daily-limit').value = String(settings.dailyLimitMinutes);
+  $('#teacher-rest-remind').value = String(settings.restRemindMinutes);
+  const recentText = settings.recentUsage.length
+    ? settings.recentUsage.slice(0, 5).map(u => `${u.date.slice(5)} ${u.minutes}分钟`).join(' · ')
+    : '近 7 天暂无使用记录';
+  $('#teacher-usage-summary').textContent = `今日已学 ${settings.usedMinutesToday} / ${settings.dailyLimitMinutes} 分钟 · ${recentText}`;
+
+  $('#teacher-voiceprint').disabled = !vp.available;
+  $('#teacher-voiceprint').checked = Boolean(vp.enabled);
+  $('#teacher-voiceprint-label').textContent = !vp.available
+    ? '服务端未安装声纹模型（当前不可用）'
+    : vp.enrolled ? '只听孩子的声音（已录入声纹）' : '只听孩子的声音（开启后孩子下次进入时读 3 句录入）';
+  $('#teacher-voiceprint-reset').hidden = !vp.enrolled;
+
+  const convs = memory.conversations ?? [];
+  $('#teacher-conversations').replaceChildren(...(convs.length ? convs.map(c => row(
+    c.summary,
+    `${c.endedAt.slice(0, 16).replace('T', ' ')} · ${c.turns} 轮${c.next ? ` · 下次：${c.next}` : ''}`,
+    [['删除', () => attempt(async () => { await api('DELETE', `/v1/children/${childId}/teacher-memory/conversations/${c.id}`); await loadTeacherChild(childId); }), true]]
+  )) : [empty('还没有对话摘要。')]));
+
+  const pts = memory.points ?? [];
+  $('#teacher-points').replaceChildren(...(pts.length ? pts.map(p => row(
+    `${p.point}（${pointStatusLabels[p.status] ?? p.status}）`,
+    p.note || `共见到 ${p.seen} 次`,
+    [['删除', () => attempt(async () => { await api('DELETE', `/v1/children/${childId}/teacher-memory/points/${p.id}`); await loadTeacherChild(childId); }), true]]
+  )) : [empty('还没有记录知识点。')]));
+
+  const items = feedback.items ?? [];
+  $('#teacher-feedback').replaceChildren(...(items.length ? items.map(f => row(
+    `[${feedbackLabels[f.category] ?? f.category}] ${f.note || f.summary || '（无文字备注）'}`,
+    `${f.createdAt.slice(0, 16).replace('T', ' ')} · 状态：${f.status === 'open' ? '待处理' : '已处理'}`,
+    f.status === 'open'
+      ? [['标为已处理', () => attempt(async () => { await api('PATCH', `/v1/teacher-feedback/${f.id}`, { status: 'resolved' }); await loadTeacherChild(childId); })]]
+      : []
+  )) : [empty('还没有收到“讲错了”反馈。')]));
+}
+
+$('#teacher-child').addEventListener('change', () => {
+  selectedTeacherChild = $('#teacher-child').value;
+  attempt(() => loadTeacherChild(selectedTeacherChild));
+});
+$('#teacher-consent').addEventListener('change', () => attempt(async () => {
+  await api('PUT', `/v1/children/${selectedTeacherChild}/teacher-settings`, { consent: $('#teacher-consent').checked });
+  await loadTeacherChild(selectedTeacherChild);
+  notice($('#teacher-consent').checked ? '已记录监护人同意。' : '已撤回监护人同意。', 'ok');
+}));
+$('#teacher-limits-form').addEventListener('submit', event => {
+  event.preventDefault();
+  attempt(async () => {
+    await api('PUT', `/v1/children/${selectedTeacherChild}/teacher-settings`, {
+      dailyLimitMinutes: Number($('#teacher-daily-limit').value),
+      restRemindMinutes: Number($('#teacher-rest-remind').value)
+    });
+    await loadTeacherChild(selectedTeacherChild);
+    notice('已保存小熊老师时长设置。', 'ok');
+  });
+});
+$('#teacher-voiceprint').addEventListener('change', () => attempt(async () => {
+  await api('PUT', `/v1/children/${selectedTeacherChild}/voiceprint`, { enabled: $('#teacher-voiceprint').checked });
+  await loadTeacherChild(selectedTeacherChild);
+}));
+$('#teacher-voiceprint-reset').addEventListener('click', async () => {
+  if (!await confirmDialog('删除已录入的声纹？', '删除后孩子下次使用小熊老师时需要重新读 3 句话录入。', '删除')) return;
+  await attempt(async () => {
+    await api('DELETE', `/v1/children/${selectedTeacherChild}/voiceprint`);
+    await loadTeacherChild(selectedTeacherChild);
+    notice('已删除声纹。', 'ok');
+  });
+});
+$('#teacher-clear-memory').addEventListener('click', async () => {
+  if (!await confirmDialog('清除小熊的全部记忆？', '会清除孩子档案、知识点和最近对话摘要（不影响错题本）。', '清除')) return;
+  await attempt(async () => {
+    await api('DELETE', `/v1/children/${selectedTeacherChild}/teacher-memory`);
+    await loadTeacherChild(selectedTeacherChild);
+    notice('已清除小熊的记忆。', 'ok');
+  });
+});
 
 function renderChildren(children) {
   const list = $('#children');

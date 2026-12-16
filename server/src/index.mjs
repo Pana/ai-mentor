@@ -41,6 +41,12 @@ function teacherVision() {
   const name = env.TEACHER_VISION_MODEL || env.MODEL_VISION_NAME || (env.MODEL_SUPPORTS_IMAGES === 'false' ? '' : model.model);
   return { apiUrl: model.apiUrl, apiKey: model.apiKey, model: name, thinking: env.TEACHER_VISION_THINKING || 'disabled' };
 }
+let teacherLog = process.env.TEACHER_LOG === '1';
+if (teacherLog && process.env.NODE_ENV === 'production' && process.env.ALLOW_PROD_TEACHER_LOG !== '1') {
+  console.warn('[COMPLIANCE WARNING] TEACHER_LOG=1 is disabled in production to prevent logging children\'s speech. Set ALLOW_PROD_TEACHER_LOG=1 only for short-lived debugging.');
+  teacherLog = false;
+}
+const safetyApi = process.env.SAFETY_API_URL ? { apiUrl: process.env.SAFETY_API_URL, apiKey: process.env.SAFETY_API_KEY || '' } : null;
 const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (process.env.DATA_DIR || './data') + '/android-updates', token: process.env.TUTOR_DEVICE_TOKEN, ...model,
   visionModel: process.env.MODEL_VISION_NAME || '', imagesSupported: process.env.MODEL_SUPPORTS_IMAGES !== 'false',
   voice: { token: process.env.TUTOR_DEVICE_TOKEN, mock: process.env.VOICE_MOCK === 'true' }, api, hanzi, poems,
@@ -48,7 +54,9 @@ const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (pro
     thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(),
     asrEndWindowMs: Number(process.env.VOLC_ASR_END_WINDOW_MS || 800),
     fillerDelayMs: process.env.TEACHER_FILLER_DELAY_MS === undefined ? 1000 : Number(process.env.TEACHER_FILLER_DELAY_MS),
-    log: process.env.TEACHER_LOG === '1', voiceprint } });
+    requireConsent: process.env.REQUIRE_GUARDIAN_CONSENT === '1',
+    safetyApi,
+    log: teacherLog, voiceprint } });
 // Uploads nothing refers to (pictures of a save that failed half way) are removed after FILE_SWEEP_GRACE_HOURS, checked
 // a minute after start and then every 6 hours. At least an hour, so a slow save is never cut short.
 const graceHours = Number(process.env.FILE_SWEEP_GRACE_HOURS);
