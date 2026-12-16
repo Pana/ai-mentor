@@ -713,6 +713,7 @@ export function timingLine(record) {
   parts.push(`全部 ${seconds(record.total)}`, `${record.segments}段`);
   if (record.retries) parts.push(`核对重试 ${record.retries}`);
   if (record.ttsErrors) parts.push(`合成失败 ${record.ttsErrors}`);
+  if (record.ttsChars) parts.push(`合成 ${record.ttsChars}字`);
   if (record.prompt !== undefined) parts.push(`提示 ${(record.prompt / 1000).toFixed(1)}k字 历史 ${record.history}条`);
   parts.push(record.result);
   return `[teacher timing] ${parts.join(' | ')}`;

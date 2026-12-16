@@ -4,6 +4,7 @@
 //        node scripts/teacher-timing-report.mjs server.log [more.log …]
 // The lines carry only numbers and a result, never the child's words, so the output is safe to share.
 import { readFileSync } from 'node:fs';
+import { summarizeCosts } from '../server/src/cost.mjs';
 
 const MARK = '[teacher timing] ';
 // Seconds the client waits in silence before it ends the child's turn (`endAfterMs`). Added to 开口 for an estimate of
@@ -32,6 +33,7 @@ export function parseLine(line) {
     if ((match = /^(\d+)段$/.exec(part))) record.segments = Number(match[1]);
     else if ((match = /^核对重试 (\d+)$/.exec(part))) record.retries = Number(match[1]);
     else if ((match = /^合成失败 (\d+)$/.exec(part))) record.ttsErrors = Number(match[1]);
+    else if ((match = /^合成 (\d+)字$/.exec(part))) record.ttsChars = Number(match[1]);
     else if ((match = /^提示 ([\d.]+)k字 历史 (\d+)条$/.exec(part))) { record.prompt = Number(match[1]) * 1000; record.history = Number(match[2]); }
   }
   if (record.first !== undefined && record.kind === '语音') {
@@ -87,6 +89,11 @@ export function report(records) {
   out.push(`- 合成失败过的轮：${ttsFailed}`);
   out.push(`- 孩子感受超过 2 秒的轮：${slow}（占有声音轮的 ${finished.length ? ((slow / finished.length) * 100).toFixed(1) : 0}%）`);
   if (prompts.length) out.push(`- 提示字数 P50 ${(percentile(prompts, 50) / 1000).toFixed(1)}k，P95 ${(percentile(prompts, 95) / 1000).toFixed(1)}k，最大 ${(Math.max(...prompts) / 1000).toFixed(1)}k`);
+  const costNormal = summarizeCosts(records.map(r => ({ ...r, speech: (r.speech ?? 0) * 1000 })));
+  const costPeak = summarizeCosts(records.map(r => ({ ...r, speech: (r.speech ?? 0) * 1000 })), { peak: true });
+  out.push('', '## 成本估算（按 2026 国内单价，含火山 ASR/TTS + DeepSeek 峰谷）', '');
+  out.push(`- 非高峰：共 ¥${costNormal.total.toFixed(4)}，约 ¥${costNormal.perTurn.toFixed(4)}/轮，约 **¥${costNormal.perMinute.toFixed(4)}/分钟**（ASR ¥${costNormal.asr.toFixed(4)} / 模型 ¥${costNormal.llm.toFixed(4)} / 合成 ¥${costNormal.tts.toFixed(4)}）`);
+  out.push(`- 放学高峰（14–18 点 DeepSeek 2×）：共 ¥${costPeak.total.toFixed(4)}，约 **¥${costPeak.perMinute.toFixed(4)}/分钟**`);
   return out.join('\n');
 }
 

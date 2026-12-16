@@ -28,6 +28,7 @@
     <symbol id="icon-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 10h1.5M9.5 10H11M13 10h1.5M16.5 10H18M8 14h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
     <symbol id="icon-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="3" stroke-dasharray="2.95 2.94"/><circle cx="12" cy="12" r="5.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="2" fill="currentColor"/></symbol>
     <symbol id="icon-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></symbol>
+    <symbol id="icon-flag" viewBox="0 0 24 24"><path d="M5 4v16M5 5h10l-1.5 4L15 13H5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   </svg>
 
   <div class="app" id="app">
@@ -43,6 +44,7 @@
           <svg class="on" aria-hidden="true"><use href="#icon-mic"/></svg><svg class="off" aria-hidden="true"><use href="#icon-mic-off"/></svg>
         </button>
         <button class="round" id="keyboard" type="button" aria-label="打字" aria-pressed="false"><svg aria-hidden="true"><use href="#icon-keyboard"/></svg></button>
+        <button class="round" id="feedback" type="button" aria-label="标记讲错了" title="标记这里讲错了或没听清"><svg aria-hidden="true"><use href="#icon-flag"/></svg></button>
         <button class="round" id="settings" type="button" aria-label="家长设置"><svg aria-hidden="true"><use href="#icon-gear"/></svg></button>
       </div>
     </header>
@@ -149,6 +151,25 @@
       <button class="secondary" id="sheet-leave" type="button" hidden>返回</button>
     </div>
   </div>
+
+  <dialog id="feedback-dialog">
+    <h2>标记刚才这一轮</h2>
+    <p>选一个问题，记下来帮小熊越讲越好：</p>
+    <form id="feedback-form" autocomplete="off">
+      <select id="feedback-category" aria-label="问题类型">
+        <option value="wrong_answer">讲错了 / 引导不好</option>
+        <option value="bad_pronunciation">读音不对（多音字/算式）</option>
+        <option value="misheard">没听清 / 识别错了</option>
+        <option value="too_slow">反应太慢</option>
+        <option value="other">其他问题</option>
+      </select>
+      <input id="feedback-note" type="text" maxlength="200" placeholder="简单记一句（选填）" aria-label="备注">
+      <div class="dialog-actions">
+        <button class="primary" type="submit">提交标记</button>
+        <button class="secondary" id="close-feedback" type="button">取消</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="settings-dialog">
     <h2>家长设置</h2>

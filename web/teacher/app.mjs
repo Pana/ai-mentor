@@ -300,6 +300,36 @@ $('input-bar').addEventListener('submit', event => {
   if (session.say($('draft').value)) $('draft').value = ''; // keep the text when the connection is down
 });
 
+// ---------- "讲错了" feedback ----------
+$('feedback').addEventListener('click', () => {
+  if (!token || !child) return;
+  $('feedback-note').value = '';
+  $('feedback-dialog').showModal();
+});
+$('close-feedback').addEventListener('click', () => $('feedback-dialog').close());
+$('feedback-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!token || !child) return;
+  const button = event.target.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const summary = [session.state.caption ? `小熊说：${session.state.caption}` : '',
+      `阶段：${session.state.phase}`].filter(Boolean).join(' | ');
+    await api('POST', '/v1/teacher-feedback', {
+      token,
+      body: { childId: child.id, category: $('feedback-category').value, note: $('feedback-note').value.trim(), summary }
+    });
+    $('feedback-dialog').close();
+    $('notice').hidden = false;
+    $('notice').textContent = '记下来啦，谢谢提醒小熊！';
+  } catch (error) {
+    $('notice').hidden = false;
+    $('notice').textContent = describe(error);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 // ---------- parent settings ----------
 
 $('settings').addEventListener('click', () => {
