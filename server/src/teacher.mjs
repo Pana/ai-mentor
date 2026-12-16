@@ -149,6 +149,7 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       const { capture } = current; current.capture = null;
       capture.finish({ result, endpoint: current.endpointed ? 'asr' : 'mic', replying: current.replying,
         ...(current.score !== undefined ? { voiceprint: Number(current.score.toFixed(3)) } : {}),
+        ...(current.voiceprintFailed ? { voiceprintFailed: true } : {}),
         ...(current.partial ? { partial: current.partial } : {}), ...extra });
     };
     const dropUtterance = (reason = 'dropped') => {
@@ -188,8 +189,8 @@ export function attachTeacher(server, { api, model = {}, vision = {}, asr = null
       const chunks = current.waiting.slice(), reference = speaker, seconds = current.bytes / PCM_BYTES_PER_SECOND;
       current.verdict = (async () => {
         let score = 1;
-        try { score = cosine(await voiceprint.embed(chunks), reference); } catch (error) { console.error('teacher voiceprint error', error?.message); }
-        current.score = score;
+        try { score = cosine(await voiceprint.embed(chunks), reference); current.score = score; }
+        catch (error) { current.voiceprintFailed = true; console.error('teacher voiceprint error', error?.message); } // heard, but no score to record
         const ok = score >= voiceprint.threshold;
         trace(`声纹 ${score.toFixed(2)}（${seconds.toFixed(1)} 秒）${ok ? '是孩子' : '不是孩子的声音，不听'}`);
         if (closed || current.dropped) return ok;

@@ -72,12 +72,14 @@ test('recordings: off without days; kept, counted, cut at the limit, swept by da
   clock = new Date(2027, 0, 30).getTime();
   assert.equal(createRecordings({ dir, days: 0, now: () => clock }).sweep().files, 2);
   assert.deepEqual(readdirSync(join(dir, child)), []);
-  const again = recordings.start(child, { session: 's', n: 5 });
+  // The server restarted with it on again: counts are read from disk once.
+  const restarted = createRecordings({ dir, days: 14, now: () => clock });
+  const again = restarted.start(child, { session: 's', n: 5 });
   again.push(new Uint8Array(3200));
   await again.finish({ result: 'heard' });
-  assert.equal(recordings.remove(child), 1);
+  assert.equal(restarted.remove(child), 1);
   assert.equal(existsSync(join(dir, child)), false);
-  assert.deepEqual(recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
+  assert.deepEqual(restarted.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
 });
 
 const key = Buffer.alloc(32, 7);
@@ -86,14 +88,23 @@ const fakeVoiceprint = { dim: 3, threshold: 0.5, ...voiceprintCipher(key), async
   return Float32Array.from(first === 1 ? [1, 0, 0] : [0, 1, 0]);
 } };
 const voice = (who, seconds) => new Uint8Array(Math.round(32_000 * seconds)).fill(who);
+/** What the stand-in recognizer hears: 1 is the child, 4 a cough (no words), anything else someone else. */
+const HEARD = { 1: '我会了', 4: '' };
 
 async function setup(t, { days = 14 } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-api-'));
   const recordings = createRecordings({ dir: join(dataDir, 'recordings'), days });
+  // Every write the teacher starts, so a test reads the files once they are on disk rather than after a guessed delay.
+  const writes = [];
+  const start = recordings.start;
+  recordings.start = (...args) => {
+    const capture = start(...args), finish = capture.finish;
+    return { ...capture, finish: outcome => { const written = finish(outcome); writes.push(written); return written; } };
+  };
   const api = createApi({ dataDir, bootstrapToken, voiceprint: fakeVoiceprint, recordings });
   const asr = { stream({ onText }) {
     let heard = '';
-    return { write(pcm) { heard = pcm[0] === 1 ? '我会了' : pcm[0] === 4 ? '' : '妈妈在打电话'; if (heard) onText(heard); },
+    return { write(pcm) { heard = HEARD[pcm[0]] ?? '妈妈在打电话'; if (heard) onText(heard); },
       end: async () => ({ text: heard }), abort() {} };
   } };
   const fetchImpl = async (url, init) => (JSON.parse(init.body).stream ? new Response('data: [DONE]\n\n')
@@ -132,8 +143,11 @@ async function setup(t, { days = 14 } = {}) {
     return { ws, events, until, send };
   }
   const settle = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
-  const saved = () => files(join(dataDir, 'recordings', childId)).filter(name => name.endsWith('.json'))
-    .map(name => JSON.parse(readFileSync(join(dataDir, 'recordings', childId, name), 'utf8')));
+  const saved = async () => {
+    await Promise.all(writes);
+    return files(join(dataDir, 'recordings', childId)).filter(name => name.endsWith('.json'))
+      .map(name => JSON.parse(readFileSync(join(dataDir, 'recordings', childId, name), 'utf8')));
+  };
   return { connect, call, parent, childId, dataDir, saved, settle };
 }
 
@@ -149,7 +163,7 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   ws.send(voice(1, 1)); send({ type: 'input.audio.end', turn: 1 });
   await until(e => e.type === 'input.transcript.final' && e.turn === 1);
   await settle();
-  assert.deepEqual(saved(), []);
+  assert.deepEqual((await saved()), []);
 
   // On, during the conversation: the next sentences are kept.
   assert.equal((await call('PUT', `/v1/children/${childId}/recordings`, parent, { enabled: 'yes' })).error, 'invalid_input');
@@ -160,7 +174,7 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   await until(e => e.type === 'input.transcript.empty' && e.turn === 3);
   ws.send(voice(2, 0.5)); send({ type: 'input.audio.cancel' }); // dropped by the client
   await settle();
-  const kept = saved().sort((a, b) => a.n - b.n);
+  const kept = (await saved()).sort((a, b) => a.n - b.n);
   assert.deepEqual(kept.map(m => [m.result, m.text ?? null, m.turn ?? null]), [['heard', '我会了', 2], ['heard_nothing', null, 3], ['cancelled', null, null]]);
   assert.deepEqual(kept.map(m => m.seconds), [1, 0.4, 0.5]);
   assert.equal(kept[0].endpoint, 'mic');
@@ -180,7 +194,7 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   for (let i = 0; i < 3; i++) { enroll.ws.send(voice(1, 2)); enroll.send({ type: 'input.audio.end' }); }
   await enroll.until(e => e.type === 'voiceprint.enroll.done');
   await settle();
-  assert.equal(saved().length, 3, 'enrollment sentences are not conversation');
+  assert.equal((await saved()).length, 3, 'enrollment sentences are not conversation');
   const next = await connect();
   next.send({ type: 'session.start', childId });
   await next.until(e => e.type === 'session.ready');
@@ -189,7 +203,7 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   next.ws.send(voice(2, 0.5));
   next.send({ type: 'input.audio.cancel' });
   await settle();
-  const other = saved().find(m => m.result === 'other_voice');
+  const other = (await saved()).find(m => m.result === 'other_voice');
   assert.ok(other, 'the other voice is kept for testing the voiceprint');
   assert.equal(other.voiceprint, 0);
   assert.equal(other.seconds, 2.5, 'the whole sentence, also after it was rejected');
@@ -200,7 +214,7 @@ test('recordings: the parent turns it on per child; each sentence is kept with w
   ws.send(voice(1, 1)); send({ type: 'input.audio.end', turn: 4 });
   await until(e => e.type === 'input.transcript.final' && e.turn === 4);
   await settle();
-  assert.equal(saved().length, 1);
+  assert.equal((await saved()).length, 1);
   await call('DELETE', `/v1/children/${childId}`, parent);
   assert.equal(existsSync(join(dataDir, 'recordings', childId)), false);
 });
@@ -215,7 +229,77 @@ test('recordings: a server without TEACHER_RECORDINGS_DAYS keeps nothing even wh
   ws.send(voice(1, 1)); send({ type: 'input.audio.end', turn: 1 });
   await until(e => e.type === 'input.transcript.final');
   await settle();
-  assert.deepEqual(saved(), []);
+  assert.deepEqual((await saved()), []);
+});
+
+test('recordings: a big chunk is cut at the limit, empty chunks are ignored, deletion wins over a write under way', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-edge-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const recordings = createRecordings({ dir, days: 1, now: () => new Date(2026, 11, 1, 9).getTime() });
+  const child = randomUUID();
+  const huge = recordings.start(child, { session: 's', n: 1 });
+  for (let i = 0; i < 10_000; i++) huge.push(new Uint8Array(0));
+  huge.push(new Uint8Array(4 * 1024 * 1024)); // one WebSocket message, past the limit on its own
+  assert.equal(await huge.finish({ result: 'heard' }), true);
+  const [json] = files(join(dir, child)).filter(name => name.endsWith('.json'));
+  const meta = JSON.parse(readFileSync(join(dir, child, json), 'utf8'));
+  assert.deepEqual([meta.seconds, meta.cutAtSeconds, meta.keepUntil], [MAX_SECONDS, MAX_SECONDS, '2026-12-02']);
+  assert.equal(recordings.stats(child).bytes, 44 + MAX_SECONDS * 32_000 + readFileSync(join(dir, child, json)).length, 'audio, header and notes are counted');
+
+  const pending = recordings.start(child, { session: 's', n: 2 });
+  pending.push(new Uint8Array(3200));
+  const written = pending.finish({ result: 'heard' });
+  assert.equal(recordings.stats(child).sentences, 2, 'counted while it is being written');
+  assert.equal(recordings.remove(child), 2);
+  assert.equal(await written, false);
+  assert.deepEqual(files(join(dir, child)), [], 'nothing written after the parent deleted everything');
+  assert.deepEqual(recordings.stats(child), { sentences: 0, bytes: 0, oldestDay: null });
+});
+
+test('recordings: each day keeps the deadline it was made with', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-days-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let clock = new Date(2026, 11, 1, 9).getTime();
+  const child = randomUUID();
+  const one = createRecordings({ dir, days: 1, now: () => clock }).start(child, { session: 's', n: 1 });
+  one.push(new Uint8Array(3200));
+  await one.finish({ result: 'heard' });
+  assert.equal(readFileSync(join(dir, child, '2026-12-01', '.keep-until'), 'utf8').trim(), '2026-12-02');
+  clock = new Date(2026, 11, 3, 9).getTime();
+  // Turned off, or turned up to 30 days: neither keeps the one-day recordings longer than promised.
+  assert.equal(createRecordings({ dir, days: 30, now: () => clock }).sweep().files, 2);
+  assert.equal(existsSync(join(dir, child, '2026-12-01')), false);
+  // Turned down: what is kept goes sooner.
+  clock = new Date(2026, 11, 3, 9).getTime();
+  const long = createRecordings({ dir, days: 30, now: () => clock }).start(child, { session: 's', n: 2 });
+  long.push(new Uint8Array(3200));
+  await long.finish({ result: 'heard' });
+  clock = new Date(2026, 11, 6, 9).getTime();
+  assert.equal(createRecordings({ dir, days: 0, now: () => clock }).sweep().files, 0, 'off: kept until its own day');
+  assert.equal(createRecordings({ dir, days: 2, now: () => clock }).sweep().files, 2, 'down to 2 days: goes now');
+});
+
+test('recordings: what is kept can still be seen and deleted after the server turns recording off', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'littlebear-recordings-off-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const childId = randomUUID();
+  const before = createRecordings({ dir: join(dataDir, 'recordings'), days: 14 }).start(childId, { session: 's', n: 1 });
+  before.push(new Uint8Array(3200));
+  await before.finish({ result: 'heard' });
+  const api = createApi({ dataDir, bootstrapToken, recordings: createRecordings({ dir: join(dataDir, 'recordings'), days: 0 }) });
+  t.after(() => api.close());
+  const server = (await import('node:http')).createServer(api.handle).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (method, path, token, body) => (await fetch(`${base}${path}`, { method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined })).json();
+  const parent = (await call('POST', '/v1/devices/bootstrap', null, { token: bootstrapToken, deviceId: randomUUID(), name: 'iPhone' })).deviceToken;
+  await call('PUT', `/v1/children/${childId}`, parent, { name: '林林', grade: 2 });
+  const state = await call('GET', `/v1/children/${childId}/recordings`, parent);
+  assert.deepEqual([state.available, state.sentences], [false, 1]);
+  assert.equal((await call('DELETE', `/v1/children/${childId}/recordings`, parent)).sentences, 0);
+  assert.equal(existsSync(join(dataDir, 'recordings', childId)), false);
 });
 
 test('recordings: a full disk or bad folder never breaks the conversation', async t => {

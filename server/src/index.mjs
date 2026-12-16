@@ -16,8 +16,10 @@ const voiceprint = await createVoiceprint({ modelPath: process.env.SPEAKER_MODEL
   key: parseKey(process.env.VOICEPRINT_KEY), threshold: Number(process.env.SPEAKER_THRESHOLD || DEFAULT_THRESHOLD),
   quiet: !process.env.SPEAKER_MODEL && !process.env.VOICEPRINT_KEY });
 // Saved conversation audio (保存对话录音) for testing: off unless TEACHER_RECORDINGS_DAYS is set, and then only for a
-// child whose parent turns it on. Kept that many days in DATA_DIR/recordings.
-const recordings = createRecordings({ dir: join(process.env.DATA_DIR || './data', 'recordings'), days: Number(process.env.TEACHER_RECORDINGS_DAYS || 0) });
+// child whose parent turns it on. Kept that many days in TEACHER_RECORDINGS_DIR (default DATA_DIR/recordings), which
+// backups of DATA_DIR should leave out: a deleted recording must not live on in a backup.
+const recordings = createRecordings({ dir: process.env.TEACHER_RECORDINGS_DIR || join(process.env.DATA_DIR || './data', 'recordings'),
+  days: Number(process.env.TEACHER_RECORDINGS_DAYS || 0) });
 if (recordings.enabled) console.log(`Teacher recordings: allowed per child, kept ${recordings.days} days`);
 const api = createApi({ dataDir: process.env.DATA_DIR || './data', bootstrapToken: process.env.PARENT_BOOTSTRAP_TOKEN || '', model, voiceprint, recordings });
 const asr = createVolcAsr({ apiKey: process.env.VOLC_ASR_API_KEY, resourceId: process.env.VOLC_ASR_RESOURCE_ID,
