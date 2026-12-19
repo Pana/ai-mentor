@@ -132,6 +132,8 @@ export function createGateway(config, { fetchImpl = fetch, now = Date.now } = {}
     if (config.hanzi && await config.hanzi(req, res)) return;
     // 小熊读诗: the /poems/ page and /v1/poems/*.
     if (config.poems && await config.poems(req, res)) return;
+    // 背单词: the /words/ page, its word library and audio; the child's progress is the family API's (/v1/words/today …).
+    if (config.words && await config.words(req, res)) return;
     // Voice teacher web page at /teacher/ (its WebSocket is attached below).
     if (teacherPage && await teacherPage(req, res)) return;
     // Parent web page at /parent/: family management (children, parents, invite and pairing codes, devices, account).

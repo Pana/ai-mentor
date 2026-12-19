@@ -2,6 +2,7 @@ import { createGateway } from './gateway.mjs';
 import { createApi, FILE_GRACE_MS } from './api.mjs';
 import { createHanzi } from './hanzi.mjs';
 import { createPoems } from './poems.mjs';
+import { createWords } from './words.mjs';
 import { createVolcAsr } from './volc-asr.mjs';
 import { createVolcTts } from './volc-tts.mjs';
 import { createVoiceprint, DEFAULT_THRESHOLD, parseKey } from './voiceprint.mjs';
@@ -29,6 +30,13 @@ const poemsTts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process
 const poems = createPoems({ token: process.env.TUTOR_DEVICE_TOKEN, dataDir: process.env.DATA_DIR || './data',
   libraryPath: process.env.POEMS_DB || undefined, tts: poemsTts, coverBase: process.env.POEMS_COVER_BASE || '', artBase: process.env.POEMS_ART_BASE || '',
   model: { ...model, model: process.env.POEMS_MODEL_NAME || model.model, thinking: process.env.POEMS_MODEL_THINKING || 'disabled' } });
+// 背单词读英文单词和例句：WORDS_TTS_SPEAKER 设一个英文音色；没设就用小熊老师的声音。存成 mp3，读得稍慢一点。
+const wordsTts = createVolcTts({ apiKey: process.env.VOLC_TTS_API_KEY || process.env.VOLC_ASR_API_KEY,
+  resourceId: process.env.VOLC_TTS_RESOURCE_ID, speaker: process.env.WORDS_TTS_SPEAKER || process.env.VOLC_TTS_SPEAKER,
+  url: process.env.VOLC_TTS_URL, speechRate: Number(process.env.WORDS_TTS_SPEECH_RATE ?? -10), format: 'mp3' });
+// 单词配图在 OSS 上：WORDS_ART_BASE 指到放 <slug>.webp 的目录；没配就用 emoji。
+const words = createWords({ dataDir: process.env.DATA_DIR || './data', tts: wordsTts, asr, artBase: process.env.WORDS_ART_BASE || '',
+  deviceFor: req => api.deviceFor(req) });
 /**
  * The model that reads the photo a child takes for 小熊老师. Its own vendor (TEACHER_VISION_API_URL + _API_KEY), or the
  * main vendor with MODEL_VISION_NAME, or the main model itself unless MODEL_SUPPORTS_IMAGES=false. The main key is
@@ -43,7 +51,7 @@ function teacherVision() {
 }
 const server = createGateway({ updateDir: process.env.ANDROID_UPDATE_DIR || (process.env.DATA_DIR || './data') + '/android-updates', token: process.env.TUTOR_DEVICE_TOKEN, ...model,
   visionModel: process.env.MODEL_VISION_NAME || '', imagesSupported: process.env.MODEL_SUPPORTS_IMAGES !== 'false',
-  voice: { token: process.env.TUTOR_DEVICE_TOKEN, mock: process.env.VOICE_MOCK === 'true' }, api, hanzi, poems,
+  voice: { token: process.env.TUTOR_DEVICE_TOKEN, mock: process.env.VOICE_MOCK === 'true' }, api, hanzi, poems, words,
   teacher: { asr, tts, model: { apiUrl: model.apiUrl, apiKey: model.apiKey, model: process.env.TEACHER_MODEL_NAME || model.model,
     thinking: process.env.TEACHER_MODEL_THINKING || 'disabled' }, vision: teacherVision(), log: process.env.TEACHER_LOG === '1', voiceprint } });
 // Uploads nothing refers to (pictures of a save that failed half way) are removed after FILE_SWEEP_GRACE_HOURS, checked

@@ -126,6 +126,17 @@ const migrations = [`
     id TEXT PRIMARY KEY, family_id TEXT NOT NULL, child_id TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT NOT NULL,
     turns INTEGER NOT NULL, summary TEXT NOT NULL, next_step TEXT NOT NULL DEFAULT '');
   CREATE INDEX teacher_sessions_child ON teacher_sessions (child_id, ended_at);
+`, `
+  -- 背单词 (words.mjs, docs/words-plan.md): one row per word a child has met. \`box\` 1–6 decides when it comes back
+  -- (words.mjs BOX_DAYS); \`due\` is the family's local date of its next review. \`status\`: learning, mastered (right
+  -- in box 6) or killed (斩: the child already knew it). Dates are local dates; \`last_review\` makes only the day's
+  -- first answer count. Every answer also goes into practice_records (skill 'words').
+  CREATE TABLE word_progress (
+    child_id TEXT NOT NULL, family_id TEXT NOT NULL, word TEXT NOT NULL, box INTEGER NOT NULL, due TEXT, status TEXT NOT NULL,
+    right_count INTEGER NOT NULL DEFAULT 0, wrong_count INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL,
+    last_review TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (child_id, word));
+  -- What a parent chose for 背单词: new words a day, the most reviews a day, and which words come first. JSON.
+  CREATE TABLE word_settings (child_id TEXT PRIMARY KEY, family_id TEXT NOT NULL, settings TEXT NOT NULL, updated_at TEXT NOT NULL);
 `];
 
 export function openDatabase(path) {
