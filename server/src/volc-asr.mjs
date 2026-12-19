@@ -147,7 +147,8 @@ export function createVolcAsr({ apiKey, resourceId = DEFAULT_RESOURCE_ID, url = 
         abort
       };
     },
-    async transcribe(pcm, { signal } = {}) {
+    /** One short recording to text. `language` defaults to Chinese (which also hears English words mixed in). */
+    async transcribe(pcm, { signal, language = 'zh-CN' } = {}) {
       if (!Buffer.isBuffer(pcm) || pcm.length < 320) throw new Error('audio_too_short');
       if (pcm.length > 1_600_000) throw new Error('audio_too_large');
       const requestId = randomUUID();
@@ -182,7 +183,7 @@ export function createVolcAsr({ apiKey, resourceId = DEFAULT_RESOURCE_ID, url = 
           try {
             ws.send(fullRequestFrame({
               user: { uid: 'littlebear-hanzi' },
-              audio: { language: 'zh-CN', format: 'pcm', codec: 'raw', rate: 16_000, bits: 16, channel: 1 },
+              audio: { language, format: 'pcm', codec: 'raw', rate: 16_000, bits: 16, channel: 1 },
               request: { model_name: 'bigmodel', enable_itn: false, enable_punc: true, enable_ddc: false,
                 show_utterances: true }
             }, sequence++));

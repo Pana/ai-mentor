@@ -7,6 +7,7 @@ import { openDatabase, transaction } from './db.mjs';
 import { skills } from './skills/index.mjs';
 import { homeworkSubjects, parseBody, validateParseReply } from './parse.mjs';
 import { MAX_POINTS, MAX_SESSIONS, NICKNAME_MAX, ageOn, memoryCard, mergeProfile, profileLists } from './memory.mjs';
+import { LEVELS, NEW_PER_DAY, REVIEW_CAP, loadWords, nextProgress, normalizeSettings, planDay } from './words.mjs';
 
 /**
  * Phase-1 homework API: families, devices, homework, routines, submissions, reviews, rewards, files and a change feed.
@@ -134,7 +135,7 @@ async function readBody(req, max) {
  *   practiceByPoint: Function, sweepFiles: Function, close: Function}} `handle(req, res)` answers `/v1/*` requests
  *   (resolves false for paths it does not own); the rest serve the voice teacher and maintenance
  */
-export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now, voiceprint = null }) {
+export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl = fetch, now = Date.now, voiceprint = null, words = loadWords() }) {
   if (bootstrapToken && (bootstrapToken.length < 24 || /\s/.test(bootstrapToken))) throw new Error('PARENT_BOOTSTRAP_TOKEN must contain at least 24 non-space characters');
   mkdirSync(join(dataDir, 'files'), { recursive: true });
   const db = openDatabase(join(dataDir, 'littlebear.db'));
@@ -569,6 +570,8 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
     q('DELETE FROM teacher_alerts WHERE child_id = ?').run(child.id);
     q('DELETE FROM practice_records WHERE child_id = ?').run(child.id);
     q('DELETE FROM voiceprints WHERE child_id = ?').run(child.id);
+    q('DELETE FROM word_progress WHERE child_id = ?').run(child.id);
+    q('DELETE FROM word_settings WHERE child_id = ?').run(child.id);
     q('DELETE FROM children WHERE id = ?').run(child.id);
     record(familyId, 'child', child.id, 'DELETE');
     return { ok: true };
@@ -657,6 +660,58 @@ export function createApi({ dataDir, bootstrapToken = '', model = {}, fetchImpl 
 
   // The mistake book: what the child practised with the voice teacher, weak points first.
   route('GET', '/v1/children/:id/practice', PARENT, ({ familyId, params }) => practiceSummary(childIn(familyId, params.id).id));
+
+  // 背单词 (words.mjs, docs/words-plan.md). The child's tablet asks for today's words and sends each answer; the day
+  // is the family's local date. Answers to the quizzes also go into the mistake book (skill 'words').
+  const wordSettings = childId => normalizeSettings(JSON.parse(q('SELECT settings FROM word_settings WHERE child_id = ?').get(childId)?.settings ?? '{}'));
+  const wordRow = r => ({ word: r.word, box: r.box, due: r.due, status: r.status, right: r.right_count, wrong: r.wrong_count,
+    firstSeen: r.first_seen, lastReview: r.last_review });
+  const wordProgress = childId => q('SELECT * FROM word_progress WHERE child_id = ?').all(childId).map(wordRow);
+  function wordDay(familyId, childId) {
+    const settings = wordSettings(childId);
+    return { settings, ...planDay({ words: words.words, progress: wordProgress(childId), settings, date: today(familyId).date }) };
+  }
+  route('GET', '/v1/words/today', ANY, ({ familyId, query }) => wordDay(familyId, childIn(familyId, query.get('childId')).id));
+  // {childId, word, mode: learn | review | kill | unkill, correct, question, given}: one answer, or 斩 / un-斩 a word.
+  route('POST', '/v1/words/answers', ANY, ({ familyId, body }) => transaction(db, () => {
+    const child = childIn(familyId, body.childId);
+    const entry = words.byWord.get(typeof body.word === 'string' ? body.word : '') ?? fail(404, 'word_not_found');
+    const mode = oneOf(body.mode, ['learn', 'review', 'kill', 'unkill']);
+    const answered = mode === 'learn' || mode === 'review';
+    const correct = answered ? bool(body.correct) : false;
+    const question = text(body.question, 60), given = text(body.given, 40);
+    const { date } = today(familyId);
+    const row = q('SELECT * FROM word_progress WHERE child_id = ? AND word = ?').get(child.id, entry.word);
+    const next = nextProgress(row ? wordRow(row) : null, { mode, correct, date });
+    q(`INSERT INTO word_progress (child_id, family_id, word, box, due, status, right_count, wrong_count, first_seen, last_review, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (child_id, word) DO UPDATE SET box = excluded.box, due = excluded.due,
+      status = excluded.status, right_count = excluded.right_count, wrong_count = excluded.wrong_count, last_review = excluded.last_review,
+      updated_at = excluded.updated_at`).run(child.id, familyId, entry.word, next.box, next.due ?? null, next.status, next.right, next.wrong,
+      next.firstSeen, next.lastReview ?? null, iso());
+    if (answered) recordPractice(familyId, child.id, { answered: true, subject: 'ENGLISH', skill: 'words', point: `单词 ${entry.word}`,
+      question: question || entry.word, given, correct });
+    return { word: wordRow(q('SELECT * FROM word_progress WHERE child_id = ? AND word = ?').get(child.id, entry.word)), today: wordDay(familyId, child.id) };
+  }));
+  // What a parent (or the child's own page) sees: today's numbers, the words missed most, the 斩 ones, and every word
+  // met so far (学过的单词), the newest first.
+  route('GET', '/v1/children/:id/words', ANY, ({ familyId, params }) => {
+    const child = childIn(familyId, params.id);
+    const progress = wordProgress(child.id);
+    const hard = progress.filter(p => p.status === 'learning' && p.wrong >= 2).sort((a, b) => b.wrong - a.wrong).slice(0, 30);
+    const order = new Map(words.words.map((w, i) => [w.word, i]));
+    const learned = progress.sort((a, b) => (a.firstSeen < b.firstSeen ? 1 : a.firstSeen > b.firstSeen ? -1 : order.get(a.word) - order.get(b.word)))
+      .map(({ word, box, status, right, wrong, firstSeen }) => ({ word, box, status, right, wrong, firstSeen }));
+    return { today: wordDay(familyId, child.id), hard, killed: progress.filter(p => p.status === 'killed').map(p => p.word), learned,
+      limits: { newPerDay: NEW_PER_DAY, reviewCap: REVIEW_CAP, startLevel: LEVELS } };
+  });
+  route('PUT', '/v1/children/:id/words/settings', PARENT, ({ familyId, params, body }) => {
+    const child = childIn(familyId, params.id);
+    const settings = { newPerDay: integer(body.newPerDay, NEW_PER_DAY.min, NEW_PER_DAY.max),
+      reviewCap: integer(body.reviewCap, REVIEW_CAP.min, REVIEW_CAP.max), startLevel: integer(body.startLevel, LEVELS.min, LEVELS.max) };
+    q(`INSERT INTO word_settings (child_id, family_id, settings, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (child_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at`).run(child.id, familyId, JSON.stringify(settings), iso());
+    return wordDay(familyId, child.id);
+  });
 
   // A parent saw the voice teacher's alert: it leaves every parent's list (they share one family).
   route('POST', '/v1/teacher-alerts/:id/read', PARENT, ({ familyId, params }) => {

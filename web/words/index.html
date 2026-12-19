@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="小熊背单词">
+  <meta name="theme-color" content="#f5f1e8">
+  <title>小熊背单词</title>
+  <link rel="icon" type="image/png" href="brand/favicon.png">
+  <link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <svg width="0" height="0" class="defs" aria-hidden="true">
+    <symbol id="icon-speaker" viewBox="0 0 24 24"><path fill="currentColor" d="M4 9.5h3.2L12 5.6v12.8l-4.8-3.9H4a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1Z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="icon-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></symbol>
+    <symbol id="icon-sword" viewBox="0 0 24 24"><path d="M14.5 3.5h6v6L10 20l-2.5.5L4 17l.5-2.5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M3 21l3-3M8 13l3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  </svg>
+
+  <div class="app" id="app">
+    <header class="top">
+      <button class="leave" id="leave" type="button" hidden><svg aria-hidden="true"><use href="#icon-close"/></svg><span id="leave-text">结束</span></button>
+      <div class="brand">
+        <img class="brand-bear" src="brand/logo-round.png" alt="">
+        <div class="brand-text"><strong>小熊背单词</strong><span id="who"></span></div>
+      </div>
+      <div class="progress" id="progress" hidden><div class="progress-bar"><span id="progress-fill"></span></div><span id="progress-text"></span></div>
+    </header>
+
+    <main class="stage">
+      <!-- Connect this device (pairing code), pick the child. -->
+      <section class="screen sheet" id="screen-connect">
+        <img class="sheet-bear" src="brand/logo-round.png" alt="">
+        <div id="connect-loading"><p class="note">正在连接…</p></div>
+        <form id="pair-form" autocomplete="off" hidden>
+          <h1>连接小熊背单词</h1>
+          <label for="pair-code">配对码</label>
+          <input id="pair-code" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="6 位数字" required>
+          <button class="primary" type="submit">连接</button>
+          <p class="note">请家长在小熊伴学家长端生成配对码。</p>
+        </form>
+        <div id="pick" hidden>
+          <h1>谁来背单词？</h1>
+          <div class="children" id="children"></div>
+        </div>
+        <p class="error" id="connect-error" role="alert" hidden></p>
+      </section>
+
+      <!-- Today: what is waiting, and the parent's settings. -->
+      <section class="screen home" id="screen-home" hidden>
+        <div class="today card">
+          <h1 id="home-title">今天的单词</h1>
+          <div class="counts">
+            <div class="count"><strong id="count-review">0</strong><span>个要复习</span></div>
+            <div class="count new"><strong id="count-new">0</strong><span>个新单词</span></div>
+          </div>
+          <p class="note" id="home-note"></p>
+          <button class="primary big" id="start" type="button">开始</button>
+        </div>
+        <div class="stats" id="stats"></div>
+        <button class="card learned-entry" id="open-learned" type="button" hidden>
+          <span class="learned-entry-text"><b>学过的单词</b><span id="learned-entry-count"></span></span>
+          <span class="chevron" aria-hidden="true">›</span>
+        </button>
+        <form class="card settings" id="settings" hidden>
+          <h2>家长设置</h2>
+          <label>每天新学 <select id="set-new"></select> 个单词</label>
+          <label>每天最多复习 <select id="set-review"></select> 个</label>
+          <label>从哪一级开始
+            <select id="set-level">
+              <option value="1">第 1 级 启蒙：问候、数字、颜色、身体、家人、动物……</option>
+              <option value="2">第 2 级 日常：食物、衣服、家里、交通，第一批动作和形容词</option>
+              <option value="3">第 3 级 进阶：地点、职业、时间、星期，大部分动作和描述</option>
+              <option value="4">第 4 级 提高：长词、月份、只在句子里才有意思的词</option>
+            </select>
+          </label>
+          <p class="note">单词从简单到难排好了：看得见的、天天说的、短的先学。孩子已经会了前面的，可以从后面一级开始，前面的词放到最后再学。</p>
+          <p class="note">每天的新词数不变。到期要复习的词多过每天的复习数时，刚学的（记得最不牢的）先复习，记得牢的往后排几天。复习每个词考两遍：看图选单词、看中文选单词。</p>
+          <button class="secondary" type="submit">保存</button>
+          <p class="saved" id="settings-saved" role="status"></p>
+        </form>
+        <section class="card settings" id="killed-box" hidden>
+          <h2>斩掉的词 <span class="tally" id="killed-count"></span></h2>
+          <p class="note">孩子点了“我早就会了，斩！”又答对了的词，以后不再复习。斩错了就点“恢复”，明天起重新复习。</p>
+          <ul class="killed" id="killed-list"></ul>
+        </section>
+        <button class="link" id="switch" type="button" hidden>换一个孩子</button>
+      </section>
+
+      <!-- A new word: picture, word, sound, meaning, example. -->
+      <section class="screen learned" id="screen-learned" hidden>
+        <div class="learned-head">
+          <button class="secondary small" id="learned-back" type="button">‹ 返回</button>
+          <h1>学过的单词 <span class="tally" id="learned-count"></span></h1>
+        </div>
+        <div class="filters" id="learned-filters" role="tablist"></div>
+        <div class="learned-days" id="learned-list"></div>
+      </section>
+      <section class="screen" id="screen-card" hidden>
+        <article class="card word-card">
+          <div class="visual" id="card-visual"></div>
+          <div class="word-line">
+            <h1 class="word" id="card-word" lang="en"></h1>
+            <button class="sound" id="card-say" type="button" aria-label="再听一遍"><svg aria-hidden="true"><use href="#icon-speaker"/></svg></button>
+          </div>
+          <p class="syllables" id="card-syllables" lang="en"></p>
+          <p class="meaning" id="card-meaning"></p>
+          <div class="repeat">
+            <button class="secondary repeat-button" id="card-repeat" type="button"><svg aria-hidden="true"><use href="#icon-mic"/></svg><span>跟读</span></button>
+            <p class="repeat-status" id="card-repeat-status" role="status"></p>
+          </div>
+          <button class="example" id="card-example" type="button">
+            <svg aria-hidden="true"><use href="#icon-speaker"/></svg>
+            <span><span class="en" id="card-example-en" lang="en"></span><span class="zh" id="card-example-zh"></span></span>
+          </button>
+        </article>
+        <div class="buttons">
+          <button class="secondary kill" id="card-kill" type="button"><svg aria-hidden="true"><use href="#icon-sword"/></svg>我早就会了，斩！</button>
+          <button class="primary big" id="card-next" type="button">下一个</button>
+        </div>
+      </section>
+
+      <!-- A question. -->
+      <section class="screen" id="screen-quiz" hidden>
+        <article class="card quiz">
+          <p class="pass" id="quiz-pass" hidden></p>
+          <p class="ask" id="quiz-ask"></p>
+          <div class="prompt" id="quiz-prompt"></div>
+          <div class="options" id="quiz-options"></div>
+          <p class="feedback" id="quiz-feedback" role="status"></p>
+        </article>
+        <div class="buttons"><button class="primary big" id="quiz-next" type="button" hidden>下一个</button></div>
+      </section>
+
+      <!-- The end of today. -->
+      <section class="screen sheet" id="screen-done" hidden>
+        <img class="sheet-bear" src="brand/logo-round.png" alt="">
+        <h1 id="done-title">今天的单词背完啦！</h1>
+        <p class="done-lines" id="done-lines"></p>
+        <button class="primary big" id="done-home" type="button">好的</button>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="app.mjs"></script>
+</body>
+</html>

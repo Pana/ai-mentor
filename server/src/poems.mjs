@@ -275,14 +275,14 @@ export function loadShippedExplanations(path = defaultExplanations) {
  * 图片放在 OSS 上时的地址（POEMS_COVER_BASE / POEMS_ART_BASE）：只认 https（本机调试可以 http://localhost）。
  * 返回 { prefix: 去掉末尾斜杠的地址, origin: 页面 CSP 要放行的来源 }；没配或不合格时返回 null（不合格的打一句警告）。
  */
-function remoteBase(base, name) {
+export function remoteBase(base, name) {
   if (!base) return null;
   try {
     const url = new URL(base);
     if (url.protocol !== 'https:' && url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') throw new Error('protocol');
     return { prefix: `${url.origin}${url.pathname.replace(/\/+$/, '')}`, origin: url.origin };
   } catch {
-    console.warn(`${name} 不是 https 网址，不用它，改用本机的图。`);
+    console.warn(`${name} 不是 https 网址，不用它。`);
     return null;
   }
 }

@@ -118,6 +118,23 @@ Caddy 默认不限制请求大小，不用改。
 
 `POEMS_MODEL_NAME` 可单独指定讲诗用的模型，默认用 `MODEL_NAME`；`POEMS_MODEL_THINKING` 同 `HANZI_MODEL_THINKING`，默认 `disabled`。只读接口每分钟最多 600 次。
 
+## 背单词
+
+网页在 `/words/`，源码在 `web/words/`，说明见 [web/words/README.md](../web/words/README.md)，设计见 [docs/words-plan.md](../docs/words-plan.md)。词库在 `src/words-curriculum.json`（课标二级词汇 505 个 + 数字、月份、星期），例句、音节和 emoji 在 `src/words-examples.json`，都随代码发布。每个孩子的进度存在 `littlebear.db` 的 `word_progress`、`word_settings` 表；每次答题也写进错题本（`practice_records`，skill `words`）。
+
+| 接口 | 鉴权 | 说明 |
+| --- | --- | --- |
+| `GET /words/` | 无（页面自己用配对码连接成一台设备） | 网页 |
+| `GET /v1/words/library` | 无 | `{audio, speech, audioVersion, words:[{word, head?, zh, theme, kind, syllables, example, exampleZh, emoji?, figure?}]}`，带 ETag |
+| `GET /v1/words/audio?w=&part=word\|example&v=` | 一期设备凭证 | 单词或例句的 mp3。用火山语音合成，存在 `DATA_DIR/word-audio/`，同一句只合成一次；没配语音合成时 503 `tts_not_configured`（网页改用浏览器自带的朗读）。每分钟最多 120 段新的 |
+| `POST /v1/words/speak?w=` | 一期设备凭证 | 孩子说的单词（`application/octet-stream`，16 kHz 16 位单声道 PCM，0.2–10 秒）→ `{heard, correct}`。用火山语音识别按英文识别（`VOLC_ASR_API_KEY`），听到的话里有这个词就算对；不记作答，作答还是网页发 `answers`。没配语音识别时 503 `asr_not_configured`；所有孩子合计每分钟最多 60 次、同时 4 次。录音不保存 |
+| `GET /v1/words/today?childId=` | 一期设备凭证 | 今天的计划 `{date, settings, review:[单词], fresh:[单词], backlog, reviewedToday, learnedToday, learning, mastered, killed, total}`。日期按家庭时区 |
+| `POST /v1/words/answers` | 一期设备凭证 | `{childId, word, mode: learn\|review\|kill\|unkill, correct, question, given}` → `{word: 这个词的进度, today}`。learn 是新词卡片后的那道题；review 一天只算第一次作答；kill 是“斩”（不再复习，也不占当天的新词数） |
+| `GET /v1/children/:id/words` | 一期设备凭证 | `{today, hard: 错得多的词, killed, learned: [{word, box, status, right, wrong, firstSeen}] 学过的所有词（新学的在前）, limits}` |
+| `PUT /v1/children/:id/words/settings` | 家长设备 | `{newPerDay: 5–20, reviewCap: 10–50, startLevel: 1–4}` → 新的今天计划 |
+
+`WORDS_ART_BASE` 设单词配图在 OSS 上的目录（https，下面放 `<slug>.webp`，slug 是小写、空格变 `-`、去掉撇号）；没设就显示 emoji。哪些词有图写在 `server/src/words-art.json`，换了图用 `node scripts/words/art-manifest.mjs <图所在的文件夹>` 重新生成（地址里带版本号，CDN 不会给旧图）。`WORDS_TTS_SPEAKER` 设读单词的音色（建议选一个英文音色），没设就用 `VOLC_TTS_SPEAKER`；`WORDS_TTS_SPEECH_RATE` 默认 -10（稍慢）。例句用 `node --env-file=server/.env scripts/words/examples.mjs` 生成（`--redo 词1,词2` 重新生成），生成后人工过目，直接改 JSON。
+
 ## 小熊老师（语音老师）
 
 网页在 `/teacher/`，源码在 `web/teacher/`，打开方式和真机检查清单见 [web/teacher/README.md](../web/teacher/README.md)。孩子直接说话（不用按住按钮），小熊边说边在白板上画；小熊说话时孩子开口或点小熊就能打断。协议、白板 DSL 和分期见 [语音老师技术方案](../docs/voice-teacher.md)。
